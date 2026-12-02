@@ -80,8 +80,17 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+      - run: pnpm --dir ui install --frozen-lockfile && pnpm --dir ui build
       - run: rustup toolchain install
       - run: cargo build --release --locked --package opengateway --target aarch64-apple-darwin
+        env:
+          OPENGATEWAY_REQUIRE_UI: "1"
       - name: Package
         run: |
           mkdir dist
