@@ -356,7 +356,7 @@ impl Store {
             > 0)
     }
 
-    pub(crate) fn insert_log(&self, row: &LogRow) -> Result<()> {
+    pub(crate) fn insert_log(&self, row: &LogRow) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO log (ts, key, session, api, model, account, reason, status, error, note,
                               input, cache_read, cache_write, output, duration_ms)
@@ -379,7 +379,7 @@ impl Store {
                 row.duration_ms,
             ],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     pub(crate) fn log_after(&self, after_id: i64, limit: u32) -> Result<Vec<LogRow>> {

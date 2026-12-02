@@ -1,0 +1,498 @@
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse as _, Response};
+use futures_util::stream;
+use serde::Serialize;
+use tokio::sync::broadcast::error::RecvError;
+
+use super::{Web, auth, error_json, failure};
+use crate::ops;
+use crate::ops::log::Filter;
+use crate::store::LogRow;
+
+const PAGE_ROWS: usize = 100;
+const SCAN_CHUNK: u32 = 1000;
+const SCAN_LIMIT: usize = if cfg!(test) { 3_000 } else { 50_000 };
+const SESSION_ROWS: u32 = 1000;
+const NEIGHBOURS: usize = 4;
+const SSE_AUTH_RECHECK: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    All,
+    Errors,
+    Limits,
+}
+
+const OUTCOMES: [Outcome; 3] = [Outcome::All, Outcome::Errors, Outcome::Limits];
+
+impl Outcome {
+    fn parse(text: Option<&str>) -> Self {
+        OUTCOMES
+            .into_iter()
+            .find(|outcome| Some(outcome.query()) == text)
+            .unwrap_or(Self::All)
+    }
+
+    fn query(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Errors => "error",
+            Self::Limits => "limit",
+        }
+    }
+
+    fn matches(self, row: &LogRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Errors => kind(row) == Kind::Error,
+            Self::Limits => kind(row) == Kind::Limit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Ok,
+    Limit,
+    Error,
+}
+
+fn kind(row: &LogRow) -> Kind {
+    if row.reason == "limit" {
+        Kind::Limit
+    } else if row.status >= 400 || row.error.is_some() {
+        Kind::Error
+    } else {
+        Kind::Ok
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct LogItem {
+    pub(super) id: i64,
+    pub(super) ts: i64,
+    pub(super) key: Option<String>,
+    pub(super) session: Option<String>,
+    pub(super) api: String,
+    pub(super) model: String,
+    pub(super) account: Option<String>,
+    pub(super) reason: String,
+    pub(super) status: u16,
+    pub(super) tone: &'static str,
+    pub(super) error: Option<String>,
+    pub(super) note: Option<String>,
+    pub(super) input: Option<i64>,
+    pub(super) cache_read: Option<i64>,
+    pub(super) cache_write: Option<i64>,
+    pub(super) output: Option<i64>,
+    pub(super) duration_ms: i64,
+}
+
+impl From<&LogRow> for LogItem {
+    fn from(row: &LogRow) -> Self {
+        let tone = match kind(row) {
+            Kind::Ok => "ok",
+            Kind::Limit => "warn",
+            Kind::Error => "bad",
+        };
+        Self {
+            id: row.id,
+            ts: row.ts,
+            key: row.key.clone(),
+            session: row.session.clone(),
+            api: row.api.clone(),
+            model: row.model.clone(),
+            account: row.account.clone(),
+            reason: row.reason.clone(),
+            status: row.status,
+            tone,
+            error: row.error.clone(),
+            note: row.note.clone(),
+            input: row.input,
+            cache_read: row.cache_read,
+            cache_write: row.cache_write,
+            output: row.output,
+            duration_ms: row.duration_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LogsBody {
+    rows: Vec<LogItem>,
+    next_before: Option<i64>,
+    scanned_out: bool,
+    latest_id: i64,
+}
+
+struct Scan {
+    rows: Vec<LogRow>,
+    next: Option<i64>,
+    gave_up: bool,
+}
+
+pub(super) async fn list(
+    State(web): State<Web>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let q = query.get("q").cloned().unwrap_or_default();
+    let outcome = Outcome::parse(query.get("outcome").map(String::as_str));
+    let before = query
+        .get("before")
+        .and_then(|text| text.parse::<i64>().ok());
+    let after = query.get("after").and_then(|text| text.parse::<i64>().ok());
+    let filter = Filter::parse_loose(&q);
+    let filtered = !q.trim().is_empty() || outcome != Outcome::All;
+
+    if let Some(after_id) = after {
+        let loaded = ops::with_store(&web.0.home, move |store| {
+            let rows = store.log_after(after_id, SCAN_CHUNK)?;
+            Ok(rows)
+        })
+        .await;
+        let rows = match loaded {
+            Ok(rows) => rows,
+            Err(error) => return failure(&error),
+        };
+        let latest_id = rows.last().map_or(after_id, |row| row.id);
+        let matched: Vec<LogItem> = rows
+            .iter()
+            .rev()
+            .filter(|row| filter.matches(row) && outcome.matches(row))
+            .take(PAGE_ROWS)
+            .map(LogItem::from)
+            .collect();
+        return Json(LogsBody {
+            rows: matched,
+            next_before: None,
+            scanned_out: false,
+            latest_id,
+        })
+        .into_response();
+    }
+
+    let start = before.unwrap_or(i64::MAX);
+    let chunk_rows = if filtered {
+        SCAN_CHUNK
+    } else {
+        u32::try_from(PAGE_ROWS + 1).unwrap_or(SCAN_CHUNK)
+    };
+    let scan = ops::with_store(&web.0.home, move |store| {
+        let mut found: Vec<LogRow> = Vec::new();
+        let mut cursor = start;
+        let mut scanned = 0;
+        loop {
+            let chunk = store.log_before(cursor, chunk_rows)?;
+            if chunk.is_empty() {
+                return Ok(Scan {
+                    rows: found,
+                    next: None,
+                    gave_up: false,
+                });
+            }
+            for row in chunk {
+                cursor = row.id;
+                scanned += 1;
+                if filter.matches(&row) && outcome.matches(&row) {
+                    if found.len() == PAGE_ROWS {
+                        let next = found.last().map(|last| last.id);
+                        return Ok(Scan {
+                            rows: found,
+                            next,
+                            gave_up: false,
+                        });
+                    }
+                    found.push(row);
+                }
+                if scanned >= SCAN_LIMIT {
+                    return Ok(Scan {
+                        rows: found,
+                        next: Some(cursor),
+                        gave_up: true,
+                    });
+                }
+            }
+        }
+    })
+    .await;
+    let scan = match scan {
+        Ok(scan) => scan,
+        Err(error) => return failure(&error),
+    };
+    let latest_id = scan.rows.first().map_or(0, |row| row.id);
+    Json(LogsBody {
+        rows: scan.rows.iter().map(LogItem::from).collect(),
+        next_before: scan.next,
+        scanned_out: scan.gave_up,
+        latest_id,
+    })
+    .into_response()
+}
+
+struct StreamState {
+    web: Web,
+    headers: HeaderMap,
+    filter: Filter,
+    outcome: Outcome,
+    rx: tokio::sync::broadcast::Receiver<LogRow>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    tick: tokio::time::Interval,
+    backlog: std::collections::VecDeque<LogRow>,
+}
+
+pub(super) async fn stream(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let q = query.get("q").cloned().unwrap_or_default();
+    let outcome = Outcome::parse(query.get("outcome").map(String::as_str));
+    let after = query.get("after").and_then(|text| text.parse::<i64>().ok());
+    let filter = Filter::parse_loose(&q);
+    let rx = web.0.log_events.subscribe();
+    let shutdown = web.0.shutdown.clone();
+    let backlog = if let Some(after_id) = after {
+        ops::with_store(&web.0.home, move |store| store.log_after(after_id, 200))
+            .await
+            .unwrap_or_default()
+            .into()
+    } else {
+        std::collections::VecDeque::new()
+    };
+    let mut tick = tokio::time::interval(SSE_AUTH_RECHECK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let init = StreamState {
+        web,
+        headers,
+        filter,
+        outcome,
+        rx,
+        shutdown,
+        tick,
+        backlog,
+    };
+
+    let body = stream::unfold(init, |mut st| async move {
+        loop {
+            if let Some(row) = st.backlog.pop_front() {
+                if st.filter.matches(&row)
+                    && st.outcome.matches(&row)
+                    && let Ok(json) = serde_json::to_string(&LogItem::from(&row))
+                {
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().event("log").data(json)),
+                        st,
+                    ));
+                }
+                continue;
+            }
+            if *st.shutdown.borrow() {
+                return None;
+            }
+            tokio::select! {
+                changed = st.shutdown.changed() => {
+                    if changed.is_err() || *st.shutdown.borrow() {
+                        return None;
+                    }
+                }
+                _ = st.tick.tick() => {
+                    match auth::is_authorized(&st.web, &st.headers).await {
+                        Ok(true) => {
+                            return Some((Ok(Event::default().event("ping").data("ok")), st));
+                        }
+                        Ok(false) | Err(_) => return None,
+                    }
+                }
+                recv = st.rx.recv() => match recv {
+                    Ok(row) => {
+                        if st.filter.matches(&row)
+                            && st.outcome.matches(&row)
+                            && let Ok(json) = serde_json::to_string(&LogItem::from(&row))
+                        {
+                            return Some((Ok(Event::default().event("log").data(json)), st));
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        return Some((Ok(Event::default().event("resync").data("1")), st));
+                    }
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+
+    let mut response = Sse::new(body).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
+}
+
+#[derive(Serialize)]
+struct RequestDetail {
+    request: LogItem,
+    neighbours: Vec<LogItem>,
+    session_turns: Vec<SessionTurn>,
+}
+
+#[derive(Serialize)]
+struct SessionTurn {
+    id: i64,
+    ts: i64,
+    account: Option<String>,
+    reason: String,
+    status: u16,
+    tone: &'static str,
+    input: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+    duration_ms: i64,
+    moved_from: Option<String>,
+}
+
+pub(super) async fn request(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return error_json(StatusCode::NOT_FOUND, "request not found");
+    };
+    let loaded = ops::with_store(&web.0.home, move |store| {
+        let Some(row) = store.log_row(id)? else {
+            return Ok(None);
+        };
+        let session = match &row.session {
+            Some(session) => store.log_session(session, SESSION_ROWS)?,
+            None => Vec::new(),
+        };
+        Ok(Some((row, session)))
+    })
+    .await;
+    let (row, session) = match loaded {
+        Ok(Some(found)) => found,
+        Ok(None) => return error_json(StatusCode::NOT_FOUND, "request not found"),
+        Err(error) => return failure(&error),
+    };
+    let position = session.iter().position(|other| other.id == row.id);
+    let neighbours = position.map_or_else(Vec::new, |index| {
+        let first = index.saturating_sub(NEIGHBOURS);
+        session
+            .iter()
+            .skip(first)
+            .take(NEIGHBOURS * 2 + 1)
+            .map(LogItem::from)
+            .collect()
+    });
+    let (session_turns, _, _) = build_turns(&session);
+    Json(RequestDetail {
+        request: LogItem::from(&row),
+        neighbours,
+        session_turns,
+    })
+    .into_response()
+}
+
+#[derive(Serialize)]
+struct SessionDetail {
+    id: String,
+    requests: usize,
+    first_ts: i64,
+    last_ts: i64,
+    key: Option<String>,
+    accounts: Vec<String>,
+    moves: usize,
+    cache_ratio: Option<f64>,
+    truncated: bool,
+    turns: Vec<SessionTurn>,
+}
+
+pub(super) async fn session(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let wanted = id.clone();
+    let rows = match ops::with_store(&web.0.home, move |store| {
+        store.log_session(&wanted, SESSION_ROWS)
+    })
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return failure(&error),
+    };
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return error_json(StatusCode::NOT_FOUND, "session not found");
+    };
+    let (turns, accounts, moves) = build_turns(&rows);
+    let read: i64 = rows.iter().filter_map(|row| row.cache_read).sum();
+    let input: i64 = rows
+        .iter()
+        .map(|row| {
+            row.input.unwrap_or_default()
+                + row.cache_read.unwrap_or_default()
+                + row.cache_write.unwrap_or_default()
+        })
+        .sum();
+    let cache_ratio = (input > 0).then(|| super::zone::float(read) / super::zone::float(input));
+    Json(SessionDetail {
+        id,
+        requests: rows.len(),
+        first_ts: first.ts,
+        last_ts: last.ts,
+        key: last.key.clone(),
+        accounts,
+        moves,
+        cache_ratio,
+        truncated: rows.len() >= usize::try_from(SESSION_ROWS).unwrap_or(usize::MAX),
+        turns,
+    })
+    .into_response()
+}
+
+fn build_turns(rows: &[LogRow]) -> (Vec<SessionTurn>, Vec<String>, usize) {
+    let mut accounts: Vec<String> = Vec::new();
+    let mut moves = 0;
+    let mut previous: Option<&str> = None;
+    let mut turns = Vec::with_capacity(rows.len());
+    for row in rows {
+        let account = row.account.as_deref();
+        let moved_from = match (previous, account) {
+            (Some(before), Some(now)) if before != now => {
+                moves += 1;
+                Some(before.to_owned())
+            }
+            _ => None,
+        };
+        if let Some(account) = account {
+            if !accounts.iter().any(|known| known == account) {
+                accounts.push(account.to_owned());
+            }
+            previous = Some(account);
+        }
+        let tone = match kind(row) {
+            Kind::Ok => "ok",
+            Kind::Limit => "warn",
+            Kind::Error => "bad",
+        };
+        turns.push(SessionTurn {
+            id: row.id,
+            ts: row.ts,
+            account: row.account.clone(),
+            reason: row.reason.clone(),
+            status: row.status,
+            tone,
+            input: row.input.unwrap_or_default(),
+            cache_read: row.cache_read.unwrap_or_default(),
+            cache_write: row.cache_write.unwrap_or_default(),
+            output: row.output.unwrap_or_default(),
+            duration_ms: row.duration_ms,
+            moved_from,
+        });
+    }
+    (turns, accounts, moves)
+}

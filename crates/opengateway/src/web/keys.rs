@@ -1,23 +1,18 @@
 use std::collections::HashMap;
 use std::sync::MutexGuard;
 
-use askama::Template;
-use axum::Form;
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::chart::{self, Svg};
-use super::frame::{Ctx, Flash, Frame, Tab};
-use super::view::Stamp;
-use super::{Web, failure, fragment, html, origin, redirect_with, see_other, segment};
-use crate::format;
+use super::zone::Ctx;
+use super::{Web, error_json, failure, field_error, origin};
 use crate::ops;
-use crate::ops::key::Snippet;
 use crate::store::Point;
 
 const DAY: i64 = 86_400;
@@ -27,107 +22,79 @@ const ISSUED_SECS: i64 = 10 * 60;
 pub(super) struct Issued {
     created_at: i64,
     name: String,
-    key: String,
-    snippets: Vec<Snippet>,
 }
 
-#[derive(Template)]
-#[template(path = "admin/keys.html")]
-struct ListPage {
-    frame: Frame,
-    live: String,
+#[derive(Serialize)]
+struct KeysBody {
+    now: i64,
+    origin: String,
+    rows: Vec<KeySummary>,
 }
 
-#[derive(Template)]
-#[template(path = "admin/keys_live.html")]
-struct ListLive {
-    rows: Vec<KeyRow>,
-    unused: usize,
-}
-
-struct KeyRow {
+#[derive(Serialize)]
+struct KeySummary {
     name: String,
-    path: String,
-    created: Stamp,
-    last_used: Option<Stamp>,
-    idle: Option<String>,
-    requests: String,
-    tokens: String,
-    model: String,
-    spark: Svg,
+    created_at: i64,
+    last_used_at: Option<i64>,
+    idle_days: Option<i64>,
+    requests_30d: i64,
+    tokens_30d: i64,
+    last_model: Option<String>,
+    daily: Vec<i64>,
 }
 
-#[derive(Template)]
-#[template(path = "admin/key_new.html")]
-struct NewPage {
-    frame: Frame,
+#[derive(Deserialize)]
+pub(super) struct CreateRequest {
     name: String,
     url: String,
-    detected: bool,
-    error: Option<(&'static str, String)>,
 }
 
-#[derive(Template)]
-#[template(path = "admin/key_issued.html")]
-struct IssuedPage {
-    frame: Frame,
+#[derive(Serialize)]
+struct IssuedBody {
     id: String,
     name: String,
     key: String,
-    snippets: Vec<Snippet>,
-    left: String,
+    snippets: Vec<SnippetDto>,
+    expires_in_secs: i64,
 }
 
-#[derive(Template)]
-#[template(path = "admin/key_revoke.html")]
-struct RevokePage {
-    frame: Frame,
-    name: String,
-    path: String,
-    last_used: Option<Stamp>,
-    recent: i64,
-    error: Option<String>,
+#[derive(Serialize)]
+struct SnippetDto {
+    client: &'static str,
+    parts: Vec<SnippetPartDto>,
 }
 
-#[derive(Deserialize)]
-pub(super) struct NewForm {
-    name: String,
-    url: String,
+#[derive(Serialize)]
+struct SnippetPartDto {
+    place: String,
+    body: String,
 }
 
 #[derive(Deserialize)]
-pub(super) struct ConfirmForm {
+pub(super) struct RevokeRequest {
     confirm: String,
 }
 
-pub(super) async fn page(State(web): State<Web>, ctx: Ctx) -> Response {
-    match list(&web, &ctx).await {
-        Ok(live) => html(
-            StatusCode::OK,
-            &ListPage {
-                frame: ctx.frame(Some(Tab::Keys), "Keys"),
-                live,
-            },
-        ),
-        Err(error) => failure(&error),
-    }
+#[derive(Serialize)]
+struct ActionResult {
+    message: String,
 }
 
-pub(super) async fn live(State(web): State<Web>, ctx: Ctx) -> Response {
-    fragment(list(&web, &ctx).await)
-}
-
-async fn list(web: &Web, ctx: &Ctx) -> anyhow::Result<String> {
+pub(super) async fn list(State(web): State<Web>, ctx: Ctx, headers: HeaderMap) -> Response {
     let since = ctx.zone.day_start(ctx.now) - (UNUSED_DAYS - 1) * DAY;
-    let (keys, last_used, points) = ops::with_store(&web.0.home, move |store| {
+    let loaded = ops::with_store(&web.0.home, move |store| {
         Ok((
             store.keys()?,
             store.key_last_used()?,
             store.log_points(since)?,
         ))
     })
-    .await?;
-    let rows: Vec<KeyRow> = keys
+    .await;
+    let (keys, last_used, points) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return failure(&error),
+    };
+    let rows = keys
         .into_iter()
         .map(|key| {
             let last = last_used
@@ -138,11 +105,11 @@ async fn list(web: &Web, ctx: &Ctx) -> anyhow::Result<String> {
                 .iter()
                 .filter(|point| point.key.as_deref() == Some(key.name.as_str()))
                 .collect();
-            let mut days = vec![0.0; usize::try_from(UNUSED_DAYS).unwrap_or(30)];
+            let mut days = vec![0_i64; usize::try_from(UNUSED_DAYS).unwrap_or(30)];
             for point in &mine {
                 let index = usize::try_from((point.ts - since).div_euclid(DAY)).ok();
                 if let Some(day) = index.and_then(|index| days.get_mut(index)) {
-                    *day += 1.0;
+                    *day += 1;
                 }
             }
             let tokens: i64 = mine
@@ -150,73 +117,51 @@ async fn list(web: &Web, ctx: &Ctx) -> anyhow::Result<String> {
                 .map(|point| point.input + point.cache_read + point.cache_write + point.output)
                 .sum();
             let idle_since = last.unwrap_or(key.created_at);
-            KeyRow {
-                path: segment(&key.name),
-                created: Stamp::new(key.created_at, ctx.now, &ctx.zone),
-                last_used: last.map(|at| Stamp::new(at, ctx.now, &ctx.zone)),
-                idle: (ctx.now - idle_since > UNUSED_DAYS * DAY).then(|| {
-                    if last.is_some() {
-                        format!("Unused for {} days", (ctx.now - idle_since) / DAY)
-                    } else {
-                        format!("Never used in {} days", (ctx.now - idle_since) / DAY)
-                    }
-                }),
-                requests: format::count(i64::try_from(mine.len()).unwrap_or(i64::MAX)),
-                tokens: format::compact(tokens),
-                model: mine.last().map_or_default(|point| point.model.clone()),
-                spark: chart::spark(
-                    &days,
-                    &format!(
-                        "{}: {} in the last 30 days, one bar per day",
-                        key.name,
-                        format::noun(
-                            i64::try_from(mine.len()).unwrap_or(i64::MAX),
-                            "request",
-                            "requests"
-                        )
-                    ),
-                ),
+            let idle_days =
+                (ctx.now - idle_since > UNUSED_DAYS * DAY).then(|| (ctx.now - idle_since) / DAY);
+            KeySummary {
                 name: key.name,
+                created_at: key.created_at,
+                last_used_at: last,
+                idle_days,
+                requests_30d: i64::try_from(mine.len()).unwrap_or(i64::MAX),
+                tokens_30d: tokens,
+                last_model: mine.last().map(|point| point.model.clone()),
+                daily: days,
             }
         })
         .collect();
-    let unused = rows.iter().filter(|row| row.idle.is_some()).count();
-    Ok(ListLive { rows, unused }.render()?)
-}
-
-pub(super) async fn new_form(ctx: Ctx, headers: HeaderMap) -> Response {
-    let url = origin(&headers).unwrap_or_default();
-    new_page(&ctx, String::new(), url, true, None, StatusCode::OK)
+    Json(KeysBody {
+        now: ctx.now,
+        origin: origin(&headers).unwrap_or_default(),
+        rows,
+    })
+    .into_response()
 }
 
 pub(super) async fn create(
     State(web): State<Web>,
     ctx: Ctx,
-    Form(form): Form<NewForm>,
+    Json(body): Json<CreateRequest>,
 ) -> Response {
-    let name = form.name.trim().to_owned();
-    let url = form.url.trim().trim_end_matches('/').to_owned();
-    let invalid = |field: &'static str, message: String| {
-        new_page(
-            &ctx,
-            name.clone(),
-            url.clone(),
-            false,
-            Some((field, message)),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-    };
+    let name = body.name.trim().to_owned();
+    let url = body.url.trim().trim_end_matches('/').to_owned();
     let taken: Vec<String> = match ops::with_store(&web.0.home, |store| store.keys()).await {
         Ok(keys) => keys.into_iter().map(|key| key.name).collect(),
         Err(error) => return failure(&error),
     };
     if let Err(error) = ops::name::check(&name, &taken) {
-        return invalid("name", format!("Name: {error}"));
+        return field_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name",
+            format!("Name: {error}"),
+        );
     }
     if !Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
-        return invalid(
+        return field_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
             "url",
-            "Enter the http or https address clients use to reach OpenGateway.".to_owned(),
+            "Enter the http or https address clients use to reach OpenGateway.",
         );
     }
     let (key_name, base) = (name.clone(), url.clone());
@@ -232,7 +177,11 @@ pub(super) async fn create(
     let issued = match issued {
         Ok(Ok(issued)) => issued,
         Ok(Err(error @ ops::key::Error::Exists(_))) => {
-            return invalid("name", format!("Name: {error}"));
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "name",
+                format!("Name: {error}"),
+            );
         }
         Ok(Err(error @ (ops::key::Error::Random | ops::key::Error::Store(_)))) => {
             return failure(&error);
@@ -244,161 +193,68 @@ pub(super) async fn create(
         return failure(&error);
     }
     let id = URL_SAFE_NO_PAD.encode(bytes);
-    {
-        let mut shown = web.issued();
-        shown.insert(
-            id.clone(),
-            Issued {
-                created_at: ctx.now,
-                name,
-                key: issued.key,
-                snippets: issued.snippets,
-            },
-        );
-    }
-    see_other(&format!("/keys/issued/{id}"))
-}
-
-pub(super) async fn issued(State(web): State<Web>, ctx: Ctx, Path(id): Path<String>) -> Response {
-    let page = {
-        let shown = web.issued();
-        shown
-            .get(&id)
-            .filter(|issued| ctx.now - issued.created_at < ISSUED_SECS)
-            .map(|issued| IssuedPage {
-                frame: ctx.frame(Some(Tab::Keys), format!("Key {}", issued.name)),
-                id: id.clone(),
-                name: issued.name.clone(),
-                key: issued.key.clone(),
-                snippets: issued.snippets.clone(),
-                left: format::remaining(ISSUED_SECS - (ctx.now - issued.created_at)),
-            })
-    };
-    match page {
-        Some(page) => html(StatusCode::OK, &page),
-        None => redirect_with(
-            "/keys",
-            &Flash::failed(
-                "That key is no longer shown. OpenGateway keeps only its hash. If you did not save it, revoke the key and create a new one.",
-            ),
-        ),
-    }
+    web.issued().insert(
+        id.clone(),
+        Issued {
+            created_at: ctx.now,
+            name: name.clone(),
+        },
+    );
+    let snippets = issued
+        .snippets
+        .into_iter()
+        .map(|snippet| SnippetDto {
+            client: snippet.client,
+            parts: snippet
+                .parts
+                .into_iter()
+                .map(|part| SnippetPartDto {
+                    place: part.place,
+                    body: part.body,
+                })
+                .collect(),
+        })
+        .collect();
+    Json(IssuedBody {
+        id,
+        name,
+        key: issued.key,
+        snippets,
+        expires_in_secs: ISSUED_SECS,
+    })
+    .into_response()
 }
 
 pub(super) async fn done(State(web): State<Web>, Path(id): Path<String>) -> Response {
     let name = web.issued().remove(&id).map(|issued| issued.name);
-    match name {
-        Some(name) => redirect_with(
-            "/keys",
-            &Flash::done(format!(
-                "Created key {name}. OpenGateway no longer shows it."
-            )),
-        ),
-        None => see_other("/keys"),
-    }
-}
-
-pub(super) async fn confirm_revoke(
-    State(web): State<Web>,
-    ctx: Ctx,
-    Path(name): Path<String>,
-) -> Response {
-    revoke_page(&web, &ctx, name, None, StatusCode::OK).await
+    let message = match name {
+        Some(name) => format!("Created key {name}."),
+        None => "Done.".to_owned(),
+    };
+    Json(ActionResult { message }).into_response()
 }
 
 pub(super) async fn revoke(
     State(web): State<Web>,
-    ctx: Ctx,
     Path(name): Path<String>,
-    Form(form): Form<ConfirmForm>,
+    Json(body): Json<RevokeRequest>,
 ) -> Response {
-    if form.confirm.trim() != name {
-        return revoke_page(
-            &web,
-            &ctx,
-            name.clone(),
-            Some(format!(
-                "Not revoked. The name you typed does not match {name}."
-            )),
+    if body.confirm.trim() != name {
+        return field_error(
             StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
+            "confirm",
+            format!("Type {name} to revoke this key."),
+        );
     }
     let wanted = name.clone();
     match ops::with_store(&web.0.home, move |store| store.revoke_key(&wanted)).await {
-        Ok(true) => redirect_with(
-            "/keys",
-            &Flash::done(format!(
-                "Revoked {name}. Clients using it now get 401 responses."
-            )),
-        ),
-        Ok(false) => super::missing(&ctx),
+        Ok(true) => Json(ActionResult {
+            message: format!("Revoked {name}."),
+        })
+        .into_response(),
+        Ok(false) => error_json(StatusCode::NOT_FOUND, "key not found"),
         Err(error) => failure(&error),
     }
-}
-
-async fn revoke_page(
-    web: &Web,
-    ctx: &Ctx,
-    name: String,
-    error: Option<String>,
-    status: StatusCode,
-) -> Response {
-    let since = ctx.now - DAY;
-    let wanted = name.clone();
-    let loaded = ops::with_store(&web.0.home, move |store| {
-        Ok((
-            store.keys()?.iter().any(|key| key.name == wanted),
-            store.key_last_used()?,
-            store.log_points(since)?,
-        ))
-    })
-    .await;
-    let (exists, last_used, points) = match loaded {
-        Ok(loaded) => loaded,
-        Err(error) => return failure(&error),
-    };
-    if !exists {
-        return super::missing(ctx);
-    }
-    let recent = points
-        .iter()
-        .filter(|point| point.key.as_deref() == Some(name.as_str()))
-        .count();
-    html(
-        status,
-        &RevokePage {
-            frame: ctx.frame(Some(Tab::Keys), "Revoke key"),
-            path: segment(&name),
-            last_used: last_used
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, at)| Stamp::new(*at, ctx.now, &ctx.zone)),
-            recent: i64::try_from(recent).unwrap_or(i64::MAX),
-            name,
-            error,
-        },
-    )
-}
-
-fn new_page(
-    ctx: &Ctx,
-    name: String,
-    url: String,
-    detected: bool,
-    error: Option<(&'static str, String)>,
-    status: StatusCode,
-) -> Response {
-    html(
-        status,
-        &NewPage {
-            frame: ctx.frame(Some(Tab::Keys), "Create key"),
-            name,
-            url,
-            detected,
-            error,
-        },
-    )
 }
 
 impl Web {

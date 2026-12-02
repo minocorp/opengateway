@@ -1,98 +1,59 @@
 use std::cmp::Ordering;
 
-use jiff::Timestamp;
+use serde::Serialize;
 
-use super::chart::{self, Svg, Tone, Zone};
-use super::segment;
 use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::display::{Health, health, kind_label, rank, window_label};
-use crate::format;
 use crate::provider::{Billing, Method, Provider, Scope, Window};
 use crate::select::{self, Choice, NoCandidate};
 
 pub(super) const STALE_SECS: i64 = 3600;
 
-pub(super) struct Stamp {
-    pub(super) local: String,
-    pub(super) ago: String,
-    pub(super) iso: String,
-}
-
-impl Stamp {
-    pub(super) fn new(at: i64, now: i64, zone: &Zone) -> Self {
-        Self {
-            local: zone.clock(now).when(at),
-            ago: format::ago(now - at),
-            iso: Timestamp::from_second(at).map_or_else(|_| String::new(), |at| at.to_string()),
-        }
-    }
-
-    pub(super) fn until(at: i64, now: i64, zone: &Zone) -> Self {
-        Self {
-            local: zone.clock(now).when(at),
-            ago: format!("in {}", format::remaining(at - now)),
-            iso: Timestamp::from_second(at).map_or_else(|_| String::new(), |at| at.to_string()),
-        }
-    }
-}
-
-pub(super) struct StateView {
-    pub(super) text: String,
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct AccountState {
     pub(super) tone: &'static str,
-    pub(super) fix: Option<Fix>,
+    pub(super) text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reset_at: Option<i64>,
+    pub(super) can_sign_in: bool,
 }
 
-pub(super) struct Fix {
-    pub(super) label: &'static str,
-    pub(super) action: String,
-}
-
-pub(super) fn state(account: &Account, serves: bool, now: i64, zone: &Zone) -> StateView {
+pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
     match health(account, now) {
-        Health::Ready if !serves => StateView {
-            text: "Serves no models".to_owned(),
+        Health::Ready if !serves => AccountState {
             tone: "warn",
-            fix: None,
+            text: "Serves no models".to_owned(),
+            reset_at: None,
+            can_sign_in: false,
         },
-        Health::Ready => StateView {
-            text: "Ready".to_owned(),
+        Health::Ready => AccountState {
             tone: "ok",
-            fix: None,
+            text: "Ready".to_owned(),
+            reset_at: None,
+            can_sign_in: false,
         },
         Health::Limited { reset_at, scope } => {
-            let until = Stamp::until(reset_at, now, zone);
-            let what = match scope {
-                Scope::Account => "The provider reported a limit".to_owned(),
-                Scope::Family(family) => {
-                    format!("The provider reported a limit for {family} models")
-                }
+            let text = match scope {
+                Scope::Account => "Limited".to_owned(),
+                Scope::Family(family) => format!("Limited ({family})"),
             };
-            StateView {
-                text: format!("{what}, usable again {} ({})", until.local, until.ago),
+            AccountState {
                 tone: "warn",
-                fix: None,
+                text,
+                reset_at: Some(reset_at),
+                can_sign_in: false,
             }
         }
-        Health::SignedOut(reason) => StateView {
+        Health::SignedOut(reason) => AccountState {
+            tone: "bad",
             text: if reason.is_empty() {
                 "Signed out".to_owned()
             } else {
                 format!("Signed out: {reason}")
             },
-            tone: "bad",
-            fix: match account.kind.method() {
-                Method::Custom => None,
-                Method::Oauth
-                | Method::Siwc
-                | Method::Codex
-                | Method::SetupToken
-                | Method::Plan
-                | Method::Key => Some(Fix {
-                    label: "Sign in again",
-                    action: format!("/admin/account/{}#sign-in", segment(&account.name)),
-                }),
-            },
+            reset_at: None,
+            can_sign_in: !matches!(account.kind.method(), Method::Custom),
         },
     }
 }
@@ -122,16 +83,17 @@ pub(super) fn window_order(a: &str, b: &str) -> Ordering {
     key(a).cmp(&key(b)).then_with(|| a.cmp(b))
 }
 
-pub(super) struct WindowRow {
-    pub(super) used: Option<f64>,
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct WindowSnapshot {
+    pub(super) key: String,
     pub(super) label: String,
-    pub(super) percent: String,
-    pub(super) meter: Svg,
-    pub(super) when: String,
+    pub(super) used: Option<f64>,
+    pub(super) reset_at: Option<i64>,
     pub(super) passed: bool,
+    pub(super) tone: &'static str,
 }
 
-pub(super) fn windows(account: &Account, now: i64, zone: &Zone) -> Vec<WindowRow> {
+pub(super) fn windows(account: &Account, now: i64) -> Vec<WindowSnapshot> {
     let mut windows: Vec<&Window> = account
         .usage
         .iter()
@@ -143,90 +105,29 @@ pub(super) fn windows(account: &Account, now: i64, zone: &Zone) -> Vec<WindowRow
         .into_iter()
         .map(|window| {
             let passed = window.reset_at.is_some_and(|at| at <= now);
-            let label = window_label(&window.label);
             let tone = if passed {
-                Tone::Stale
+                "stale"
             } else if window.used >= 1.0 || (limited && window.used >= 0.95) {
-                Tone::Full
+                "bad"
             } else if window.used >= 0.8 {
-                Tone::High
+                "warn"
             } else {
-                Tone::Normal
+                "ok"
             };
-            let percent = format::percent(window.used);
-            WindowRow {
+            WindowSnapshot {
+                key: window.label.clone(),
+                label: window_label(&window.label),
                 used: (!passed).then_some(window.used),
-                meter: if passed {
-                    chart::meter(0.0, tone, &format!("{label}: no reading since its reset"))
-                } else {
-                    chart::meter(window.used, tone, &format!("{label}: {percent}% used"))
-                },
-                percent: if passed {
-                    "—".to_owned()
-                } else {
-                    format!("{percent}%")
-                },
-                when: match window.reset_at {
-                    Some(_) if passed => "reset passed, no reading since".to_owned(),
-                    Some(at) => {
-                        let until = Stamp::until(at, now, zone);
-                        format!("resets {} · {}", until.local, until.ago)
-                    }
-                    None => String::new(),
-                },
+                reset_at: window.reset_at,
                 passed,
-                label,
+                tone,
             }
         })
         .collect()
 }
 
-pub(super) struct AccountRow {
-    pub(super) name: String,
-    pub(super) href: String,
-    pub(super) kind: &'static str,
-    pub(super) billing: &'static str,
-    pub(super) state: StateView,
-    pub(super) windows: Vec<WindowRow>,
-    pub(super) read: Option<Stamp>,
-    pub(super) stale: bool,
-    pub(super) tight: Option<usize>,
-}
-
 pub(super) fn serves(catalog: &Catalog, account: &Account) -> bool {
     catalog.models().any(|(name, _, _)| name == account.name)
-}
-
-impl AccountRow {
-    pub(super) fn tight_window(&self) -> Option<&WindowRow> {
-        self.tight.and_then(|index| self.windows.get(index))
-    }
-}
-
-fn tightest(rows: &[WindowRow]) -> Option<usize> {
-    rows.iter()
-        .enumerate()
-        .filter_map(|(index, row)| row.used.map(|used| (index, used)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(index, _)| index)
-}
-
-pub(super) fn account_row(account: &Account, serves: bool, now: i64, zone: &Zone) -> AccountRow {
-    let rows = windows(account, now, zone);
-    AccountRow {
-        name: account.name.clone(),
-        href: format!("/admin/account/{}", segment(&account.name)),
-        kind: kind_label(account.kind),
-        billing: match account.kind.billing() {
-            Billing::Sub => "subscription",
-            Billing::Api => "pay as you go",
-        },
-        state: state(account, serves, now, zone),
-        tight: tightest(&rows),
-        windows: rows,
-        read: account.usage_at.map(|at| Stamp::new(at, now, zone)),
-        stale: account.usage_at.is_some_and(|at| now - at > STALE_SECS),
-    }
 }
 
 pub(super) fn sorted(accounts: &[Account], provider: Provider, now: i64) -> Vec<&Account> {
@@ -242,53 +143,70 @@ pub(super) fn sorted(accounts: &[Account], provider: Provider, now: i64) -> Vec<
     mine
 }
 
-pub(super) struct Pool {
-    pub(super) label: String,
-    pub(super) text: String,
-    pub(super) count: usize,
+pub(super) fn billing_str(billing: Billing) -> &'static str {
+    match billing {
+        Billing::Sub => "subscription",
+        Billing::Api => "pay_as_you_go",
+    }
 }
 
-pub(super) fn pools(accounts: &[Account], provider: Provider, now: i64, zone: &Zone) -> Vec<Pool> {
-    let mut labels: Vec<String> = accounts
-        .iter()
-        .filter(|account| account.kind.provider() == provider)
-        .flat_map(|account| account.usage.iter().flat_map(|usage| &usage.windows))
-        .filter(|window| !window.label.contains('_'))
-        .map(|window| window.label.clone())
-        .collect();
-    labels.sort_by(|a, b| window_order(a, b));
-    labels.dedup();
-    labels
-        .into_iter()
-        .map(|label| Pool {
-            text: pool_text(accounts, provider, &label, now, zone),
-            count: accounts
-                .iter()
-                .filter(|account| account.kind.provider() == provider)
-                .filter(|account| {
-                    account
-                        .usage
-                        .iter()
-                        .flat_map(|usage| &usage.windows)
-                        .any(|window| window.label == label)
-                })
-                .count(),
-            label: window_label(&label),
-        })
-        .collect()
+pub(super) fn account_kind_label(account: &Account) -> &'static str {
+    kind_label(account.kind)
 }
 
-pub(super) fn pool_text(
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct RouteInfo {
+    pub(super) target: Option<String>,
+    pub(super) blocked: bool,
+    pub(super) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reset_at: Option<i64>,
+}
+
+pub(super) fn route(result: Result<Choice, NoCandidate>) -> RouteInfo {
+    match result {
+        Ok(choice) => RouteInfo {
+            target: Some(choice.account.clone()),
+            blocked: false,
+            message: choice.account,
+            reset_at: None,
+        },
+        Err(NoCandidate::Limited { reset_at }) => RouteInfo {
+            target: None,
+            blocked: true,
+            message: "All accounts limited".to_owned(),
+            reset_at,
+        },
+        Err(NoCandidate::UnknownModel | NoCandidate::Unsupported(_)) => RouteInfo {
+            target: None,
+            blocked: true,
+            message: "No account serves it".to_owned(),
+            reset_at: None,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct PoolSummary {
+    pub(super) window_key: String,
+    pub(super) window_label: String,
+    pub(super) left: f64,
+    pub(super) known: usize,
+    pub(super) unknown: usize,
+    pub(super) signed_out: usize,
+    pub(super) next_reset: Option<i64>,
+}
+
+pub(super) fn pool_summary(
     accounts: &[Account],
     provider: Provider,
     label: &str,
     now: i64,
-    zone: &Zone,
-) -> String {
+) -> PoolSummary {
     let mut left = 0.0;
     let mut known = 0;
     let mut unknown = 0;
-    let mut out = 0;
+    let mut signed_out = 0;
     let mut next_reset: Option<i64> = None;
     for account in accounts.iter().filter(|a| a.kind.provider() == provider) {
         let Some(window) = account
@@ -300,7 +218,7 @@ pub(super) fn pool_text(
             continue;
         };
         if matches!(health(account, now), Health::SignedOut(_)) {
-            out += 1;
+            signed_out += 1;
             continue;
         }
         match window.reset_at {
@@ -316,45 +234,14 @@ pub(super) fn pool_text(
             }
         }
     }
-    let mut parts = vec![if known == 0 {
-        "no current reading".to_owned()
-    } else {
-        format!(
-            "{left:.1} of {} left",
-            format::noun(i64::from(known), "account", "accounts")
-        )
-    }];
-    if unknown > 0 {
-        parts.push(format!("{unknown} not read since its reset"));
-    }
-    if out > 0 {
-        parts.push(format!("{out} signed out"));
-    }
-    if let Some(at) = next_reset.filter(|_| known > 1) {
-        parts.push(format!("next reset {}", zone.clock(now).when(at)));
-    }
-    parts.join(", ")
-}
-
-pub(super) fn route(result: Result<Choice, NoCandidate>, now: i64, zone: &Zone) -> (String, bool) {
-    match result {
-        Ok(choice) => (choice.account, false),
-        Err(NoCandidate::Limited { reset_at: Some(at) }) => {
-            let until = Stamp::until(at, now, zone);
-            (
-                format!(
-                    "Every account is limited until {} ({})",
-                    until.local, until.ago
-                ),
-                true,
-            )
-        }
-        Err(NoCandidate::Limited { reset_at: None }) => {
-            ("Every account is limited".to_owned(), true)
-        }
-        Err(NoCandidate::UnknownModel | NoCandidate::Unsupported(_)) => {
-            ("No account serves it".to_owned(), true)
-        }
+    PoolSummary {
+        window_key: label.to_owned(),
+        window_label: window_label(label),
+        left,
+        known,
+        unknown,
+        signed_out,
+        next_reset,
     }
 }
 

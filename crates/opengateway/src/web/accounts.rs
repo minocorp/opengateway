@@ -1,134 +1,90 @@
-use askama::Template;
-use axum::Form;
+use std::collections::HashMap;
+
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::Response;
-use serde::Deserialize;
+use axum::response::{IntoResponse as _, Response};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::chart::duration;
-use super::frame::{Ctx, Flash, Frame, Tab};
 use super::login::{self, Target};
+use super::quota::{self, AccountBurn};
 use super::stats;
-use super::usage::{self, AccountChart};
-use super::view::{self, AccountRow, Pool, Stamp};
-use super::{Web, failure, fragment, html, redirect_with, see_other, segment};
+use super::view::{self, AccountState, WindowSnapshot};
+use super::zone::Ctx;
+use super::{Web, error_json, failure, field_error};
 use crate::account::Secret;
 use crate::clock;
-use crate::display::{PROVIDERS, kind_label, method_text, provider_title};
+use crate::display::{PROVIDERS, method_text, provider_title};
 use crate::format;
 use crate::ops;
 use crate::provider::{Billing, Kind, Method, Provider, can_query_usage};
 
-const APIS: [(&str, &str); 3] = [
-    ("chat", "OpenAI Chat Completions (/v1/chat/completions)"),
-    ("responses", "OpenAI Responses (/v1/responses)"),
-    ("messages", "Anthropic Messages (/v1/messages)"),
-];
 const DAY: i64 = 86_400;
 const FIVE_HOURS: i64 = 5 * 3600;
 const RECENT_ROWS: u32 = 500;
 
-#[derive(Template)]
-#[template(path = "admin/accounts.html")]
-struct ListPage {
-    frame: Frame,
-    live: String,
+#[derive(Serialize)]
+struct AccountsBody {
+    now: i64,
+    accounts: Vec<AccountSummary>,
 }
 
-#[derive(Template)]
-#[template(path = "admin/accounts_live.html")]
-struct ListLive {
-    groups: Vec<Group>,
-    updated: String,
+#[derive(Serialize)]
+struct AccountSummary {
+    name: String,
+    provider: String,
+    provider_title: &'static str,
+    kind: &'static str,
+    billing: &'static str,
+    created_at: i64,
+    state: AccountState,
+    windows: Vec<WindowSnapshot>,
+    read_at: Option<i64>,
+    stale: bool,
+    requests_24h: i64,
+    models_count: usize,
+    can_refresh_usage: bool,
+    sign_in_mode: &'static str,
+    secret_label: Option<&'static str>,
 }
 
-struct Group {
+#[derive(Serialize)]
+struct MethodsBody {
+    providers: Vec<ProviderMethods>,
+    apis: Vec<ApiOption>,
+}
+
+#[derive(Serialize)]
+struct ProviderMethods {
+    provider: String,
     title: &'static str,
-    pools: Vec<Pool>,
-    rows: Vec<AccountRow>,
+    methods: Vec<MethodOption>,
 }
 
-#[derive(Template)]
-#[template(path = "admin/account_choose.html")]
-struct ChoosePage {
-    frame: Frame,
-    groups: Vec<KindGroup>,
-}
-
-struct KindGroup {
-    title: &'static str,
-    options: Vec<KindOption>,
-}
-
-struct KindOption {
+#[derive(Serialize)]
+struct MethodOption {
+    method: String,
     label: &'static str,
     hint: String,
     billing: &'static str,
-    path: String,
-}
-
-#[derive(Template)]
-#[template(path = "admin/account_new.html")]
-struct NewPage {
-    frame: Frame,
-    heading: String,
-    hint: String,
-    action: String,
-    name: String,
+    default_name: String,
+    flow: bool,
+    custom: bool,
     secret_label: Option<&'static str>,
     secret_hint: &'static str,
-    custom: bool,
-    url: String,
-    api: String,
-    apis: [(&'static str, &'static str); 3],
-    flow: bool,
-    error: Option<Problem>,
 }
 
-struct Problem {
-    field: &'static str,
-    text: String,
-}
-
-#[derive(Template)]
-#[template(path = "admin/account.html")]
-struct DetailPage {
-    frame: Frame,
-    name: String,
-    path: String,
-    provider: &'static str,
-    kind: &'static str,
-    added: Stamp,
-    state: view::StateView,
-    windows: Vec<view::WindowRow>,
-    read: Option<Stamp>,
-    charts: Vec<AccountChart>,
-    facts: Vec<(String, String)>,
-    sessions: Vec<SessionLine>,
-    errors: Vec<(Stamp, String, String)>,
-    models: Vec<String>,
-    sign_in: SignIn,
-    usage: bool,
-    billing: &'static str,
-}
-
-struct SessionLine {
-    href: String,
-    short: String,
-    key: String,
-    model: String,
-    at: Stamp,
-}
-
-enum SignIn {
-    Flow,
-    Paste(&'static str),
-    None,
+#[derive(Serialize)]
+struct ApiOption {
+    id: &'static str,
+    label: &'static str,
 }
 
 #[derive(Deserialize)]
-pub(super) struct NewForm {
+pub(super) struct CreateRequest {
+    provider: String,
+    method: String,
     name: String,
     #[serde(default)]
     secret: String,
@@ -138,169 +94,261 @@ pub(super) struct NewForm {
     api: String,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum CreateResponse {
+    Added {
+        name: String,
+        message: String,
+        warn: bool,
+    },
+    Login {
+        login_id: String,
+    },
+}
+
 #[derive(Deserialize)]
-pub(super) struct SecretForm {
+pub(super) struct SecretRequest {
     #[serde(default)]
     secret: String,
 }
 
 #[derive(Deserialize)]
-pub(super) struct RenameForm {
+pub(super) struct RenameRequest {
     new_name: String,
 }
 
 #[derive(Deserialize)]
-pub(super) struct ConfirmForm {
+pub(super) struct RemoveRequest {
     confirm: String,
 }
 
-pub(super) async fn page(State(web): State<Web>, ctx: Ctx) -> Response {
-    match list(&web, &ctx).await {
-        Ok(live) => html(
-            StatusCode::OK,
-            &ListPage {
-                frame: ctx.frame(Some(Tab::Accounts), "Accounts"),
-                live,
-            },
-        ),
-        Err(error) => failure(&error),
-    }
+#[derive(Serialize)]
+struct ActionResult {
+    message: String,
+    warn: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
-pub(super) async fn live(State(web): State<Web>, ctx: Ctx) -> Response {
-    fragment(list(&web, &ctx).await)
+#[derive(Serialize)]
+struct AccountDetailBody {
+    now: i64,
+    name: String,
+    provider: String,
+    provider_title: &'static str,
+    kind: &'static str,
+    billing: &'static str,
+    created_at: i64,
+    state: AccountState,
+    windows: Vec<WindowSnapshot>,
+    read_at: Option<i64>,
+    stale: bool,
+    sign_in_mode: &'static str,
+    secret_label: Option<&'static str>,
+    can_refresh_usage: bool,
+    stats: AccountStats,
+    burns: Vec<NamedBurn>,
+    sessions: Vec<SessionSummary>,
+    errors: Vec<ErrorSummary>,
+    models: Vec<String>,
 }
 
-async fn list(web: &Web, ctx: &Ctx) -> anyhow::Result<String> {
-    let (accounts, catalog) = ops::with_store(&web.0.home, |store| {
-        Ok((store.accounts()?, store.catalog()?))
+#[derive(Serialize)]
+struct NamedBurn {
+    title: String,
+    burn: AccountBurn,
+}
+
+#[derive(Serialize)]
+struct AccountStats {
+    requests_24h: i64,
+    limits_24h: i64,
+    errors_24h: i64,
+    input_5h: i64,
+    cache_ratio_5h: Option<f64>,
+    output_5h: i64,
+    p50_ms: Option<i64>,
+    p95_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct SessionSummary {
+    id: String,
+    short: String,
+    key: Option<String>,
+    model: String,
+    last_ts: i64,
+}
+
+#[derive(Serialize)]
+struct ErrorSummary {
+    id: i64,
+    ts: i64,
+    message: String,
+}
+
+pub(super) async fn list(State(web): State<Web>, ctx: Ctx) -> Response {
+    let since = ctx.now - DAY;
+    let loaded = ops::with_store(&web.0.home, move |store| {
+        Ok((
+            store.accounts()?,
+            store.catalog()?,
+            store.log_points(since)?,
+        ))
     })
-    .await?;
-    let groups = PROVIDERS
-        .into_iter()
-        .filter_map(|provider| {
-            let rows: Vec<AccountRow> = view::sorted(&accounts, provider, ctx.now)
-                .into_iter()
-                .map(|account| {
-                    view::account_row(account, view::serves(&catalog, account), ctx.now, &ctx.zone)
-                })
-                .collect();
-            (!rows.is_empty()).then(|| Group {
-                title: provider_title(provider),
-                pools: view::pools(&accounts, provider, ctx.now, &ctx.zone)
-                    .into_iter()
-                    .filter(|pool| pool.count > 1)
-                    .collect(),
-                rows,
-            })
-        })
-        .collect();
-    Ok(ListLive {
-        groups,
-        updated: ctx.zone.strftime(ctx.now, "%H:%M:%S"),
+    .await;
+    let (accounts, catalog, points) = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => return failure(&error),
+    };
+
+    let mut reqs_by_account: HashMap<String, i64> = HashMap::new();
+    for point in &points {
+        if let Some(name) = &point.account {
+            *reqs_by_account.entry(name.clone()).or_default() += 1;
+        }
     }
-    .render()?)
+
+    let mut out = Vec::new();
+    for provider in PROVIDERS {
+        for account in view::sorted(&accounts, provider, ctx.now) {
+            let models_count = catalog
+                .models()
+                .filter(|(owner, _, _)| *owner == account.name)
+                .count();
+            let (sign_in_mode, secret_lbl) = sign_in_info(account.kind);
+            out.push(AccountSummary {
+                name: account.name.clone(),
+                provider: provider.to_string(),
+                provider_title: provider_title(provider),
+                kind: view::account_kind_label(account),
+                billing: view::billing_str(account.kind.billing()),
+                created_at: account.created_at,
+                state: view::state(account, models_count > 0, ctx.now),
+                windows: view::windows(account, ctx.now),
+                read_at: account.usage_at,
+                stale: account
+                    .usage_at
+                    .is_some_and(|at| ctx.now - at > view::STALE_SECS),
+                requests_24h: reqs_by_account
+                    .get(&account.name)
+                    .copied()
+                    .unwrap_or_default(),
+                models_count,
+                can_refresh_usage: can_query_usage(account.kind),
+                sign_in_mode,
+                secret_label: secret_lbl,
+            });
+        }
+    }
+    Json(AccountsBody {
+        now: ctx.now,
+        accounts: out,
+    })
+    .into_response()
 }
 
-pub(super) async fn choose(ctx: Ctx) -> Response {
-    let groups = PROVIDERS
+pub(super) async fn methods(State(web): State<Web>) -> Response {
+    let existing = match ops::account::list(&web.0.home).await {
+        Ok(accounts) => accounts,
+        Err(error) => return failure(&error),
+    };
+    let providers = PROVIDERS
         .into_iter()
-        .map(|provider| KindGroup {
+        .map(|provider| ProviderMethods {
+            provider: provider.to_string(),
             title: provider_title(provider),
-            options: provider
+            methods: provider
                 .methods()
                 .iter()
                 .filter_map(|method| Kind::new(provider, *method).ok())
                 .map(|kind| {
                     let (label, hint) = method_text(provider, kind.method());
-                    KindOption {
+                    let custom = provider == Provider::Custom;
+                    let needs_paste = ops::account::needs_paste(kind);
+                    MethodOption {
+                        method: kind.method().to_string(),
                         label,
                         hint: format::capitalize(hint),
                         billing: match (provider, kind.billing()) {
-                            (Provider::Custom, _) => "",
-                            (_, Billing::Sub) => "Subscription",
-                            (_, Billing::Api) => "Pay as you go",
+                            (Provider::Custom, _) => "endpoint",
+                            (_, Billing::Sub) => "subscription",
+                            (_, Billing::Api) => "pay_as_you_go",
                         },
-                        path: format!("{provider}/{}", kind.method()),
+                        default_name: ops::account::default_name(&existing, kind),
+                        flow: !custom && !needs_paste,
+                        custom,
+                        secret_label: (custom || needs_paste).then(|| secret_label(kind)),
+                        secret_hint: secret_hint(kind),
                     }
                 })
                 .collect(),
         })
         .collect();
-    html(
-        StatusCode::OK,
-        &ChoosePage {
-            frame: ctx.frame(Some(Tab::Accounts), "Add account"),
-            groups,
-        },
-    )
+    Json(MethodsBody {
+        providers,
+        apis: vec![
+            ApiOption {
+                id: "chat",
+                label: "OpenAI Chat Completions (/v1/chat/completions)",
+            },
+            ApiOption {
+                id: "responses",
+                label: "OpenAI Responses (/v1/responses)",
+            },
+            ApiOption {
+                id: "messages",
+                label: "Anthropic Messages (/v1/messages)",
+            },
+        ],
+    })
+    .into_response()
 }
 
-pub(super) async fn new_form(
-    State(web): State<Web>,
-    ctx: Ctx,
-    Path((provider, method)): Path<(String, String)>,
-) -> Response {
-    let Some(kind) = parse_kind(&provider, &method) else {
-        return super::missing(&ctx);
+pub(super) async fn create(State(web): State<Web>, Json(body): Json<CreateRequest>) -> Response {
+    let Some(kind) = parse_kind(&body.provider, &body.method) else {
+        return error_json(StatusCode::BAD_REQUEST, "unknown provider or method");
     };
-    let name = match ops::account::list(&web.0.home).await {
-        Ok(accounts) => ops::account::default_name(&accounts, kind),
-        Err(error) => return failure(&error),
-    };
-    let form = NewForm {
-        name,
-        secret: String::new(),
-        url: String::new(),
-        api: "chat".to_owned(),
-    };
-    new_page(&ctx, kind, &form, None, StatusCode::OK)
-}
-
-pub(super) async fn create(
-    State(web): State<Web>,
-    ctx: Ctx,
-    Path((provider, method)): Path<(String, String)>,
-    Form(form): Form<NewForm>,
-) -> Response {
-    let Some(kind) = parse_kind(&provider, &method) else {
-        return super::missing(&ctx);
-    };
-    let invalid = |field: &'static str, text: String| {
-        new_page(
-            &ctx,
-            kind,
-            &form,
-            Some(Problem { field, text }),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-    };
-    let name = form.name.trim().to_owned();
+    let name = body.name.trim().to_owned();
     let taken: Vec<String> = match ops::account::list(&web.0.home).await {
         Ok(accounts) => accounts.into_iter().map(|account| account.name).collect(),
         Err(error) => return failure(&error),
     };
     if let Err(error) = ops::name::check(&name, &taken) {
-        return invalid("name", format!("Name: {error}"));
+        return field_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name",
+            format!("Name: {error}"),
+        );
     }
     let secret = if kind.provider() == Provider::Custom {
-        let url = form.url.trim();
+        let url = body.url.trim();
         if !Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
-            return invalid("url", "Enter an http or https URL.".to_owned());
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "url",
+                "Enter an http or https URL.",
+            );
         }
-        if crate::forward::parse_api(&form.api).is_none() {
-            return invalid("api", "Choose the API the endpoint speaks.".to_owned());
+        if crate::forward::parse_api(&body.api).is_none() {
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "api",
+                "Choose the API the endpoint speaks.",
+            );
         }
-        let key = form.secret.trim();
+        let key = body.secret.trim();
         Secret::Custom {
             url: url.to_owned(),
-            api: form.api.clone(),
+            api: body.api.clone(),
             key: (!key.is_empty()).then(|| key.to_owned()),
         }
     } else if ops::account::needs_paste(kind) {
-        let value = form.secret.trim();
+        let value = body.secret.trim();
         if value.is_empty() {
-            return invalid(
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
                 "secret",
                 format!("Paste the {}.", secret_label(kind).to_lowercase()),
             );
@@ -308,153 +356,58 @@ pub(super) async fn create(
         ops::account::pasted_secret(kind, value.to_owned(), clock::now())
     } else {
         return match login::start(&web, kind, Target::New(name)).await {
-            Ok(id) => see_other(&format!("/logins/{id}")),
-            Err(error) => invalid("flow", format!("Could not start the sign-in: {error:#}")),
+            Ok(login_id) => Json(CreateResponse::Login { login_id }).into_response(),
+            Err(error) => error_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Could not start the sign-in: {error:#}"),
+            ),
         };
     };
     if let Err(error) = ops::account::add(&web.0.home, name.clone(), kind, secret).await {
-        return invalid("name", format!("{error:#}"));
+        return field_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name",
+            format!("{error:#}"),
+        );
     }
-    let flash = added(&web, &name).await;
-    redirect_with(&account_path(&name), &flash)
+    let (message, warn) = added_summary(&web, &name).await;
+    Json(CreateResponse::Added {
+        name,
+        message,
+        warn,
+    })
+    .into_response()
 }
 
-// A new account is useful only once OpenGateway knows its models, so adding one fetches them right away,
-// as the CLI and the TUI do.
-pub(super) async fn added(web: &Web, name: &str) -> Flash {
+pub(super) async fn added_summary(web: &Web, name: &str) -> (String, bool) {
     match ops::model::refresh(&web.0.home, &web.0.http, Some(name)).await {
         Ok(report) => match report.into_iter().next().map(|refreshed| refreshed.result) {
-            Some(Ok(count)) => Flash::done(format!(
-                "Added {name} with {}.",
-                format::noun(i64::try_from(count).unwrap_or(i64::MAX), "model", "models")
-            )),
-            Some(Err(error)) => Flash::failed(format!(
-                "Added {name}. Fetching its model list failed, so OpenGateway sends it nothing yet: {error}"
-            )),
-            None => Flash::done(format!("Added {name}.")),
+            Some(Ok(count)) => (
+                format!(
+                    "Added {name} with {}.",
+                    format::noun(i64::try_from(count).unwrap_or(i64::MAX), "model", "models")
+                ),
+                false,
+            ),
+            Some(Err(error)) => (
+                format!("Added {name}, but fetching its model list failed: {error}"),
+                true,
+            ),
+            None => (format!("Added {name}."), false),
         },
-        Err(error) => Flash::failed(format!(
-            "Added {name}. Fetching its model list failed, so OpenGateway sends it nothing yet: {error:#}"
-        )),
+        Err(error) => (
+            format!("Added {name}, but fetching its model list failed: {error:#}"),
+            true,
+        ),
     }
 }
 
 pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<String>) -> Response {
-    detail_page(&web, &ctx, &name).await
-}
-
-pub(super) async fn sign_in_again(
-    State(web): State<Web>,
-    ctx: Ctx,
-    Path(name): Path<String>,
-    Form(form): Form<SecretForm>,
-) -> Response {
     let Ok(account) = ops::account::find(&web.0.home, &name).await else {
-        return super::missing(&ctx);
+        return error_json(StatusCode::NOT_FOUND, "account not found");
     };
-    let back = account_path(&name);
-    match sign_in(account.kind) {
-        SignIn::Flow => match login::start(&web, account.kind, Target::Again(name.clone())).await {
-            Ok(id) => see_other(&format!("/logins/{id}")),
-            Err(error) => redirect_with(
-                &back,
-                &Flash::failed(format!("Could not start the sign-in: {error:#}")),
-            ),
-        },
-        SignIn::Paste(label) => {
-            let value = form.secret.trim();
-            if value.is_empty() {
-                return redirect_with(
-                    &back,
-                    &Flash::failed(format!("Paste the new {}.", label.to_lowercase())),
-                );
-            }
-            let secret = ops::account::pasted_secret(account.kind, value.to_owned(), clock::now());
-            let flash = match ops::account::relogin(&web.0.home, &name, secret).await {
-                Ok(()) => Flash::done(format!("Replaced the {} for {name}.", label.to_lowercase())),
-                Err(error) => Flash::failed(format!("{error:#}")),
-            };
-            redirect_with(&back, &flash)
-        }
-        SignIn::None => see_other(&back),
-    }
-}
-
-pub(super) async fn refresh_usage(State(web): State<Web>, Path(name): Path<String>) -> Response {
-    let flash = match ops::account::refresh_usage(&web.0.home, &web.0.http, &name).await {
-        Ok(()) => Flash::done("Usage refreshed."),
-        Err(error) => Flash::failed(format!("Usage refresh failed: {error:#}")),
-    };
-    redirect_with(&account_path(&name), &flash)
-}
-
-pub(super) async fn refresh_account_models(
-    State(web): State<Web>,
-    Path(name): Path<String>,
-) -> Response {
-    let flash = match ops::model::refresh(&web.0.home, &web.0.http, Some(&name)).await {
-        Ok(report) => match report.into_iter().next().map(|refreshed| refreshed.result) {
-            Some(Ok(count)) => Flash::done(format!(
-                "Fetched {}.",
-                format::noun(i64::try_from(count).unwrap_or(i64::MAX), "model", "models")
-            )),
-            Some(Err(error)) => Flash::failed(format!("Model list failed: {error}")),
-            None => Flash::failed(format!("There is no account named {name}.")),
-        },
-        Err(error) => Flash::failed(format!("Model list failed: {error:#}")),
-    };
-    redirect_with(&account_path(&name), &flash)
-}
-
-pub(super) async fn rename(
-    State(web): State<Web>,
-    Path(name): Path<String>,
-    Form(form): Form<RenameForm>,
-) -> Response {
-    let new_name = form.new_name.trim();
-    if new_name == name {
-        return see_other(&account_path(&name));
-    }
-    match ops::account::rename(&web.0.home, &name, new_name).await {
-        Ok(()) => redirect_with(
-            &account_path(new_name),
-            &Flash::done(format!("Renamed {name} to {new_name}.")),
-        ),
-        Err(error) => redirect_with(
-            &account_path(&name),
-            &Flash::failed(format!("Could not rename: {error:#}")),
-        ),
-    }
-}
-
-pub(super) async fn remove(
-    State(web): State<Web>,
-    Path(name): Path<String>,
-    Form(form): Form<ConfirmForm>,
-) -> Response {
-    if form.confirm.trim() != name {
-        return redirect_with(
-            &account_path(&name),
-            &Flash::failed(format!(
-                "Not removed. The name you typed does not match {name}."
-            )),
-        );
-    }
-    match ops::account::remove(&web.0.home, &name).await {
-        Ok(()) => redirect_with("/accounts", &Flash::done(format!("Removed {name}."))),
-        Err(error) => redirect_with(
-            &account_path(&name),
-            &Flash::failed(format!("Could not remove: {error:#}")),
-        ),
-    }
-}
-
-async fn detail_page(web: &Web, ctx: &Ctx, name: &str) -> Response {
-    let Ok(account) = ops::account::find(&web.0.home, name).await else {
-        return super::missing(ctx);
-    };
-    let wanted = name.to_owned();
-    let wanted_rows = name.to_owned();
+    let wanted = name.clone();
+    let wanted_rows = name.clone();
     let since = ctx.now - DAY;
     let loaded = ops::with_store(&web.0.home, move |store| {
         Ok((
@@ -468,8 +421,11 @@ async fn detail_page(web: &Web, ctx: &Ctx, name: &str) -> Response {
         Ok(loaded) => loaded,
         Err(error) => return failure(&error),
     };
-    let charts = match usage::account_charts(web, ctx, &account).await {
-        Ok(charts) => charts,
+    let burns = match quota::account_burns(&web, &account, ctx.now).await {
+        Ok(burns) => burns
+            .into_iter()
+            .map(|(title, burn)| NamedBurn { title, burn })
+            .collect(),
         Err(error) => return failure(&error),
     };
     let mine: Vec<_> = points
@@ -477,73 +433,40 @@ async fn detail_page(web: &Web, ctx: &Ctx, name: &str) -> Response {
         .filter(|point| point.account.as_deref() == Some(wanted.as_str()))
         .collect();
     let mut day = stats::total(&mine);
-    let five: Vec<_> = mine
+    let five_points: Vec<_> = mine
         .iter()
         .filter(|point| point.ts >= ctx.now - FIVE_HOURS)
         .cloned()
         .collect();
-    let five = stats::total(&five);
-    let mut facts = vec![
-        (
-            "Last 24 hours".to_owned(),
-            format!(
-                "{}, {}, {}",
-                format::noun(day.requests, "request", "requests"),
-                format::noun(day.limits, "limit", "limits"),
-                format::noun(day.errors, "error", "errors")
-            ),
-        ),
-        (
-            "Tokens, last 5 hours".to_owned(),
-            format!(
-                "{} in{}, {} out",
-                format::compact(five.input()),
-                five.cache_ratio().map_or_else(String::new, |ratio| format!(
-                    " ({}% cached)",
-                    format::percent(ratio)
-                )),
-                format::compact(five.output)
-            ),
-        ),
-    ];
-    if let Some(p50) = day.percentile(0.5) {
-        let p95 = day.percentile(0.95).unwrap_or(p50);
-        facts.push((
-            "Request time, 24 hours".to_owned(),
-            format!(
-                "{} median, {} at p95",
-                duration(super::chart::float(p50)),
-                duration(super::chart::float(p95))
-            ),
-        ));
-    }
-    let mut sessions: Vec<SessionLine> = Vec::new();
-    let mut errors = Vec::new();
+    let five = stats::total(&five_points);
+
+    let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut errors: Vec<ErrorSummary> = Vec::new();
     for row in recent
         .iter()
         .filter(|row| row.account.as_deref() == Some(wanted.as_str()))
     {
         if let Some(session) = &row.session
-            && sessions.len() < 5
+            && sessions.len() < 8
             && row.ts >= ctx.now - DAY
-            && sessions.iter().all(|line| line.short != short_id(session))
+            && sessions.iter().all(|line| line.id != *session)
         {
-            sessions.push(SessionLine {
-                href: format!("/admin/session/{}", segment(session)),
-                short: short_id(session),
-                key: row.key.clone().unwrap_or_default(),
+            sessions.push(SessionSummary {
+                short: session.chars().take(8).collect(),
+                id: session.clone(),
+                key: row.key.clone(),
                 model: row.model.clone(),
-                at: Stamp::new(row.ts, ctx.now, &ctx.zone),
+                last_ts: row.ts,
             });
         }
         if let Some(message) = &row.error
-            && errors.len() < 5
+            && errors.len() < 8
         {
-            errors.push((
-                Stamp::new(row.ts, ctx.now, &ctx.zone),
-                message.clone(),
-                format!("/admin/request/{}", row.id),
-            ));
+            errors.push(ErrorSummary {
+                id: row.id,
+                ts: row.ts,
+                message: message.clone(),
+            });
         }
     }
     let mut models: Vec<String> = catalog
@@ -552,71 +475,191 @@ async fn detail_page(web: &Web, ctx: &Ctx, name: &str) -> Response {
         .map(|(_, model, _)| model.to_owned())
         .collect();
     models.sort();
-    let row = view::account_row(&account, !models.is_empty(), ctx.now, &ctx.zone);
-    let page = DetailPage {
-        frame: ctx.frame(Some(Tab::Accounts), account.name.clone()),
-        path: segment(&account.name),
-        provider: provider_title(account.kind.provider()),
-        kind: kind_label(account.kind),
-        added: Stamp::new(account.created_at, ctx.now, &ctx.zone),
-        state: row.state,
-        windows: row.windows,
-        read: row.read,
-        charts,
-        facts,
+    let (sign_in_mode, secret_lbl) = sign_in_info(account.kind);
+
+    Json(AccountDetailBody {
+        now: ctx.now,
+        provider: account.kind.provider().to_string(),
+        provider_title: provider_title(account.kind.provider()),
+        kind: view::account_kind_label(&account),
+        billing: view::billing_str(account.kind.billing()),
+        created_at: account.created_at,
+        state: view::state(&account, !models.is_empty(), ctx.now),
+        windows: view::windows(&account, ctx.now),
+        read_at: account.usage_at,
+        stale: account
+            .usage_at
+            .is_some_and(|at| ctx.now - at > view::STALE_SECS),
+        sign_in_mode,
+        secret_label: secret_lbl,
+        can_refresh_usage: can_query_usage(account.kind),
+        stats: AccountStats {
+            requests_24h: day.requests,
+            limits_24h: day.limits,
+            errors_24h: day.errors,
+            input_5h: five.input(),
+            cache_ratio_5h: five.cache_ratio(),
+            output_5h: five.output,
+            p50_ms: day.percentile(0.5),
+            p95_ms: day.percentile(0.95),
+        },
+        burns,
         sessions,
         errors,
         models,
-        sign_in: sign_in(account.kind),
-        usage: can_query_usage(account.kind),
-        billing: row.billing,
         name: account.name,
-    };
-    html(StatusCode::OK, &page)
+    })
+    .into_response()
 }
 
-fn short_id(session: &str) -> String {
-    session.chars().take(8).collect()
-}
-
-fn new_page(
-    ctx: &Ctx,
-    kind: Kind,
-    form: &NewForm,
-    error: Option<Problem>,
-    status: StatusCode,
+pub(super) async fn sign_in_again(
+    State(web): State<Web>,
+    Path(name): Path<String>,
+    Json(body): Json<SecretRequest>,
 ) -> Response {
-    let custom = kind.provider() == Provider::Custom;
-    let (label, hint) = method_text(kind.provider(), kind.method());
-    html(
-        status,
-        &NewPage {
-            frame: ctx.frame(Some(Tab::Accounts), "Add account"),
-            heading: format!("{} {}", provider_title(kind.provider()), label),
-            hint: format::capitalize(hint),
-            action: format!("/admin/accounts/new/{}/{}", kind.provider(), kind.method()),
-            name: form.name.clone(),
-            secret_label: (custom || ops::account::needs_paste(kind)).then(|| secret_label(kind)),
-            secret_hint: secret_hint(kind),
-            custom,
-            url: form.url.clone(),
-            api: form.api.clone(),
-            apis: APIS,
-            flow: !custom && !ops::account::needs_paste(kind),
-            error,
+    let Ok(account) = ops::account::find(&web.0.home, &name).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    let (mode, label) = sign_in_info(account.kind);
+    match mode {
+        "flow" => match login::start(&web, account.kind, Target::Again(name)).await {
+            Ok(login_id) => Json(CreateResponse::Login { login_id }).into_response(),
+            Err(error) => error_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Could not start the sign-in: {error:#}"),
+            ),
         },
-    )
+        "paste" => {
+            let value = body.secret.trim();
+            if value.is_empty() {
+                return field_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "secret",
+                    format!("Paste the new {}.", label.unwrap_or("key").to_lowercase()),
+                );
+            }
+            let secret = ops::account::pasted_secret(account.kind, value.to_owned(), clock::now());
+            match ops::account::relogin(&web.0.home, &name, secret).await {
+                Ok(()) => Json(ActionResult {
+                    message: format!("Updated credentials for {name}."),
+                    warn: false,
+                    name: Some(name),
+                })
+                .into_response(),
+                Err(error) => error_json(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")),
+            }
+        }
+        _ => error_json(
+            StatusCode::BAD_REQUEST,
+            "this account does not support sign-in",
+        ),
+    }
+}
+
+pub(super) async fn refresh_usage(State(web): State<Web>, Path(name): Path<String>) -> Response {
+    match ops::account::refresh_usage(&web.0.home, &web.0.http, &name).await {
+        Ok(()) => Json(ActionResult {
+            message: "Usage refreshed.".to_owned(),
+            warn: false,
+            name: Some(name),
+        })
+        .into_response(),
+        Err(error) => error_json(
+            StatusCode::BAD_GATEWAY,
+            format!("Usage refresh failed: {error:#}"),
+        ),
+    }
+}
+
+pub(super) async fn refresh_account_models(
+    State(web): State<Web>,
+    Path(name): Path<String>,
+) -> Response {
+    match ops::model::refresh(&web.0.home, &web.0.http, Some(&name)).await {
+        Ok(report) => match report.into_iter().next().map(|refreshed| refreshed.result) {
+            Some(Ok(count)) => Json(ActionResult {
+                message: format!(
+                    "Fetched {}.",
+                    format::noun(i64::try_from(count).unwrap_or(i64::MAX), "model", "models")
+                ),
+                warn: false,
+                name: Some(name),
+            })
+            .into_response(),
+            Some(Err(error)) => error_json(
+                StatusCode::BAD_GATEWAY,
+                format!("Model list failed: {error}"),
+            ),
+            None => error_json(StatusCode::NOT_FOUND, format!("No account named {name}.")),
+        },
+        Err(error) => error_json(
+            StatusCode::BAD_GATEWAY,
+            format!("Model list failed: {error:#}"),
+        ),
+    }
+}
+
+pub(super) async fn rename(
+    State(web): State<Web>,
+    Path(name): Path<String>,
+    Json(body): Json<RenameRequest>,
+) -> Response {
+    let new_name = body.new_name.trim();
+    if new_name == name {
+        return Json(ActionResult {
+            message: "Name unchanged.".to_owned(),
+            warn: false,
+            name: Some(name),
+        })
+        .into_response();
+    }
+    match ops::account::rename(&web.0.home, &name, new_name).await {
+        Ok(()) => Json(ActionResult {
+            message: format!("Renamed {name} to {new_name}."),
+            warn: false,
+            name: Some(new_name.to_owned()),
+        })
+        .into_response(),
+        Err(error) => field_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "new_name",
+            format!("{error:#}"),
+        ),
+    }
+}
+
+pub(super) async fn remove(
+    State(web): State<Web>,
+    Path(name): Path<String>,
+    Json(body): Json<RemoveRequest>,
+) -> Response {
+    if body.confirm.trim() != name {
+        return field_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "confirm",
+            format!("Type {name} to confirm removal."),
+        );
+    }
+    match ops::account::remove(&web.0.home, &name).await {
+        Ok(()) => Json(ActionResult {
+            message: format!("Removed {name}."),
+            warn: false,
+            name: None,
+        })
+        .into_response(),
+        Err(error) => error_json(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")),
+    }
 }
 
 fn parse_kind(provider: &str, method: &str) -> Option<Kind> {
     Kind::new(provider.parse().ok()?, method.parse().ok()?).ok()
 }
 
-fn sign_in(kind: Kind) -> SignIn {
+fn sign_in_info(kind: Kind) -> (&'static str, Option<&'static str>) {
     match kind.method() {
-        Method::Oauth | Method::Siwc | Method::Codex => SignIn::Flow,
-        Method::SetupToken | Method::Plan | Method::Key => SignIn::Paste(secret_label(kind)),
-        Method::Custom => SignIn::None,
+        Method::Oauth | Method::Siwc | Method::Codex => ("flow", None),
+        Method::SetupToken | Method::Plan | Method::Key => ("paste", Some(secret_label(kind))),
+        Method::Custom => ("none", None),
     }
 }
 
@@ -631,15 +674,11 @@ fn secret_label(kind: Kind) -> &'static str {
 fn secret_hint(kind: Kind) -> &'static str {
     match kind.method() {
         Method::SetupToken => {
-            "Run claude setup-token on any machine with Claude Code and paste what it prints."
+            "Run claude setup-token on any machine with Claude Code and paste the output."
         }
-        Method::Custom => "Only if the endpoint asks for one. It is sent as a bearer token.",
+        Method::Custom => "Optional bearer token sent to the endpoint.",
         Method::Oauth | Method::Siwc | Method::Codex | Method::Plan | Method::Key => {
-            "Stored on the OpenGateway server as you enter it and never shown again."
+            "Stored on the OpenGateway server and never shown again."
         }
     }
-}
-
-fn account_path(name: &str) -> String {
-    format!("/account/{}", segment(name))
 }

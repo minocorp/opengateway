@@ -2,20 +2,25 @@
 
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0 AS xx
 
+FROM --platform=$BUILDPLATFORM node:24-alpine AS ui
+RUN corepack enable && corepack prepare pnpm@11.25.0 --activate
+WORKDIR /src/ui
+COPY ui/package.json ui/pnpm-lock.yaml ui/pnpm-workspace.yaml ./
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
+    pnpm install --frozen-lockfile
+COPY ui/ ./
+RUN pnpm build
+
 FROM --platform=$BUILDPLATFORM alpine:3.24 AS build
 COPY --from=xx / /
 RUN apk add --no-cache clang gcc lld musl-dev rustup
 ENV PATH=/root/.cargo/bin:$PATH
 WORKDIR /src
-# rust-toolchain.toml is the only place that names the Rust version.
 COPY rust-toolchain.toml .
 RUN rustup-init -y --no-modify-path --profile minimal --default-toolchain none \
     && rustup toolchain install
 COPY . .
-# Download once, before the build splits per platform, and cache only the parts of the Cargo home
-# that Cargo says to cache: each platform unpacks registry/src on its own.
-# https://github.com/tonistiigi/xx#rust
-# https://doc.rust-lang.org/cargo/guide/cargo-home.html#caching-the-cargo-home-in-ci
+COPY --from=ui /src/ui/dist /src/ui/dist
 RUN --mount=type=cache,target=/root/.cargo/registry/index \
     --mount=type=cache,target=/root/.cargo/registry/cache \
     --mount=type=cache,target=/root/.cargo/git/db \
@@ -26,7 +31,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry/index \
     --mount=type=cache,target=/root/.cargo/registry/cache \
     --mount=type=cache,target=/root/.cargo/git/db \
     --mount=type=cache,target=/src/target,id=target-$TARGETPLATFORM \
-    xx-cargo build --release --locked --offline --package opengateway --target-dir target \
+    OPENGATEWAY_REQUIRE_UI=1 xx-cargo build --release --locked --offline --package opengateway --target-dir target \
     && xx-verify --static target/$(xx-cargo --print-target-triple)/release/opengateway \
     && cp target/$(xx-cargo --print-target-triple)/release/opengateway /opengateway \
     && mkdir /data
