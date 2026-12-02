@@ -86,6 +86,7 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
+          package-manager-cache: false
       - run: pnpm --dir ui install --frozen-lockfile && pnpm --dir ui build
       - run: rustup toolchain install
       - run: cargo build --release --locked --package opengateway --target aarch64-apple-darwin
