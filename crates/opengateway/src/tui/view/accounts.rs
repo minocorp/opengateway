@@ -3,7 +3,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use super::{Env, Filter, draw, empty, heading, panes};
+use super::{Env, Filter, draw, empty, heading, panes, render_divider};
 use crate::account::Account;
 use crate::display::{
     Health, PROVIDERS, health, kind_label, provider_title, rank, tightest, window_label,
@@ -233,6 +233,7 @@ impl State {
         if let Some(detail) = panes.detail
             && let Some(account) = self.selected(env)
         {
+            render_divider(frame, panes.divider);
             draw(
                 frame,
                 detail,
@@ -260,9 +261,7 @@ impl State {
             .skip(range.start)
             .take(range.len())
             .map(|(index, entry)| match entry {
-                Entry::Header(provider) => {
-                    Line::styled(format!(" {}", provider_title(*provider)), Theme::bold())
-                }
+                Entry::Header(provider) => provider_header(*provider, env),
                 Entry::Spacer => Line::raw(""),
                 Entry::Account(account) => {
                     let chosen = index == self.list.index();
@@ -272,6 +271,43 @@ impl State {
             .collect();
         draw(frame, area, lines);
     }
+}
+
+fn provider_header(provider: Provider, env: &Env<'_>) -> Line<'static> {
+    let accounts: Vec<&Account> = env
+        .snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.kind.provider() == provider)
+        .collect();
+    let total = accounts.len();
+    let ready = accounts
+        .iter()
+        .filter(|a| matches!(health(a, env.clock.now), Health::Ready))
+        .count();
+    let mut left_sum = 0.0_f64;
+    let mut known_subs = 0_usize;
+    for account in &accounts {
+        if account.kind.billing() != Billing::Sub {
+            continue;
+        }
+        if matches!(health(account, env.clock.now), Health::SignedOut(_)) {
+            continue;
+        }
+        if let Some(window) = account.usage.as_ref().and_then(tightest) {
+            left_sum += (1.0 - window.used).clamp(0.0, 1.0);
+            known_subs += 1;
+        }
+    }
+    let summary = if known_subs > 0 {
+        format!("  {ready}/{total} ready  {left_sum:.1}× left")
+    } else {
+        format!("  {ready}/{total} ready")
+    };
+    Line::from(vec![
+        Span::styled(format!(" {}", provider_title(provider)), Theme::bold()),
+        Span::styled(summary, Theme::dim()),
+    ])
 }
 
 fn relogin(account: &Account) -> Reply {

@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
-use super::{Env, Filter, draw, empty, heading, panes};
+use super::{Env, Filter, draw, empty, heading, panes, render_divider};
 use crate::format;
 use crate::ops::key;
 use crate::ops::snapshot::KeyInfo;
@@ -264,6 +264,7 @@ impl State {
         if let Some(detail) = panes.detail
             && let Some(key) = self.selected(env)
         {
+            render_divider(frame, panes.divider);
             self.render_detail(frame, detail, key, env);
         }
     }
