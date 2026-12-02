@@ -1,17 +1,15 @@
-use askama::Template;
+use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
+use serde::Serialize;
 
-use super::chart::{Bar, BarChart, Key, KeyMark, Scale, Slot, Svg, duration};
-use super::frame::{Ctx, Frame, Tab};
 use super::stats::{self, Buckets, By, Range};
-use super::view::{self, AccountRow, Pool};
-use super::{Web, failure, fragment, html, segment};
+use super::view::{self, RouteInfo};
+use super::zone::Ctx;
+use super::{Web, failure};
 use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::display::{Health, PROVIDERS, health, provider_title};
-use crate::format;
 use crate::ops::{self, model};
 use crate::store::Point;
 
@@ -19,52 +17,77 @@ const HOUR: i64 = 3600;
 const DAY: i64 = 86_400;
 const ROUTES: usize = 8;
 
-#[derive(Template)]
-#[template(path = "admin/overview.html")]
-struct Page {
-    frame: Frame,
-    live: String,
-}
-
-#[derive(Template)]
-#[template(path = "admin/overview_live.html")]
-struct Live {
-    verdict: String,
-    verdict_tone: &'static str,
-    hour: String,
+#[derive(Serialize)]
+struct OverviewBody {
+    now: i64,
+    zone: String,
+    accounts_total: usize,
+    accounts_ready: usize,
+    keys_total: usize,
     attention: Vec<Attention>,
-    onboarding: Onboarding,
-    routes: Vec<Route>,
+    summary: Summary,
+    series: Vec<HourBucket>,
+    providers: Vec<ProviderPool>,
+    routes: Vec<RouteRow>,
     more_routes: usize,
-    groups: Vec<Group>,
-    day: Svg,
-    day_facts: Vec<(String, String)>,
-    updated: String,
 }
 
-struct Onboarding {
-    accounts: bool,
-    keys: bool,
-}
-
+#[derive(Serialize)]
 struct Attention {
     tone: &'static str,
-    what: String,
-    why: String,
-    link: Option<(&'static str, String)>,
+    title: String,
+    detail: String,
+    kind: &'static str,
+    target: String,
+    action_label: &'static str,
 }
 
-struct Route {
-    model: String,
-    requests: String,
-    next: String,
-    blocked: bool,
+#[derive(Serialize)]
+struct Summary {
+    requests_24h: i64,
+    requests_1h: i64,
+    uncached: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+    cache_ratio: Option<f64>,
+    p50_ms: Option<i64>,
+    p95_ms: Option<i64>,
+    limits_24h: i64,
+    errors_24h: i64,
 }
 
-struct Group {
+#[derive(Serialize)]
+struct HourBucket {
+    start: i64,
+    end: i64,
+    requests: i64,
+    uncached: i64,
+    cache_read: i64,
+    cache_write: i64,
+    output: i64,
+    limits: i64,
+    errors: i64,
+}
+
+#[derive(Serialize)]
+struct ProviderPool {
+    provider: String,
     title: &'static str,
-    pools: Vec<Pool>,
-    rows: Vec<AccountRow>,
+    total: usize,
+    ready: usize,
+    subs_count: usize,
+    peak_label: Option<String>,
+    peak_used: Option<f64>,
+    peak_reset_at: Option<i64>,
+    next_account: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RouteRow {
+    model: String,
+    requests: i64,
+    route: RouteInfo,
 }
 
 struct Data {
@@ -92,194 +115,176 @@ async fn load(web: &Web, now: i64) -> anyhow::Result<Data> {
     })
 }
 
-pub(super) async fn page(State(web): State<Web>, ctx: Ctx) -> Response {
-    match load(&web, ctx.now)
-        .await
-        .and_then(|data| render(&data, &ctx))
-    {
-        Ok(live) => html(
-            StatusCode::OK,
-            &Page {
-                frame: ctx.frame(Some(Tab::Overview), "Overview"),
-                live,
-            },
-        ),
-        Err(error) => failure(&error),
-    }
-}
-
-pub(super) async fn live(State(web): State<Web>, ctx: Ctx) -> Response {
-    fragment(
-        load(&web, ctx.now)
-            .await
-            .and_then(|data| render(&data, &ctx)),
-    )
-}
-
-fn render(data: &Data, ctx: &Ctx) -> anyhow::Result<String> {
+pub(super) async fn get(State(web): State<Web>, ctx: Ctx) -> Response {
+    let data = match load(&web, ctx.now).await {
+        Ok(data) => data,
+        Err(error) => return failure(&error),
+    };
     let now = ctx.now;
-    let zone = &ctx.zone;
-    let routes = routes(data, ctx);
-    let attention = attention(data, &routes, ctx);
-    let usable = data
+    let all_routes = routes(&data, now);
+    let attention = attention(&data, &all_routes, now);
+    let accounts_ready = data
         .accounts
         .iter()
         .filter(|account| {
-            matches!(health(account, now), Health::Ready)
-                && data
-                    .catalog
-                    .models()
-                    .any(|(name, _, _)| name == account.name)
+            matches!(health(account, now), Health::Ready) && view::serves(&data.catalog, account)
         })
         .count();
-    let total = data.accounts.len();
-    let failed = data
-        .points
-        .iter()
-        .filter(|point| point.ts >= now - HOUR && point.failed && !point.limit)
-        .count();
-    let (verdict, verdict_tone) = match (total, total.saturating_sub(usable)) {
-        (0, _) => ("No accounts yet".to_owned(), "idle"),
-        (all, 0) => (
-            format!(
-                "{} ready",
-                if all == 1 {
-                    "The account is".to_owned()
-                } else {
-                    format!("All {all} accounts are")
-                }
-            ),
-            "ok",
-        ),
-        (_, 1) => ("1 account needs attention".to_owned(), "warn"),
-        (_, many) => (format!("{many} accounts need attention"), "warn"),
-    };
-    let (verdict, verdict_tone) = match (failed, verdict_tone) {
-        (0, _) => (verdict, verdict_tone),
-        (count, tone) => (
-            format!(
-                "{verdict}, and {} failed in the last hour",
-                format::noun(
-                    i64::try_from(count).unwrap_or(i64::MAX),
-                    "request",
-                    "requests"
-                )
-            ),
-            if tone == "ok" { "warn" } else { tone },
-        ),
-    };
-    let last_hour: Vec<Point> = data
+    let hour_points: Vec<Point> = data
         .points
         .iter()
         .filter(|point| point.ts >= now - HOUR)
         .cloned()
         .collect();
-    let hour = stats::total(&last_hour);
-    let hour = format!(
-        "Last hour: {}, {}, {}",
-        format::noun(hour.requests, "request", "requests"),
-        format::noun(hour.limits, "limit", "limits"),
-        format::noun(hour.errors, "error", "errors")
-    );
-    let since = Buckets::new(Range::Day, now, zone).since();
+    let hour_totals = stats::total(&hour_points);
+
+    let buckets = Buckets::new(Range::Day, now, &ctx.zone);
+    let since = buckets.since();
     let day_points: Vec<Point> = data
         .points
         .iter()
         .filter(|point| point.ts >= since)
         .cloned()
         .collect();
-    let mut day = stats::total(&day_points);
-    let mut day_facts = vec![
-        ("requests".to_owned(), format::count(day.requests)),
-        ("tokens in".to_owned(), format::compact(day.input())),
-        ("tokens out".to_owned(), format::compact(day.output)),
-    ];
-    if let Some(ratio) = day.cache_ratio() {
-        day_facts.push((
-            "of input cached".to_owned(),
-            format!("{}%", format::percent(ratio)),
-        ));
-    }
-    if let Some(p50) = day.percentile(0.5) {
-        day_facts.push((
-            "median request".to_owned(),
-            duration(super::chart::float(p50)),
-        ));
-    }
-    let live = Live {
-        verdict,
-        verdict_tone,
-        hour,
-        onboarding: Onboarding {
-            accounts: data.accounts.is_empty(),
-            keys: data.keys == 0,
-        },
-        attention,
-        more_routes: routes.len().saturating_sub(ROUTES),
-        routes: routes.into_iter().take(ROUTES).collect(),
-        groups: PROVIDERS
-            .into_iter()
-            .filter_map(|provider| {
-                let rows: Vec<AccountRow> = view::sorted(&data.accounts, provider, now)
-                    .into_iter()
-                    .map(|account| {
-                        view::account_row(account, view::serves(&data.catalog, account), now, zone)
-                    })
-                    .collect();
-                (!rows.is_empty()).then(|| Group {
-                    title: provider_title(provider),
-                    pools: view::pools(&data.accounts, provider, now, zone)
-                        .into_iter()
-                        .filter(|pool| pool.count > 1)
-                        .collect(),
-                    rows,
+    let mut day_totals = stats::total(&day_points);
+    let groups: Vec<String> = ["ok", "limit", "error"].map(str::to_owned).to_vec();
+    let grid = stats::Grid::new(&day_points, &buckets, By::Outcome, &groups);
+    let bucket_totals = grid.bucket_totals();
+    let series = buckets
+        .starts
+        .iter()
+        .enumerate()
+        .zip(bucket_totals)
+        .map(|((index, start), total)| HourBucket {
+            start: *start,
+            end: buckets.bucket_end(index),
+            requests: total.requests,
+            uncached: total.uncached,
+            cache_read: total.cache_read,
+            cache_write: total.cache_write,
+            output: total.output,
+            limits: total.limits,
+            errors: total.errors,
+        })
+        .collect();
+
+    let providers = PROVIDERS
+        .into_iter()
+        .filter_map(|provider| {
+            let sorted = view::sorted(&data.accounts, provider, now);
+            if sorted.is_empty() {
+                return None;
+            }
+            let ready = sorted
+                .iter()
+                .filter(|account| {
+                    matches!(health(account, now), Health::Ready)
+                        && view::serves(&data.catalog, account)
                 })
+                .count();
+            let mut subs_count = 0_usize;
+            let mut peak: Option<(String, f64, Option<i64>)> = None;
+            for account in &sorted {
+                let wins = view::windows(account, now);
+                if !wins.is_empty() {
+                    subs_count += 1;
+                }
+                for win in wins {
+                    if let Some(used) = win.used
+                        && peak.as_ref().is_none_or(|(_, prev, _)| used > *prev)
+                    {
+                        peak = Some((win.label, used, win.reset_at));
+                    }
+                }
+            }
+            let next_account = sorted
+                .iter()
+                .find(|account| {
+                    matches!(health(account, now), Health::Ready)
+                        && view::serves(&data.catalog, account)
+                })
+                .map(|account| account.name.clone());
+            let (peak_label, peak_used, peak_reset_at) = match peak {
+                Some((label, used, reset)) => (Some(label), Some(used), reset),
+                None => (None, None, None),
+            };
+            Some(ProviderPool {
+                provider: provider.to_string(),
+                title: provider_title(provider),
+                total: sorted.len(),
+                ready,
+                subs_count,
+                peak_label,
+                peak_used,
+                peak_reset_at,
+                next_account,
             })
-            .collect(),
-        day: day_chart(&day_points, ctx),
-        day_facts,
-        updated: zone.strftime(now, "%H:%M:%S"),
+        })
+        .collect();
+
+    let more_routes = all_routes.len().saturating_sub(ROUTES);
+    let body = OverviewBody {
+        now,
+        zone: ctx.zone.label(now),
+        accounts_total: data.accounts.len(),
+        accounts_ready,
+        keys_total: data.keys,
+        attention,
+        summary: Summary {
+            requests_24h: day_totals.requests,
+            requests_1h: hour_totals.requests,
+            uncached: day_totals.uncached,
+            cache_read: day_totals.cache_read,
+            cache_write: day_totals.cache_write,
+            output: day_totals.output,
+            cache_ratio: day_totals.cache_ratio(),
+            p50_ms: day_totals.percentile(0.5),
+            p95_ms: day_totals.percentile(0.95),
+            limits_24h: day_totals.limits,
+            errors_24h: day_totals.errors,
+        },
+        series,
+        providers,
+        routes: all_routes.into_iter().take(ROUTES).collect(),
+        more_routes,
     };
-    Ok(live.render()?)
+    Json(body).into_response()
 }
 
-fn attention(data: &Data, routes: &[Route], ctx: &Ctx) -> Vec<Attention> {
-    let now = ctx.now;
+fn attention(data: &Data, routes: &[RouteRow], now: i64) -> Vec<Attention> {
     let mut items = Vec::new();
     for account in &data.accounts {
-        let href = format!("/admin/account/{}", segment(&account.name));
+        let st = view::state(account, view::serves(&data.catalog, account), now);
         match health(account, now) {
-            Health::SignedOut(_) => {
-                let state = view::state(account, true, now, &ctx.zone);
-                items.push(Attention {
-                    tone: "bad",
-                    what: format!("{} cannot take requests", account.name),
-                    why: state.text,
-                    link: state.fix.map(|fix| (fix.label, fix.action)),
-                });
-            }
-            Health::Limited { .. } => {
-                let state = view::state(account, true, now, &ctx.zone);
-                items.push(Attention {
-                    tone: "warn",
-                    what: account.name.clone(),
-                    why: state.text,
-                    link: Some(("Open", href.clone())),
-                });
-            }
-            Health::Ready => {}
-        }
-        let serves = data
-            .catalog
-            .models()
-            .any(|(name, _, _)| name == account.name);
-        if !serves {
-            items.push(Attention {
+            Health::SignedOut(_) => items.push(Attention {
+                tone: "bad",
+                title: account.name.clone(),
+                detail: st.text,
+                kind: "account",
+                target: account.name.clone(),
+                action_label: if st.can_sign_in {
+                    "Sign in again"
+                } else {
+                    "Inspect"
+                },
+            }),
+            Health::Limited { .. } => items.push(Attention {
                 tone: "warn",
-                what: format!("{} serves no models", account.name),
-                why: "OpenGateway sends it nothing until its model list is fetched.".to_owned(),
-                link: Some(("Open", href)),
-            });
+                title: account.name.clone(),
+                detail: st.text,
+                kind: "account",
+                target: account.name.clone(),
+                action_label: "Inspect",
+            }),
+            Health::Ready if !view::serves(&data.catalog, account) => items.push(Attention {
+                tone: "warn",
+                title: account.name.clone(),
+                detail: "Serves no models until its catalog is refreshed".to_owned(),
+                kind: "account",
+                target: account.name.clone(),
+                action_label: "Inspect",
+            }),
+            Health::Ready => {}
         }
     }
     let failed = data
@@ -290,32 +295,32 @@ fn attention(data: &Data, routes: &[Route], ctx: &Ctx) -> Vec<Attention> {
     if failed > 0 {
         items.push(Attention {
             tone: "bad",
-            what: format!(
-                "{} failed in the last hour",
-                format::noun(
-                    i64::try_from(failed).unwrap_or(i64::MAX),
-                    "request",
-                    "requests"
-                )
+            title: format!(
+                "{failed} {} failed in the last hour",
+                if failed == 1 { "request" } else { "requests" }
             ),
-            why: "Limits are not counted here.".to_owned(),
-            link: Some(("Show them", "/admin/activity?outcome=error".to_owned())),
+            detail: "Upstream errors excluding usage limits".to_owned(),
+            kind: "logs_errors",
+            target: String::new(),
+            action_label: "View errors",
         });
     }
-    for route in routes.iter().filter(|route| route.blocked) {
+    for row in routes.iter().filter(|row| row.route.blocked) {
         items.push(Attention {
             tone: "warn",
-            what: route.model.clone(),
-            why: route.next.clone(),
-            link: Some(("Models", "/admin/models".to_owned())),
+            title: row.model.clone(),
+            detail: row.route.message.clone(),
+            kind: "models",
+            target: row.model.clone(),
+            action_label: "Models",
         });
     }
     items
 }
 
-fn routes(data: &Data, ctx: &Ctx) -> Vec<Route> {
+fn routes(data: &Data, now: i64) -> Vec<RouteRow> {
     let mut used: Vec<(String, i64)> = Vec::new();
-    for point in data.points.iter().filter(|point| point.ts >= ctx.now - DAY) {
+    for point in data.points.iter().filter(|point| point.ts >= now - DAY) {
         match used.iter_mut().find(|(name, _)| *name == point.model) {
             Some((_, count)) => *count += 1,
             None => used.push((point.model.clone(), 1)),
@@ -323,71 +328,10 @@ fn routes(data: &Data, ctx: &Ctx) -> Vec<Route> {
     }
     used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     used.into_iter()
-        .map(|(id, count)| {
-            let (next, blocked) = view::route(
-                model::next_in(&data.accounts, &data.catalog, &id, ctx.now),
-                ctx.now,
-                &ctx.zone,
-            );
-            Route {
-                model: id,
-                requests: format::noun(count, "request", "requests"),
-                next,
-                blocked,
-            }
+        .map(|(id, count)| RouteRow {
+            route: view::route(model::next_in(&data.accounts, &data.catalog, &id, now)),
+            model: id,
+            requests: count,
         })
         .collect()
-}
-
-fn day_chart(points: &[Point], ctx: &Ctx) -> Svg {
-    let buckets = Buckets::new(Range::Day, ctx.now, &ctx.zone);
-    let groups: Vec<String> = ["ok", "limit", "error"].map(str::to_owned).to_vec();
-    let grid = stats::Grid::new(points, &buckets, By::Outcome, &groups);
-    let bars = buckets
-        .starts
-        .iter()
-        .zip(&grid.cells)
-        .map(|(start, cells)| Bar {
-            tick: if ctx.zone.local(*start).rem_euclid(6 * HOUR) == 0 {
-                ctx.zone.strftime(*start, "%H:%M")
-            } else {
-                String::new()
-            },
-            head: format!(
-                "{}–{}",
-                ctx.zone.strftime(*start, "%a %H:%M"),
-                ctx.zone.strftime(start + HOUR, "%H:%M")
-            ),
-            values: cells
-                .iter()
-                .map(|cell| super::chart::float(cell.requests))
-                .collect(),
-        })
-        .collect();
-    BarChart {
-        label: "Requests per hour over the last 24 hours, by outcome".to_owned(),
-        scale: Scale::Count,
-        width: super::chart::WIDE,
-        height: 160.0,
-        keys: vec![
-            Key {
-                name: "ok".to_owned(),
-                slot: Slot::Muted,
-                mark: KeyMark::Block,
-            },
-            Key {
-                name: "limit".to_owned(),
-                slot: Slot::Warn,
-                mark: KeyMark::Block,
-            },
-            Key {
-                name: "error".to_owned(),
-                slot: Slot::Bad,
-                mark: KeyMark::Block,
-            },
-        ],
-        bars,
-        first: "Hour".to_owned(),
-    }
-    .render()
 }

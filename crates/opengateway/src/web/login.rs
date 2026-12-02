@@ -1,27 +1,22 @@
 use std::collections::HashMap;
 use std::sync::MutexGuard;
 
-use askama::Template;
-use axum::Form;
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
-use super::frame::{self, Ctx, Flash, Frame, Tab};
-use super::{PREFIX, Web, accounts, html, redirect_with, see_other, segment};
+use super::{Web, accounts, error_json};
 use crate::account::Secret;
 use crate::clock;
 use crate::ops;
 use crate::provider::{Kind, Prompt};
 
-// Longer than every flow's own limit (loopback 10 minutes, device code 15), so a flow ends by
-// itself before its entry is dropped.
 const KEEP_SECS: i64 = 20 * 60;
 
 pub(super) enum Target {
@@ -59,44 +54,46 @@ impl Drop for Login {
 #[derive(Debug, Clone)]
 enum Outcome {
     Waiting,
-    Done(Flash),
+    Done { message: String, warn: bool },
     Failed(String),
 }
 
-#[derive(Template)]
-#[template(path = "admin/sign_in.html")]
-struct SignInPage {
-    frame: Frame,
-    started: String,
-    waiting: bool,
+#[derive(Serialize)]
+struct LoginState {
     id: String,
     name: String,
+    again: bool,
+    started_at: i64,
     link: String,
     instruction: &'static str,
     field: Option<&'static str>,
     code: Option<String>,
-    state: String,
+    phase: &'static str,
+    sent: bool,
+    message: Option<String>,
+    warn: bool,
 }
 
-#[derive(Template)]
-#[template(path = "admin/sign_in_state.html")]
-struct StatePart {
+#[derive(Serialize)]
+struct ActiveLoginSummary {
     id: String,
     name: String,
-    path: String,
-    phase: Phase,
-}
-
-enum Phase {
-    Waiting { sent: bool },
-    Done { message: String, warn: bool },
-    Failed(String),
-    Gone,
+    started_at: i64,
 }
 
 #[derive(Deserialize)]
-pub(super) struct PasteForm {
+pub(super) struct PasteRequest {
     value: String,
+}
+
+#[derive(Serialize)]
+struct RetryResponse {
+    login_id: String,
+}
+
+#[derive(Serialize)]
+struct OkResponse {
+    ok: bool,
 }
 
 pub(super) async fn start(web: &Web, kind: Kind, target: Target) -> anyhow::Result<String> {
@@ -128,7 +125,7 @@ pub(super) async fn start(web: &Web, kind: Kind, target: Target) -> anyhow::Resu
     let task = tokio::spawn(async move {
         let outcome = match session.complete(async { receiver.await.ok() }).await {
             Ok(secret) => match finish(&task_web, kind, target, secret).await {
-                Ok(flash) => Outcome::Done(flash),
+                Ok((message, warn)) => Outcome::Done { message, warn },
                 Err(error) => Outcome::Failed(format!("{error:#}")),
             },
             Err(error) => Outcome::Failed(error.to_string()),
@@ -143,39 +140,63 @@ pub(super) async fn start(web: &Web, kind: Kind, target: Target) -> anyhow::Resu
     Ok(id)
 }
 
-async fn finish(web: &Web, kind: Kind, target: Target, secret: Secret) -> anyhow::Result<Flash> {
+async fn finish(
+    web: &Web,
+    kind: Kind,
+    target: Target,
+    secret: Secret,
+) -> anyhow::Result<(String, bool)> {
     match target {
         Target::New(name) => {
             ops::account::add(&web.0.home, name.clone(), kind, secret).await?;
-            Ok(accounts::added(web, &name).await)
+            Ok(accounts::added_summary(web, &name).await)
         }
         Target::Again(name) => {
             ops::account::relogin(&web.0.home, &name, secret).await?;
-            Ok(Flash::done(format!("{name} is signed in again.")))
+            Ok((format!("{name} is signed in again."), false))
         }
     }
 }
 
-pub(super) async fn page(State(web): State<Web>, ctx: Ctx, Path(id): Path<String>) -> Response {
+pub(super) async fn list(State(web): State<Web>) -> Response {
+    let now = clock::now();
+    let mut logins = web.logins();
+    logins.retain(|_, login| now - login.created_at < KEEP_SECS);
+    let mut active: Vec<ActiveLoginSummary> = logins
+        .iter()
+        .filter(|(_, login)| matches!(login.outcome, Outcome::Waiting))
+        .map(|(id, login)| ActiveLoginSummary {
+            id: id.clone(),
+            name: login.name.clone(),
+            started_at: login.created_at,
+        })
+        .collect();
+    active.sort_by_key(|item| item.started_at);
+    Json(active).into_response()
+}
+
+pub(super) async fn get(State(web): State<Web>, Path(id): Path<String>) -> Response {
     let logins = web.logins();
     let Some(login) = logins.get(&id) else {
-        drop(logins);
-        return redirect_with(
-            "/accounts",
-            &Flash::failed("That sign-in is no longer running. Start it again from the account."),
-        );
+        return error_json(StatusCode::NOT_FOUND, "sign-in session not found");
     };
+    let state = snapshot(&id, login);
+    drop(logins);
+    Json(state).into_response()
+}
+
+fn snapshot(id: &str, login: &Login) -> LoginState {
     let (link, instruction, field, code) = match &login.prompt {
         Prompt::PasteCode { url } => (
             url.clone(),
-            "Open the link and sign in, then paste the code you get.",
+            "Open the link, sign in, and paste the code below.",
             Some("Code"),
             None,
         ),
         Prompt::Loopback { url } => (
             url.clone(),
-            "Open the link and sign in. The browser then goes to a 127.0.0.1 address, which fails to load unless this browser runs on the OpenGateway machine. That is expected: copy that address from the address bar and paste it here.",
-            Some("Address"),
+            "Open the link and sign in. If the browser redirects to an unreachable 127.0.0.1 page, copy that full address and paste it below.",
+            Some("Callback URL"),
             None,
         ),
         Prompt::Device {
@@ -189,111 +210,51 @@ pub(super) async fn page(State(web): State<Web>, ctx: Ctx, Path(id): Path<String
             Some(user_code.clone()),
         ),
     };
-    let page = SignInPage {
-        frame: ctx.frame(Some(Tab::Accounts), format!("Sign in {}", login.name)),
-        started: ctx.zone.clock(ctx.now).when(login.created_at),
-        waiting: matches!(login.outcome, Outcome::Waiting),
-        id: id.clone(),
+    let (phase, message, warn) = match &login.outcome {
+        Outcome::Waiting => ("waiting", None, false),
+        Outcome::Done { message, warn } => ("done", Some(message.clone()), *warn),
+        Outcome::Failed(message) => ("failed", Some(message.clone()), true),
+    };
+    LoginState {
+        id: id.to_owned(),
         name: login.name.clone(),
+        again: login.again,
+        started_at: login.created_at,
         link,
         instruction,
         field: field.filter(|_| login.paste.is_some()),
         code,
-        state: match state_part(&id, login).render() {
-            Ok(state) => state,
-            Err(error) => return super::failure(&error),
-        },
-    };
-    drop(logins);
-    html(StatusCode::OK, &page)
+        phase,
+        sent: login.paste.is_none(),
+        message,
+        warn,
+    }
 }
 
 pub(super) async fn paste(
     State(web): State<Web>,
     Path(id): Path<String>,
-    Form(form): Form<PasteForm>,
+    Json(body): Json<PasteRequest>,
 ) -> Response {
-    let value = form.value.trim().to_owned();
-    if !value.is_empty()
-        && let Some(sender) = web
-            .logins()
-            .get_mut(&id)
-            .and_then(|login| login.paste.take())
-    {
-        // The flow may have ended by itself (callback or expiry); then there is nobody to tell.
-        sender.send(value).unwrap_or_default();
+    let value = body.value.trim().to_owned();
+    if value.is_empty() {
+        return error_json(StatusCode::UNPROCESSABLE_ENTITY, "paste the code or URL");
     }
-    see_other(&format!("/logins/{}", segment(&id)))
-}
-
-pub(super) async fn state(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    let logins = web.logins();
-    let Some(login) = logins.get(&id) else {
-        drop(logins);
-        return html(
-            StatusCode::OK,
-            &StatePart {
-                id,
-                name: String::new(),
-                path: String::new(),
-                phase: Phase::Gone,
-            },
-        );
+    let mut logins = web.logins();
+    let Some(login) = logins.get_mut(&id) else {
+        return error_json(StatusCode::NOT_FOUND, "sign-in session not found");
     };
-    let part = state_part(&id, login);
+    if let Some(sender) = login.paste.take() {
+        sender.send(value).ok();
+    }
+    let state = snapshot(&id, login);
     drop(logins);
-    if let Phase::Done { message, warn } = &part.phase
-        && headers.contains_key("hx-request")
-    {
-        let flash = if *warn {
-            Flash::failed(message.clone())
-        } else {
-            Flash::done(message.clone())
-        };
-        let target = format!("{PREFIX}/account/{}", part.path);
-        return frame::with_flash(
-            ([("hx-redirect", target)], StatusCode::OK).into_response(),
-            &flash,
-        );
-    }
-    html(StatusCode::OK, &part)
-}
-
-fn state_part(id: &str, login: &Login) -> StatePart {
-    StatePart {
-        id: id.to_owned(),
-        name: login.name.clone(),
-        path: segment(&login.name),
-        phase: match &login.outcome {
-            Outcome::Waiting => Phase::Waiting {
-                sent: login.paste.is_none(),
-            },
-            Outcome::Done(flash) => Phase::Done {
-                message: flash.text.clone(),
-                warn: flash.failed_tone(),
-            },
-            Outcome::Failed(message) => Phase::Failed(message.clone()),
-        },
-    }
+    Json(state).into_response()
 }
 
 pub(super) async fn cancel(State(web): State<Web>, Path(id): Path<String>) -> Response {
-    let removed = web.logins().remove(&id);
-    match removed {
-        Some(login) if login.again => redirect_with(
-            &format!("/account/{}", segment(&login.name)),
-            &Flash::done("Cancelled the sign-in."),
-        ),
-        Some(_) => redirect_with("/accounts/new", &Flash::done("Cancelled the sign-in.")),
-        None => redirect_with(
-            "/accounts",
-            &Flash::failed("That sign-in is no longer running."),
-        ),
-    }
+    web.logins().remove(&id);
+    Json(OkResponse { ok: true }).into_response()
 }
 
 pub(super) async fn retry(State(web): State<Web>, Path(id): Path<String>) -> Response {
@@ -302,7 +263,7 @@ pub(super) async fn retry(State(web): State<Web>, Path(id): Path<String>) -> Res
         .remove(&id)
         .map(|login| (login.kind, login.again, login.name.clone()));
     let Some((kind, again, name)) = found else {
-        return see_other("/accounts");
+        return error_json(StatusCode::NOT_FOUND, "sign-in session not found");
     };
     let target = if again {
         Target::Again(name)
@@ -310,10 +271,10 @@ pub(super) async fn retry(State(web): State<Web>, Path(id): Path<String>) -> Res
         Target::New(name)
     };
     match start(&web, kind, target).await {
-        Ok(id) => see_other(&format!("/logins/{id}")),
-        Err(error) => redirect_with(
-            "/accounts",
-            &Flash::failed(format!("Could not start the sign-in: {error:#}")),
+        Ok(login_id) => Json(RetryResponse { login_id }).into_response(),
+        Err(error) => error_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Could not restart sign-in: {error:#}"),
         ),
     }
 }
