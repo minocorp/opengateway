@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
-use super::{Env, Filter, draw, empty, heading, panes, plural};
+use super::{Env, Filter, draw, empty, heading, panes, plural, render_divider};
 use crate::account::Account;
 use crate::catalog::Capabilities;
 use crate::display::{Health, health};
@@ -193,6 +193,7 @@ impl State {
         if let Some(detail) = panes.detail
             && let Some(info) = self.selected(env)
         {
+            render_divider(frame, panes.divider);
             draw(
                 frame,
                 detail,
@@ -298,17 +299,37 @@ pub(crate) fn detail_lines(info: &ModelInfo, env: &Env<'_>, width: usize) -> Vec
         .collect();
     serving.sort_by(|a, b| crate::select::order(a, b));
     let name_cells = format::width(id) + 4;
-    lines.push(Line::raw(format!("  {id:<name_cells$}  any account")));
+    let route_suffix = |model_name: &str| -> String {
+        match crate::ops::model::next_in(
+            &env.snapshot.accounts,
+            &env.snapshot.catalog,
+            model_name,
+            clock.now,
+        ) {
+            Ok(choice) => format!("→ {}", choice.account),
+            Err(NoCandidate::Limited { reset_at: Some(at) }) => {
+                format!("limited, {}", clock.until(at))
+            }
+            Err(NoCandidate::Limited { reset_at: None }) => "limited".to_owned(),
+            Err(NoCandidate::UnknownModel | NoCandidate::Unsupported(_)) => "none".to_owned(),
+        }
+    };
+    lines.push(Line::raw(format!(
+        "  {id:<name_cells$}  {}",
+        route_suffix(id)
+    )));
     if serving.iter().any(|a| a.kind.billing() == Billing::Sub) {
+        let sub_name = format!("{id}:sub");
         lines.push(Line::raw(format!(
-            "  {:<name_cells$}  subscriptions only",
-            format!("{id}:sub")
+            "  {sub_name:<name_cells$}  {}",
+            route_suffix(&sub_name)
         )));
     }
     if serving.iter().any(|a| a.kind.billing() == Billing::Api) {
+        let api_name = format!("{id}:api");
         lines.push(Line::raw(format!(
-            "  {:<name_cells$}  API keys only",
-            format!("{id}:api")
+            "  {api_name:<name_cells$}  {}",
+            route_suffix(&api_name)
         )));
     }
     lines.push(Line::raw(""));

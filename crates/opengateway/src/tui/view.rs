@@ -14,7 +14,7 @@ use crate::format::Clock;
 use crate::ops::snapshot::Snapshot;
 
 const LIST_WIDTH: u16 = 56;
-const GAP: u16 = 2;
+const GAP: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
@@ -30,7 +30,7 @@ impl View {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Accounts => "Accounts",
-            Self::Activity => "Activity",
+            Self::Activity => "Logs",
             Self::Models => "Models",
             Self::Keys => "Keys",
         }
@@ -129,13 +129,14 @@ impl Filter {
 
 pub(crate) struct Panes {
     pub(crate) list: Option<Rect>,
+    pub(crate) divider: Option<Rect>,
     pub(crate) detail: Option<Rect>,
 }
 
 pub(crate) fn panes(area: Rect, wide: bool, detail_open: bool) -> Panes {
     if wide {
         let list = LIST_WIDTH.min(area.width * 5 / 12);
-        let [list, _, detail] = Layout::horizontal([
+        let [list, divider, detail] = Layout::horizontal([
             Constraint::Length(list),
             Constraint::Length(GAP),
             Constraint::Fill(1),
@@ -143,19 +144,32 @@ pub(crate) fn panes(area: Rect, wide: bool, detail_open: bool) -> Panes {
         .areas(area);
         Panes {
             list: Some(list),
+            divider: Some(divider),
             detail: Some(detail),
         }
     } else if detail_open {
         Panes {
             list: None,
+            divider: None,
             detail: Some(area),
         }
     } else {
         Panes {
             list: Some(area),
+            divider: None,
             detail: None,
         }
     }
+}
+
+pub(crate) fn render_divider(frame: &mut Frame<'_>, divider: Option<Rect>) {
+    let Some(area) = divider else {
+        return;
+    };
+    let lines: Vec<Line<'_>> = (0..area.height)
+        .map(|_| Line::styled(" │ ", Theme::dim()))
+        .collect();
+    draw(frame, area, lines);
 }
 
 pub(crate) fn empty(frame: &mut Frame<'_>, area: Rect, title: &str, hint: &str) {
