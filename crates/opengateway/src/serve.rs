@@ -148,9 +148,12 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
     let db = crate::home::database(home)?;
     Store::open(&db)?;
     let (writes, receiver) = mpsc::channel(4096);
+    let (log_events, _) = tokio::sync::broadcast::channel(256);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let writer = std::thread::spawn({
         let db = db.clone();
-        move || write_loop(&db, receiver)
+        let log_events = log_events.clone();
+        move || write_loop(&db, receiver, &log_events)
     });
     let app = App(Arc::new(Inner {
         db,
@@ -172,7 +175,12 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
             }
         }
     });
-    let admin = crate::web::router(home.to_owned(), app.http().clone());
+    let admin = crate::web::router_with_events(
+        home.to_owned(),
+        app.http().clone(),
+        log_events,
+        shutdown_rx,
+    );
     let router = Router::new()
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
@@ -184,14 +192,17 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         .route("/healthz", get(async || "ok"))
         .route(
             "/admin/",
-            get(async || axum::response::Redirect::to("/admin/overview")),
+            get(async || axum::response::Redirect::to("/admin")),
         )
         .with_state(app)
         .nest("/admin", admin);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(listen, "OpenGateway listening");
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            shutdown_tx.send(true).ok();
+        })
         .await?;
     heartbeat.abort();
     if writer.join().is_err() {
@@ -221,7 +232,11 @@ async fn shutdown() {
     }
 }
 
-fn write_loop(db: &Path, mut receiver: mpsc::Receiver<Write>) {
+fn write_loop(
+    db: &Path,
+    mut receiver: mpsc::Receiver<Write>,
+    log_events: &tokio::sync::broadcast::Sender<LogRow>,
+) {
     let mut store = match Store::open(db) {
         Ok(store) => store,
         Err(error) => {
@@ -230,11 +245,14 @@ fn write_loop(db: &Path, mut receiver: mpsc::Receiver<Write>) {
         }
     };
     while let Some(write) = receiver.blocking_recv() {
-        let result = match &write {
-            Write::Log(row) => store.insert_log(row),
-            Write::Usage { account, usage, at } => store.set_usage(account, usage, *at),
-            Write::State { account, state } => store.set_state(account, state),
-            Write::Heartbeat { listen, at } => store.heartbeat(listen, *at),
+        let result = match write {
+            Write::Log(mut row) => store.insert_log(&row).map(|id| {
+                row.id = id;
+                log_events.send(*row).ok();
+            }),
+            Write::Usage { account, usage, at } => store.set_usage(&account, &usage, at),
+            Write::State { account, state } => store.set_state(&account, &state),
+            Write::Heartbeat { listen, at } => store.heartbeat(&listen, at),
         };
         if let Err(error) = result {
             tracing::warn!(%error, "database write failed");

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::chart::{Zone, float};
+use super::zone::{Zone, float};
 use crate::store::Point;
 
 const HOUR: i64 = 3600;
@@ -11,10 +11,11 @@ pub(super) const OTHER: &str = "Other";
 pub(super) enum Range {
     Day,
     Week,
+    TwoWeeks,
     Month,
 }
 
-pub(super) const RANGES: [Range; 3] = [Range::Day, Range::Week, Range::Month];
+pub(super) const RANGES: [Range; 4] = [Range::Day, Range::Week, Range::TwoWeeks, Range::Month];
 
 impl Range {
     pub(super) fn parse(text: Option<&str>) -> Self {
@@ -28,15 +29,8 @@ impl Range {
         match self {
             Self::Day => "24h",
             Self::Week => "7d",
+            Self::TwoWeeks => "14d",
             Self::Month => "30d",
-        }
-    }
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Day => "Last 24 hours",
-            Self::Week => "Last 7 days",
-            Self::Month => "Last 30 days",
         }
     }
 
@@ -44,6 +38,7 @@ impl Range {
         match self {
             Self::Day => DAY,
             Self::Week => 7 * DAY,
+            Self::TwoWeeks => 14 * DAY,
             Self::Month => 30 * DAY,
         }
     }
@@ -52,43 +47,34 @@ impl Range {
         match self {
             Self::Day => HOUR,
             Self::Week => 6 * HOUR,
-            Self::Month => DAY,
+            Self::TwoWeeks | Self::Month => DAY,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum By {
-    Key,
     Model,
     Account,
+    Key,
     Outcome,
 }
 
-pub(super) const BYS: [By; 4] = [By::Key, By::Model, By::Account, By::Outcome];
+pub(super) const BYS: [By; 4] = [By::Model, By::Account, By::Key, By::Outcome];
 
 impl By {
     pub(super) fn parse(text: Option<&str>) -> Self {
         BYS.into_iter()
             .find(|by| Some(by.query()) == text)
-            .unwrap_or(Self::Key)
+            .unwrap_or(Self::Model)
     }
 
     pub(super) fn query(self) -> &'static str {
         match self {
-            Self::Key => "key",
             Self::Model => "model",
             Self::Account => "account",
+            Self::Key => "key",
             Self::Outcome => "outcome",
-        }
-    }
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Key => "Key",
-            Self::Model => "Model",
-            Self::Account => "Account",
-            Self::Outcome => "Outcome",
         }
     }
 
@@ -321,8 +307,8 @@ pub(super) fn total(points: &[Point]) -> Totals {
     total
 }
 
-pub(super) fn week_hours(points: &[Point], zone: &Zone) -> Vec<Vec<f64>> {
-    let mut grid = vec![vec![0.0; 24]; 7];
+pub(super) fn week_hours(points: &[Point], zone: &Zone) -> Vec<Vec<i64>> {
+    let mut grid = vec![vec![0_i64; 24]; 7];
     for point in points {
         let local = zone.local(point.ts);
         let weekday = (local.div_euclid(DAY) + 3).rem_euclid(7);
@@ -332,7 +318,7 @@ pub(super) fn week_hours(points: &[Point], zone: &Zone) -> Vec<Vec<f64>> {
             .zip(usize::try_from(hour).ok())
             .and_then(|(day, hour)| grid.get_mut(day).and_then(|row| row.get_mut(hour)));
         if let Some(cell) = cell {
-            *cell += 1.0;
+            *cell += 1;
         }
     }
     grid
@@ -403,6 +389,6 @@ mod tests {
     fn week_hours_use_the_local_day() {
         let zone = Zone::new(9 * HOUR, None);
         let grid = week_hours(&[point(20 * HOUR, "a", 0, (false, false))], &zone);
-        assert!((grid[4][5] - 1.0).abs() < 1e-9);
+        assert_eq!(grid[4][5], 1);
     }
 }
