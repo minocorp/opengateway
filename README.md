@@ -43,10 +43,11 @@ gh attestation verify opengateway-x86_64-unknown-linux-musl.tar.gz --repo minoco
 tar -xzf opengateway-x86_64-unknown-linux-musl.tar.gz opengateway && install opengateway ~/.local/bin/
 ```
 
-**From source** with Rust 1.100:
+**From source** with Rust 1.100 (and Node 24 + pnpm to embed the admin UI):
 
 ```sh
-cargo install --locked --path crates/opengateway
+pnpm --dir ui install --frozen-lockfile && pnpm --dir ui build
+OPENGATEWAY_REQUIRE_UI=1 cargo install --locked --path crates/opengateway
 ```
 
 ## Quick start
@@ -192,12 +193,12 @@ Running `opengateway` with no command opens the management TUI. It shows account
 
 Where a terminal is awkward, as in Kubernetes, open `http://<OpenGateway address>/admin` in a browser. It is on the same port as the API.
 
-- **Overview** says whether every account can take requests, lists what needs attention with the fix next to it, and shows where the next request for each model you use would go.
-- **Usage** charts each account's usage windows (such as 5 hours, 7 days and per-model weekly windows) with resets, reported limits and a projection to the reset, the capacity left across accounts, and how much each account had left at its last resets. OpenGateway saves a reading whenever a response reports a change, so history starts once you run this version.
-- **Traffic** breaks requests and tokens down by key, model, account or outcome, with cache use, request times and a weekday-by-hour view.
-- **Activity** is the request log, with the same search as `opengateway log --filter`, a page per request and per conversation.
-- **Accounts**, **Models** and **Keys** let you add accounts and sign in to them, rename or remove them, refresh usage and model lists, and create or revoke keys.
-- Pages refresh themselves while they are open. Times are in your browser's time zone.
+- **Overview** shows account readiness, active issues with one-click fixes, 24-hour token composition, provider pools, and where the next request for each model will go.
+- **Quota** charts pooled remaining capacity across accounts, per-account burn curves or tables with pace projections and reset lines, and unused quota left before recent resets. OpenGateway saves a reading whenever a response reports a change, so history starts once you run this version.
+- **Traffic** breaks requests and tokens down by model, account, key or API, with cache hit rate, latency percentile bands (`p25`/`p50`/`p95`/`p99`) and a weekday-by-hour heatmap.
+- **Logs** streams live requests with the same search as `opengateway log --filter`, a slide-over inspector per request, and a full session waterfall page showing cache reads and mid-session account switches.
+- **Accounts**, **Models** and **Keys** let you add accounts and sign in to them, rename or remove them, inspect per-billing routing (`:sub` / `:api`), refresh usage and model lists, and create or revoke client keys.
+- Press `⌘K` (or `Ctrl+K`) anywhere to jump to a page, account, model or key. Times are in your browser's time zone.
 - Sign-ins work from any browser, because the page asks for the code or address you get after signing in.
 
 Sign in with the token from `opengateway admin token` (`docker exec opengateway opengateway admin token`, `kubectl exec <pod> -- opengateway admin token`). The command creates the token on first use and prints the same one after that. `--rotate` replaces it and signs out every browser. Until a token exists the page only explains how to create one.
