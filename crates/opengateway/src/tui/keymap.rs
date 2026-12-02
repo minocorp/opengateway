@@ -380,7 +380,7 @@ const TABLE: &[Binding] = &[
         Context::Global,
         &[ch('2')],
         Command::Goto(View::Activity),
-        "Activity",
+        "Logs",
         None,
     ),
     bind(

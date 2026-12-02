@@ -17,7 +17,7 @@ use crate::tui::widget::tabs;
 
 const PAGE: isize = 10;
 const RIGHT_CELLS: usize = 34;
-const EXPLAIN_ROWS: u16 = 4;
+const EXPLAIN_ROWS: u16 = 5;
 
 #[derive(Debug, Clone)]
 pub(crate) struct State {
@@ -397,9 +397,76 @@ fn sentence(row: &LogRow) -> String {
     }
 }
 
-fn detail_line(row: &LogRow) -> String {
+fn session_summary(row: &LogRow, env: &Env<'_>) -> Option<String> {
+    let session = row.session.as_deref()?;
+    let short: String = session.chars().take(8).collect();
+    let mut turns = 0_usize;
+    let mut moves = 0_i64;
+    let mut prev: Option<&str> = None;
+    for item in &env.snapshot.log {
+        if item.session.as_deref() != Some(session) {
+            continue;
+        }
+        turns += 1;
+        if let Some(acct) = item.account.as_deref() {
+            if let Some(last) = prev
+                && last != acct
+            {
+                moves += 1;
+            }
+            prev = Some(acct);
+        }
+    }
+    if turns <= 1 {
+        return Some(format!("session {short}"));
+    }
+    if moves > 0 {
+        Some(format!(
+            "session {short} ({turns} turns, {})",
+            format::noun(moves, "switch", "switches")
+        ))
+    } else {
+        Some(format!("session {short} ({turns} turns)"))
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "token counts far below 2^52 keep their ratio"
+)]
+fn token_line(row: &LogRow) -> Option<String> {
+    let uncached = row.input?;
+    let read = row.cache_read.unwrap_or(0);
+    let write = row.cache_write.unwrap_or(0);
+    let total_in = uncached + read + write;
+    let out = row.output.unwrap_or(0);
+    let cache_part = if total_in > 0 && read > 0 {
+        format!(
+            " ({}% cached, {} read, {} uncached)",
+            format::percent(read as f64 / total_in as f64),
+            format::compact(read),
+            format::compact(uncached)
+        )
+    } else if write > 0 {
+        format!(" ({} cache write)", format::compact(write))
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} in{cache_part}   {} out   {}",
+        format::compact(total_in),
+        format::compact(out),
+        seconds(row.duration_ms)
+    ))
+}
+
+fn detail_line(row: &LogRow, env: Option<&Env<'_>>) -> String {
     let mut parts = Vec::new();
-    if let Some(session) = &row.session {
+    if let Some(env) = env {
+        if let Some(session) = session_summary(row, env) {
+            parts.push(session);
+        }
+    } else if let Some(session) = &row.session {
         parts.push(format!(
             "session {}",
             session.chars().take(8).collect::<String>()
@@ -432,13 +499,26 @@ fn explain_lines(row: &LogRow, env: &Env<'_>, width: usize) -> Vec<Line<'static>
         .take(2)
         .map(|text| Line::styled(format!(" {text}"), style))
         .collect();
+    if let Some(tok) = token_line(row) {
+        lines.push(Line::styled(
+            format::truncate(&format!(" {tok}"), width),
+            Theme::dim(),
+        ));
+    }
     lines.push(Line::styled(
-        format::truncate(&format!(" {}", detail_line(row)), width),
+        format::truncate(&format!(" {}", detail_line(row, Some(env))), width),
         Theme::dim(),
     ));
     lines
 }
 
 fn explanation(row: &LogRow) -> String {
-    format!("{}\n{}", sentence(row), detail_line(row))
+    let mut out = sentence(row);
+    if let Some(tok) = token_line(row) {
+        out.push('\n');
+        out.push_str(&tok);
+    }
+    out.push('\n');
+    out.push_str(&detail_line(row, None));
+    out
 }

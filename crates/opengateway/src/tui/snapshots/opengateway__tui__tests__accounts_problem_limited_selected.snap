@@ -2,33 +2,33 @@
 source: crates/opengateway/src/tui/tests.rs
 expression: harness.render()
 ---
- OpenGateway    Accounts   Activity   Models   Keys                                            running  100.64.0.2:8787
+ OpenGateway    Accounts   Logs   Models   Keys                                                running  100.64.0.2:8787
 
- Anthropic                                           anthropic-api
-   claude-max-1   ━━━━━━━───   72%  1h 12m           API key
-   anthropic-api  pay as you go
-   claude-max-2   limited           41m
-
- OpenAI
-   chatgpt-pro-1  ━━────────   18%  3h 02m
-   chatgpt-pro-2  sign in needed
-
- Custom
-   ollama         ready
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+ Anthropic  2/3 ready  1.2× left                   │  anthropic-api
+   claude-max-1   ━━━━━━━───   72%  1h 12m         │  API key
+   anthropic-api  pay as you go                    │
+   claude-max-2   limited           41m            │
+                                                   │
+ OpenAI  1/2 ready  0.8× left                      │
+   chatgpt-pro-1  ━━────────   18%  3h 02m         │
+   chatgpt-pro-2  sign in needed                   │
+                                                   │
+ Custom  1/1 ready                                 │
+   ollama         ready                            │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
+                                                   │
  ↑↓ select   enter actions   a add   / filter   ? help
