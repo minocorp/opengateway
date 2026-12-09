@@ -9,6 +9,7 @@ pub(crate) enum PointOutcome {
     Ok,
     Limit,
     Error,
+    Capability,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +40,7 @@ const POINT_SELECT: &str = "
     COALESCE(a.name, l.account_name),
     CASE WHEN a.deleted_at IS NOT NULL OR (l.account_id IS NULL AND l.account_name IS NOT NULL) THEN 1 ELSE 0 END,
     l.reason = 'limit',
+    l.reason = 'capability' OR COALESCE(l.error, '') LIKE 'capability_rejected:%',
     l.status >= 400 OR l.error IS NOT NULL,
     COALESCE(l.input, 0),
     COALESCE(l.cache_read, 0),
@@ -49,9 +51,12 @@ const POINT_SELECT: &str = "
 
 fn read_point(row: &Row<'_>) -> rusqlite::Result<Point> {
     let limit: bool = row.get(8)?;
-    let failed: bool = row.get(9)?;
+    let capability: bool = row.get(9)?;
+    let failed: bool = row.get(10)?;
     let outcome = if limit {
         PointOutcome::Limit
+    } else if capability {
+        PointOutcome::Capability
     } else if failed {
         PointOutcome::Error
     } else {
@@ -67,11 +72,11 @@ fn read_point(row: &Row<'_>) -> rusqlite::Result<Point> {
         account: row.get(6)?,
         account_deleted: row.get::<_, i64>(7)? != 0,
         outcome,
-        input: row.get(10)?,
-        cache_read: row.get(11)?,
-        cache_write: row.get(12)?,
-        output: row.get(13)?,
-        duration_ms: row.get(14)?,
+        input: row.get(11)?,
+        cache_read: row.get(12)?,
+        cache_write: row.get(13)?,
+        output: row.get(14)?,
+        duration_ms: row.get(15)?,
     })
 }
 

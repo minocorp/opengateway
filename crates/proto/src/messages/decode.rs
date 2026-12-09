@@ -4,12 +4,12 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 
 use super::types::{
-    BlockHead, CacheControl, DocumentIn, ImageIn, MediaSourceIn, MessageIn, MetadataIn,
-    OutputConfigIn, RedactedThinkingIn, ResponseIn, ResponseRedactedIn, ResponseTextIn,
+    BlockHead, CacheControl, ContextManagementIn, DocumentIn, ImageIn, MediaSourceIn, MessageIn,
+    MetadataIn, OutputConfigIn, RedactedThinkingIn, ResponseIn, ResponseRedactedIn, ResponseTextIn,
     ResponseThinkingIn, ResponseToolUseIn, RoleIn, TextIn, ThinkingBlockIn, ThinkingIn,
     ToolChoiceIn, ToolHead, ToolIn, ToolResultIn, ToolUseIn, UsageIn,
 };
-use crate::codec::DecodeError;
+use crate::codec::{DecodeError, DecodeResult, Decoded, Note};
 use crate::envelope;
 use crate::ir::{
     Document, Effort, Item, Media, Origin, Part, Reasoning, Request, Response, Role, Speed,
@@ -18,7 +18,7 @@ use crate::ir::{
 };
 use crate::reject::Rejection;
 
-const KNOWN_FIELDS: [&str; 14] = [
+const KNOWN_FIELDS: [&str; 16] = [
     "model",
     "messages",
     "system",
@@ -33,6 +33,8 @@ const KNOWN_FIELDS: [&str; 14] = [
     "speed",
     "metadata",
     "stream",
+    "cache_control",
+    "context_management",
 ];
 
 // Field and block to anthropic-beta pairs, from the Claude Code gateway document and the beta
@@ -40,12 +42,9 @@ const KNOWN_FIELDS: [&str; 14] = [
 // https://platform.claude.com/docs/en/api/beta-headers
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
 const MCP_SERVERS_BETA: &str = "mcp-servers-2025-12-04";
-const PER_TURN_CONTROL_BETA: &str = "per-turn-control-2026-07-01";
 const MID_CONVERSATION_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
 const ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
 const TOOL_SEARCH_BETA: &str = "tool-search-tool-2025-10-19";
-const PROMPT_CACHING_SCOPE_BETA: &str = "prompt-caching-scope-2026-01-05";
-const TASK_BUDGETS_BETA: &str = "task-budgets-2026-03-13";
 const FILES_API_BETA: &str = "files-api-2025-04-14";
 
 fn beta(value: &str) -> Rejection {
@@ -54,7 +53,6 @@ fn beta(value: &str) -> Rejection {
 
 fn beta_for_field(key: &str) -> Option<&'static str> {
     match key {
-        "context_management" => Some(CONTEXT_MANAGEMENT_BETA),
         "mcp_servers" => Some(MCP_SERVERS_BETA),
         _ => None,
     }
@@ -103,60 +101,97 @@ enum Block {
 }
 
 pub fn decode_request(body: &[u8]) -> Result<Request, Rejection> {
+    decode_request_with_notes(body).map(|decoded| decoded.request)
+}
+
+pub fn decode_request_with_notes(body: &[u8]) -> DecodeResult {
     let map: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body)
         .map_err(|error| Rejection::unsupported(format!("invalid json: {error}")))?;
     let mut fields = Fields(map);
     fields.reject_unknown()?;
 
+    let mut notes = Vec::new();
+    let cache_control: Option<CacheControl> = fields.take("cache_control")?;
+    note_cache(cache_control.as_ref(), &mut notes);
+    check_context_management(fields.take("context_management")?, &mut notes)?;
+
     let model: String = fields.require("model")?;
-    let system = decode_system(fields.take("system")?)?;
+    let system = decode_system(fields.take("system")?, &mut notes)?;
     let messages: Vec<MessageIn> = fields.require("messages")?;
     let mut items = Vec::new();
     for message in messages {
-        items.extend(decode_message(&message)?);
+        items.extend(decode_message(&message, &mut notes)?);
     }
     let tools = fields
         .take::<Vec<Box<RawValue>>>("tools")?
         .unwrap_or_default()
         .iter()
-        .map(|raw| decode_tool(raw))
+        .map(|raw| decode_tool(raw, &mut notes))
         .collect::<Result<Vec<_>, _>>()?;
     let (tool_choice, parallel_tool_calls) = decode_tool_choice(fields.take("tool_choice")?);
     let (thinking, reasoning_summary) = decode_thinking(fields.take("thinking")?);
-    let (effort, structured_output) = decode_output_config(fields.take("output_config")?)?;
+    let (effort, structured_output) =
+        decode_output_config(fields.take("output_config")?, &mut notes)?;
     let speed = decode_speed(fields.take::<String>("speed")?.as_deref())?;
     // Claude Code fills metadata.user_id with its device, account and session ids. It identifies the
     // client to Anthropic only, so it is not forwarded to other upstreams.
     fields.take::<MetadataIn>("metadata")?;
     let user = None;
 
-    Ok(Request {
-        model,
-        system,
-        items,
-        tools,
-        tool_choice,
-        parallel_tool_calls,
-        max_output_tokens: fields.take("max_tokens")?,
-        temperature: fields.take("temperature")?,
-        top_p: fields.take("top_p")?,
-        stop: fields.take("stop_sequences")?.unwrap_or_default(),
-        effort,
-        thinking,
-        reasoning_summary,
-        speed,
-        structured_output,
-        stream: fields.take("stream")?.unwrap_or(false),
-        cache_key: None,
-        user,
+    notes.sort_unstable();
+    notes.dedup();
+    Ok(Decoded {
+        request: Request {
+            model,
+            system,
+            items,
+            tools,
+            tool_choice,
+            parallel_tool_calls,
+            max_output_tokens: fields.take("max_tokens")?,
+            temperature: fields.take("temperature")?,
+            top_p: fields.take("top_p")?,
+            stop: fields.take("stop_sequences")?.unwrap_or_default(),
+            effort,
+            thinking,
+            reasoning_summary,
+            speed,
+            structured_output,
+            stream: fields.take("stream")?.unwrap_or(false),
+            cache_key: None,
+            user,
+        },
+        notes,
     })
 }
 
-fn decode_system(raw: Option<Box<RawValue>>) -> Result<Vec<Part>, Rejection> {
+fn check_context_management(
+    config: Option<ContextManagementIn>,
+    notes: &mut Vec<Note>,
+) -> Result<(), Rejection> {
+    let Some(config) = config else {
+        return Ok(());
+    };
+    let all_clear_hints = config.edits.iter().all(|edit| {
+        edit.kind.starts_with("clear_thinking_") || edit.kind.starts_with("clear_tool_uses_")
+    });
+    if !all_clear_hints {
+        return Err(beta(CONTEXT_MANAGEMENT_BETA));
+    }
+    if !config.edits.is_empty() {
+        notes.push(Note::ContextManagementDropped);
+    }
+    Ok(())
+}
+
+fn decode_system(
+    raw: Option<Box<RawValue>>,
+    notes: &mut Vec<Note>,
+) -> Result<Vec<Part>, Rejection> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    content_blocks(&raw)?
+    content_blocks(&raw, notes)?
         .into_iter()
         .map(|block| match block {
             Block::Part(part @ Part::Text(_)) => Ok(part),
@@ -168,11 +203,11 @@ fn decode_system(raw: Option<Box<RawValue>>) -> Result<Vec<Part>, Rejection> {
         .collect()
 }
 
-fn decode_message(message: &MessageIn) -> Result<Vec<Item>, Rejection> {
+fn decode_message(message: &MessageIn, notes: &mut Vec<Note>) -> Result<Vec<Item>, Rejection> {
     if message.output_config.is_some() {
-        return Err(beta(PER_TURN_CONTROL_BETA));
+        notes.push(Note::PerTurnControlDropped);
     }
-    let blocks = content_blocks(&message.content)?;
+    let blocks = content_blocks(&message.content, notes)?;
     match message.role {
         RoleIn::User => user_items(blocks),
         RoleIn::Assistant => assistant_items(blocks),
@@ -254,19 +289,18 @@ fn system_items(blocks: Vec<Block>) -> Result<Vec<Item>, Rejection> {
     })
 }
 
-fn content_blocks(raw: &RawValue) -> Result<Vec<Block>, Rejection> {
+fn content_blocks(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Vec<Block>, Rejection> {
     if raw.get().trim_start().starts_with('"') {
         let text: String = parse(raw.get(), "content")?;
         return Ok(vec![Block::Part(Part::Text(text))]);
     }
     let raws: Vec<Box<RawValue>> = parse(raw.get(), "content")?;
-    raws.iter().map(|raw| parse_block(raw)).collect()
+    raws.iter().map(|raw| parse_block(raw, notes)).collect()
 }
 
-fn check_cache(cache_control: Option<&CacheControl>) -> Result<(), Rejection> {
-    match cache_control {
-        Some(CacheControl { scope: Some(_), .. }) => Err(beta(PROMPT_CACHING_SCOPE_BETA)),
-        Some(_) | None => Ok(()),
+fn note_cache(cache_control: Option<&CacheControl>, notes: &mut Vec<Note>) {
+    if matches!(cache_control, Some(CacheControl { scope: Some(_), .. })) {
+        notes.push(Note::CacheScopeDropped);
     }
 }
 
@@ -286,23 +320,23 @@ fn redacted_origin(data: String) -> Origin {
     envelope::open(&data).unwrap_or(Origin::AnthropicRedacted { data })
 }
 
-fn parse_block(raw: &RawValue) -> Result<Block, Rejection> {
+fn parse_block(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Block, Rejection> {
     let text = raw.get();
     let head: BlockHead = parse(text, "content block")?;
     match head.kind.as_str() {
         "text" => {
             let block: TextIn = parse(text, "text block")?;
-            check_cache(block.cache_control.as_ref())?;
+            note_cache(block.cache_control.as_ref(), notes);
             Ok(Block::Part(Part::Text(block.text)))
         }
         "image" => {
             let block: ImageIn = parse(text, "image block")?;
-            check_cache(block.cache_control.as_ref())?;
+            note_cache(block.cache_control.as_ref(), notes);
             Ok(Block::Part(Part::Image(media(block.source)?)))
         }
         "document" => {
             let block: DocumentIn = parse(text, "document block")?;
-            check_cache(block.cache_control.as_ref())?;
+            note_cache(block.cache_control.as_ref(), notes);
             Ok(Block::Part(Part::Document(Document {
                 media: media(block.source)?,
                 title: block.title,
@@ -326,7 +360,7 @@ fn parse_block(raw: &RawValue) -> Result<Block, Rejection> {
         }
         "tool_use" => {
             let block: ToolUseIn = parse(text, "tool_use block")?;
-            check_cache(block.cache_control.as_ref())?;
+            note_cache(block.cache_control.as_ref(), notes);
             Ok(Block::ToolCall(ToolCall {
                 id: block.id,
                 name: block.name,
@@ -336,11 +370,11 @@ fn parse_block(raw: &RawValue) -> Result<Block, Rejection> {
         }
         "tool_result" => {
             let block: ToolResultIn = parse(text, "tool_result block")?;
-            check_cache(block.cache_control.as_ref())?;
+            note_cache(block.cache_control.as_ref(), notes);
             Ok(Block::ToolResult(ToolResult {
                 call_id: block.tool_use_id,
                 kind: ToolKind::Function,
-                parts: tool_result_parts(block.content.as_deref())?,
+                parts: tool_result_parts(block.content.as_deref(), notes)?,
                 is_error: block.is_error.unwrap_or(false),
             }))
         }
@@ -352,7 +386,10 @@ fn parse_block(raw: &RawValue) -> Result<Block, Rejection> {
     }
 }
 
-fn tool_result_parts(content: Option<&RawValue>) -> Result<Vec<Part>, Rejection> {
+fn tool_result_parts(
+    content: Option<&RawValue>,
+    notes: &mut Vec<Note>,
+) -> Result<Vec<Part>, Rejection> {
     let Some(raw) = content else {
         return Ok(Vec::new());
     };
@@ -364,7 +401,7 @@ fn tool_result_parts(content: Option<&RawValue>) -> Result<Vec<Part>, Rejection>
             vec![Part::Text(text)]
         });
     }
-    content_blocks(raw)?
+    content_blocks(raw, notes)?
         .into_iter()
         .map(|block| match block {
             Block::Part(part) => Ok(part),
@@ -375,7 +412,7 @@ fn tool_result_parts(content: Option<&RawValue>) -> Result<Vec<Part>, Rejection>
         .collect()
 }
 
-fn decode_tool(raw: &RawValue) -> Result<Tool, Rejection> {
+fn decode_tool(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Tool, Rejection> {
     let head: ToolHead = parse(raw.get(), "tool")?;
     if let Some(kind) = head.kind
         && kind != "custom"
@@ -389,7 +426,7 @@ fn decode_tool(raw: &RawValue) -> Result<Tool, Rejection> {
     {
         return Err(beta(ADVANCED_TOOL_USE_BETA));
     }
-    check_cache(tool.cache_control.as_ref())?;
+    note_cache(tool.cache_control.as_ref(), notes);
     Ok(Tool::Function {
         name: tool.name,
         description: tool.description,
@@ -434,12 +471,13 @@ fn decode_thinking(thinking: Option<ThinkingIn>) -> (Option<Thinking>, bool) {
 
 fn decode_output_config(
     config: Option<OutputConfigIn>,
+    notes: &mut Vec<Note>,
 ) -> Result<(Option<Effort>, Option<StructuredOutput>), Rejection> {
     let Some(config) = config else {
         return Ok((None, None));
     };
     if config.task_budget.is_some() {
-        return Err(beta(TASK_BUDGETS_BETA));
+        notes.push(Note::TaskBudgetDropped);
     }
     let effort = config
         .effort

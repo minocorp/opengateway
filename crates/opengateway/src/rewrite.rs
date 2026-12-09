@@ -24,6 +24,8 @@ struct Rule {
     system_replace: Vec<ReplaceEntry>,
     system_prepend: Option<String>,
     #[serde(default)]
+    tool_replace: Vec<ReplaceEntry>,
+    #[serde(default)]
     headers_set: BTreeMap<String, String>,
     #[serde(default)]
     headers_remove: Vec<String>,
@@ -49,6 +51,7 @@ pub(crate) struct ResolvedRule {
     pub(crate) identity: Option<IdentityPolicy>,
     pub(crate) system_replace: Vec<TextReplace>,
     pub(crate) system_prepend: Option<String>,
+    pub(crate) tool_replace: Vec<TextReplace>,
     pub(crate) headers_set: BTreeMap<String, String>,
     pub(crate) headers_remove: Vec<String>,
 }
@@ -130,6 +133,12 @@ impl Rewrites {
             if let Some(prepend) = &rule.system_prepend {
                 out.system_prepend = Some(prepend.clone());
             }
+            for entry in &rule.tool_replace {
+                out.tool_replace.push(TextReplace {
+                    from: entry.from.clone(),
+                    to: entry.to.clone(),
+                });
+            }
             for (name, value) in &rule.headers_set {
                 out.headers_set
                     .insert(name.to_ascii_lowercase(), value.clone());
@@ -144,7 +153,9 @@ impl Rewrites {
 
 impl ResolvedRule {
     pub(crate) fn has_body_rewrite(&self) -> bool {
-        !self.system_replace.is_empty() || self.system_prepend.is_some()
+        !self.system_replace.is_empty()
+            || self.system_prepend.is_some()
+            || !self.tool_replace.is_empty()
     }
 
     pub(crate) fn apply_headers(&self, headers: &mut HeaderMap) {
@@ -179,11 +190,13 @@ mod tests {
             [devin]
             identity = "strip_client_identity"
             system_replace = [{ from = "A", to = "B" }]
+            tool_replace = [{ from = "T1", to = "T2" }]
             headers_set = { "x-one" = "1" }
 
             [devin-personal]
             system_replace = [{ from = "C", to = "D" }]
             system_prepend = "Hello"
+            tool_replace = [{ from = "T3", to = "T4" }]
             headers_set = { "x-one" = "2", "x-two" = "3" }
             headers_remove = ["X-Drop"]
             "#,
@@ -205,7 +218,21 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(
+            rule.tool_replace,
+            vec![
+                TextReplace {
+                    from: "T1".to_owned(),
+                    to: "T2".to_owned(),
+                },
+                TextReplace {
+                    from: "T3".to_owned(),
+                    to: "T4".to_owned(),
+                },
+            ]
+        );
         assert_eq!(rule.system_prepend.as_deref(), Some("Hello"));
+        assert!(rule.has_body_rewrite());
 
         let mut headers = HeaderMap::new();
         headers.insert("x-drop", HeaderValue::from_static("bye"));

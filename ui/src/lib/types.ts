@@ -249,7 +249,7 @@ export interface LogItem {
   account_deleted: boolean;
   reason: string;
   status: number;
-  tone: "ok" | "warn" | "bad";
+  tone: "ok" | "warn" | "idle" | "bad";
   error: string | null;
   note: string | null;
   input: number | null;
@@ -272,7 +272,7 @@ export interface SessionTurn {
   account: string | null;
   reason: string;
   status: number;
-  tone: "ok" | "warn" | "bad";
+  tone: "ok" | "warn" | "idle" | "bad";
   input: number;
   cache_read: number;
   cache_write: number;

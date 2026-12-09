@@ -212,7 +212,7 @@ Everything lives in `~/.opengateway` (or `OPENGATEWAY_HOME`), created with mode 
 
 - `opengateway.db`: accounts, client key hashes, model catalog, request log. Request and response bodies are never stored.
 - `catalog.override.toml`: your catalog corrections.
-- `rewrites.toml`: optional per-provider or per-account request rewrites (`identity`, `system_replace`, `system_prepend`, `headers_set`, `headers_remove`).
+- `rewrites.toml`: optional per-provider or per-account request rewrites (`identity`, `system_replace`, `system_prepend`, `tool_replace`, `headers_set`, `headers_remove`).
 
 Client keys are stored as SHA-256 hashes and shown once. Upstream credentials are stored as-is; protect the server with disk encryption.
 

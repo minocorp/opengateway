@@ -7,7 +7,7 @@ use super::types::{
     MessageItem, OutputItem, OutputPart, ReasoningConfig, ReasoningItem, ReasoningTextPart,
     Request, ResponseBody, SummaryPart, TextConfig, TypeHead, WireError, WireUsage,
 };
-use crate::codec::DecodeError;
+use crate::codec::{DecodeError, DecodeResult, Decoded as DecodedRequest, Note};
 use crate::envelope;
 use crate::error::{ErrorBody, ErrorKind};
 use crate::ir::{
@@ -18,7 +18,14 @@ use crate::raw::RawJson;
 use crate::reject::Rejection;
 
 const SEALED_PREFIX: &str = "gw1:";
-const TRANSPORT_FIELDS: &[&str] = &["store", "stream_options", "client_metadata"];
+const TRANSPORT_FIELDS: &[&str] = &[
+    "store",
+    "stream_options",
+    "client_metadata",
+    "metadata",
+    "safety_identifier",
+    "prompt_cache_retention",
+];
 const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 
 enum Decoded {
@@ -27,8 +34,14 @@ enum Decoded {
 }
 
 pub fn decode_request(body: &[u8]) -> Result<IrRequest, Rejection> {
+    decode_request_with_notes(body).map(|decoded| decoded.request)
+}
+
+pub fn decode_request_with_notes(body: &[u8]) -> DecodeResult {
     let wire: Request = serde_json::from_slice(body).map_err(|error| invalid(&error))?;
     reject_extra(&wire.extra, TRANSPORT_FIELDS, "")?;
+    let mut notes = Vec::new();
+    note_extra(&wire.extra, &mut notes);
     if wire.previous_response_id.is_some() {
         return Err(Rejection::unsupported("previous_response_id"));
     }
@@ -46,26 +59,50 @@ pub fn decode_request(body: &[u8]) -> Result<IrRequest, Rejection> {
         .map(decode_tool_choice)
         .transpose()?;
     let (system, items) = decode_input(&wire.input, wire.instructions)?;
-    Ok(IrRequest {
-        model: wire.model,
-        system,
-        items,
-        tools,
-        tool_choice,
-        parallel_tool_calls: wire.parallel_tool_calls,
-        max_output_tokens: wire.max_output_tokens,
-        temperature: wire.temperature,
-        top_p: wire.top_p,
-        stop: Vec::new(),
-        effort,
-        thinking: None,
-        reasoning_summary,
-        speed: decode_speed(wire.service_tier.as_deref())?,
-        structured_output: decode_text_config(wire.text)?,
-        stream: wire.stream.unwrap_or(false),
-        cache_key: wire.prompt_cache_key,
-        user: wire.user,
+    let structured_output = decode_text_config(wire.text, &mut notes)?;
+    notes.sort_unstable();
+    notes.dedup();
+    Ok(DecodedRequest {
+        request: IrRequest {
+            model: wire.model,
+            system,
+            items,
+            tools,
+            tool_choice,
+            parallel_tool_calls: wire.parallel_tool_calls,
+            max_output_tokens: wire.max_output_tokens,
+            temperature: wire.temperature,
+            top_p: wire.top_p,
+            stop: Vec::new(),
+            effort,
+            thinking: None,
+            reasoning_summary,
+            speed: decode_speed(wire.service_tier.as_deref())?,
+            structured_output,
+            stream: wire.stream.unwrap_or(false),
+            cache_key: wire.prompt_cache_key,
+            user: wire.user,
+        },
+        notes,
     })
+}
+
+fn note_extra(extra: &Extra, notes: &mut Vec<Note>) {
+    if extra.get("metadata").is_some_and(|value| !value.is_null()) {
+        notes.push(Note::MetadataDropped);
+    }
+    if extra
+        .get("safety_identifier")
+        .is_some_and(|value| !value.is_null())
+    {
+        notes.push(Note::SafetyIdentifierDropped);
+    }
+    if extra
+        .get("prompt_cache_retention")
+        .is_some_and(|value| !value.is_null())
+    {
+        notes.push(Note::CacheRetentionDropped);
+    }
 }
 
 pub fn decode_response(body: &[u8]) -> Result<Response, DecodeError> {
@@ -319,13 +356,16 @@ fn decode_speed(tier: Option<&str>) -> Result<Option<Speed>, Rejection> {
     }
 }
 
-fn decode_text_config(text: Option<TextConfig>) -> Result<Option<StructuredOutput>, Rejection> {
+fn decode_text_config(
+    text: Option<TextConfig>,
+    notes: &mut Vec<Note>,
+) -> Result<Option<StructuredOutput>, Rejection> {
     let Some(text) = text else {
         return Ok(None);
     };
     reject_extra(&text.extra, &[], "text.")?;
     if text.verbosity.is_some() {
-        return Err(Rejection::unsupported("text.verbosity"));
+        notes.push(Note::VerbosityDropped);
     }
     let Some(format) = text.format else {
         return Ok(None);

@@ -191,6 +191,21 @@ fn tool_error_flag_is_noted() {
 }
 
 #[test]
+fn drops_soft_metadata_and_hint_fields_with_notes() {
+    let body = br#"{"model":"m","messages":[],"metadata":{"k":"v"},"safety_identifier":"s","prompt_cache_retention":"24h","verbosity":"low"}"#;
+    let decoded = proto::chat::decode_request_with_notes(body).expect("decodes");
+    assert_eq!(
+        decoded.notes,
+        vec![
+            Note::CacheRetentionDropped,
+            Note::VerbosityDropped,
+            Note::MetadataDropped,
+            Note::SafetyIdentifierDropped,
+        ]
+    );
+}
+
+#[test]
 fn rejects_unsupported_request_fields() {
     let cases = [
         r#"{"model":"m","messages":[],"n":2}"#,
