@@ -48,6 +48,10 @@ impl Filter {
         })
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.words.is_empty()
+    }
+
     pub(crate) fn matches(&self, row: &LogRow) -> bool {
         let fields = self.terms.iter().all(|(field, value)| {
             let haystack = match field {
