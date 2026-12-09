@@ -207,6 +207,7 @@ fn encode_tool(tool: &Tool) -> Result<ToolDef, Rejection> {
             custom: None,
         }),
         Tool::Custom { .. } => Err(Rejection::unsupported("custom tool")),
+        Tool::Hosted { kind } => Err(Rejection::unsupported(format!("hosted tool {kind}"))),
     }
 }
 

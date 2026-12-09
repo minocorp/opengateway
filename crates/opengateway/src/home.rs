@@ -21,6 +21,10 @@ pub(crate) fn overrides(home: &Path) -> PathBuf {
     home.join("catalog.override.toml")
 }
 
+pub(crate) fn rewrites(home: &Path) -> PathBuf {
+    home.join("rewrites.toml")
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;

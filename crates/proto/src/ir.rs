@@ -126,6 +126,9 @@ pub enum Tool {
         description: Option<String>,
         format: Option<RawJson>,
     },
+    Hosted {
+        kind: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

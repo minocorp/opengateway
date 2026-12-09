@@ -248,9 +248,14 @@ pub fn encode_request(request: &Request, options: &EncodeOptions) -> EncodeResul
     let input = encode_input(request, &mut notes)?;
     let summary = (adaptive || request.reasoning_summary).then_some("auto");
     let effort = request.effort.map(Effort::as_str);
+    let tools = request
+        .tools
+        .iter()
+        .map(encode_tool)
+        .collect::<Result<Vec<_>, _>>()?;
     let body = RequestBody {
         model: &request.model,
-        tools: request.tools.iter().map(encode_tool).collect(),
+        tools,
         tool_choice: request
             .tool_choice
             .as_ref()
@@ -298,14 +303,14 @@ fn encode_text(request: &Request) -> Result<Option<TextOut<'_>>, Rejection> {
     }))
 }
 
-fn encode_tool(tool: &Tool) -> ToolOut<'_> {
+fn encode_tool(tool: &Tool) -> Result<ToolOut<'_>, Rejection> {
     match tool {
         Tool::Function {
             name,
             description,
             parameters,
             strict,
-        } => ToolOut::Function {
+        } => Ok(ToolOut::Function {
             name,
             description: description.as_deref(),
             parameters,
@@ -313,16 +318,17 @@ fn encode_tool(tool: &Tool) -> ToolOut<'_> {
             // Chat tools without the flag are non-strict.
             // https://platform.openai.com/docs/api-reference/responses/create#responses-create-tools
             strict: strict.unwrap_or(false),
-        },
+        }),
         Tool::Custom {
             name,
             description,
             format,
-        } => ToolOut::Custom {
+        } => Ok(ToolOut::Custom {
             name,
             description: description.as_deref(),
             format: format.as_ref(),
-        },
+        }),
+        Tool::Hosted { kind } => Err(Rejection::unsupported(format!("hosted tool {kind}"))),
     }
 }
 

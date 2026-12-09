@@ -47,6 +47,26 @@ pub enum Feature {
     User,
 }
 
+impl Feature {
+    pub fn is_adaptable(self) -> bool {
+        match self {
+            Self::Effort(_)
+            | Self::Thinking(_)
+            | Self::Fast
+            | Self::CustomTools
+            | Self::MidConversationSystem
+            | Self::Temperature
+            | Self::TopP
+            | Self::MaxOutputTokens
+            | Self::Stop
+            | Self::User => true,
+            Self::ImageInput | Self::DocumentInput | Self::StructuredOutput | Self::StrictTools => {
+                false
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Features(BTreeSet<Feature>);
 
@@ -110,6 +130,7 @@ impl Features {
                     }
                 }
                 Tool::Custom { .. } => features.insert(Feature::CustomTools),
+                Tool::Hosted { .. } => {}
             }
         }
         for part in request

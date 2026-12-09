@@ -10,6 +10,7 @@ mod forward;
 mod home;
 mod ops;
 mod provider;
+mod rewrite;
 mod select;
 mod serve;
 mod session;

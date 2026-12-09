@@ -1,13 +1,17 @@
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
+use proto::adapt::{
+    self, CustomToolUnwrapper, IdentityPolicy, UpstreamKind, unwrap_response_custom_tools,
+};
 use proto::collect::Collector;
 use proto::devin::{self as proto_devin, Frame as DevinFrame, FrameParser as DevinFrameParser};
 use proto::error::{ErrorBody, ErrorKind};
-use proto::features::{Feature, ThinkingKind};
+use proto::features::{Feature, Features, ThinkingKind};
 use proto::ir::{Effort, Speed, Thinking};
 use proto::passthrough::{Peek, Tap};
 use proto::reject::Rejection;
@@ -15,9 +19,10 @@ use proto::{Api, EncodeOptions, MaxTokensField, Note, ir, sse};
 use serde_json::Value;
 
 use crate::account::{Account, Secret, State};
-use crate::catalog::{self, Capabilities, Support};
+use crate::catalog::{Capabilities, Support};
 use crate::codec::{self, StreamDecoder, StreamEncoder};
 use crate::provider::{Limit, Method, Provider, devin, limit_signal, usage_from_headers};
+use crate::rewrite::{ResolvedRule, Rewrites};
 use crate::serve::App;
 use crate::store::LogRow;
 
@@ -65,6 +70,7 @@ struct Prepared {
     upstream: Upstream,
     relay: bool,
     notes: Vec<Note>,
+    wrapped_custom_tools: BTreeSet<String>,
 }
 
 pub(crate) async fn forward(
@@ -73,7 +79,7 @@ pub(crate) async fn forward(
     target: &Target<'_>,
     mut trace: Trace,
 ) -> Outcome {
-    let prepared = match prepare(inbound, target) {
+    let prepared = match prepare(inbound, target, app.rewrites()) {
         Ok(prepared) => prepared,
         Err(rejection) => {
             let body = ErrorBody::rejected(&rejection, inbound.api);
@@ -147,7 +153,16 @@ pub(crate) async fn forward(
     let client_stream = inbound.peek.stream;
     let upstream_api = match prepared.upstream {
         Upstream::Devin => {
-            return handle_devin(app, inbound.api, client_stream, response, target, trace).await;
+            return handle_devin(
+                app,
+                inbound.api,
+                client_stream,
+                response,
+                target,
+                prepared.wrapped_custom_tools,
+                trace,
+            )
+            .await;
         }
         Upstream::Api(api) => api,
     };
@@ -155,25 +170,124 @@ pub(crate) async fn forward(
     let response = if prepared.relay {
         passthrough(app, inbound.api, status, &headers, response, target, trace)
     } else if client_stream {
-        transcode_stream(app, inbound.api, upstream_api, response, target, trace)
+        transcode_stream(
+            app,
+            inbound.api,
+            upstream_api,
+            response,
+            target,
+            prepared.wrapped_custom_tools,
+            trace,
+        )
     } else if upstream_stream {
-        collect_stream(app, inbound.api, upstream_api, response, trace).await
+        collect_stream(
+            app,
+            inbound.api,
+            upstream_api,
+            response,
+            &prepared.wrapped_custom_tools,
+            trace,
+        )
+        .await
     } else {
-        translate_body(app, inbound.api, upstream_api, response, trace).await
+        translate_body(
+            app,
+            inbound.api,
+            upstream_api,
+            response,
+            &prepared.wrapped_custom_tools,
+            trace,
+        )
+        .await
     };
     Outcome::Done(response)
 }
 
-fn prepare(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared, Rejection> {
+fn prepare(
+    inbound: &Inbound<'_>,
+    target: &Target<'_>,
+    rewrites: &Rewrites,
+) -> Result<Prepared, Rejection> {
     let account = target.account;
+    let rule = rewrites.resolve(account.kind.provider(), &account.name);
     let upstream = upstream_for(account, inbound.api);
     match upstream {
-        Upstream::Devin => prepare_devin(inbound, target),
-        Upstream::Api(upstream_api) => prepare_api(inbound, target, upstream_api),
+        Upstream::Devin => prepare_devin(inbound, target, &rule),
+        Upstream::Api(upstream_api) => prepare_api(inbound, target, upstream_api, &rule),
     }
 }
 
-fn prepare_devin(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared, Rejection> {
+fn adapt_target(
+    account: &Account,
+    caps: &Capabilities,
+    upstream: UpstreamKind,
+    rule: &ResolvedRule,
+) -> adapt::Target {
+    let supported_efforts = caps
+        .efforts
+        .as_ref()
+        .map(|list| list.iter().filter_map(|s| Effort::parse(s)).collect());
+    let supported_thinking = caps.thinking.as_ref().map(|list| {
+        list.iter()
+            .filter_map(|s| match s.as_str() {
+                "adaptive" => Some(ThinkingKind::Adaptive),
+                "enabled" => Some(ThinkingKind::Enabled),
+                "disabled" => Some(ThinkingKind::Disabled),
+                _ => None,
+            })
+            .collect()
+    });
+    let mut unsupported = Features::default();
+    if caps.fast == Some(false) {
+        unsupported.insert(Feature::Fast);
+    }
+    if matches!(upstream, UpstreamKind::Messages | UpstreamKind::Devin)
+        || caps.support(Feature::MidConversationSystem) == Support::No
+    {
+        unsupported.insert(Feature::MidConversationSystem);
+    }
+    if upstream == UpstreamKind::Responses || caps.support(Feature::Stop) == Support::No {
+        unsupported.insert(Feature::Stop);
+    }
+    for feature in [
+        Feature::Temperature,
+        Feature::TopP,
+        Feature::MaxOutputTokens,
+        Feature::User,
+    ] {
+        if caps.support(feature) == Support::No {
+            unsupported.insert(feature);
+        }
+    }
+    adapt::Target {
+        upstream,
+        identity: rule
+            .identity
+            .unwrap_or_else(|| account.kind.identity_policy()),
+        system_replace: rule.system_replace.clone(),
+        system_prepend: rule.system_prepend.clone(),
+        supported_efforts,
+        supported_thinking,
+        unsupported,
+        drop_hosted_tools: true,
+        wrap_custom_tools: upstream != UpstreamKind::Responses,
+        max_output: caps.max_output,
+    }
+}
+
+fn upstream_kind(api: Api) -> UpstreamKind {
+    match api {
+        Api::Messages => UpstreamKind::Messages,
+        Api::Responses => UpstreamKind::Responses,
+        Api::Chat => UpstreamKind::Chat,
+    }
+}
+
+fn prepare_devin(
+    inbound: &Inbound<'_>,
+    target: &Target<'_>,
+    rule: &ResolvedRule,
+) -> Result<Prepared, Rejection> {
     let account = target.account;
     let Secret::Devin {
         api_key, user_jwt, ..
@@ -187,13 +301,17 @@ fn prepare_devin(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared,
     if request.effort.is_none() {
         request.effort = target.effort_override;
     }
+    let profile = adapt_target(account, target.caps, UpstreamKind::Devin, rule);
+    let adapted = adapt::adapt(&mut request, &profile);
+    let mut notes = adapted.notes;
     let thinking_kind = request.thinking.map(Thinking::kind);
     let fast = request.speed == Some(Speed::Fast);
-    let upstream_model = target
-        .caps
-        .route
-        .resolve(target.model, request.effort, fast, thinking_kind)
-        .map_err(catalog::rejection)?;
+    let (upstream_model, route_notes) =
+        target
+            .caps
+            .route
+            .resolve_or_adapt(target.model, request.effort, fast, thinking_kind);
+    notes.extend(route_notes);
     upstream_model.clone_into(&mut request.model);
     if target.caps.route.is_variants() {
         request.effort = None;
@@ -215,7 +333,7 @@ fn prepare_devin(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared,
     };
     let metadata = devin::metadata(api_key, Some(user_jwt.as_str()));
     let encoded = proto_devin::encode_request(&request, &options, &metadata)?;
-    let mut notes = encoded.notes;
+    notes.extend(encoded.notes);
     if inbound.peek.cache_ttl.is_some() {
         notes.push(Note::CacheTtlDefault);
     }
@@ -226,13 +344,16 @@ fn prepare_devin(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared,
         devin::server_url(&account.secret),
         devin::CHAT_MESSAGE_PATH
     );
+    let mut headers = devin::chat_headers();
+    rule.apply_headers(&mut headers);
     Ok(Prepared {
         url,
-        headers: devin::chat_headers(),
+        headers,
         body: encoded.body,
         upstream: Upstream::Devin,
         relay: false,
         notes,
+        wrapped_custom_tools: adapted.wrapped_custom_tools,
     })
 }
 
@@ -240,6 +361,7 @@ fn prepare_api(
     inbound: &Inbound<'_>,
     target: &Target<'_>,
     upstream: Api,
+    rule: &ResolvedRule,
 ) -> Result<Prepared, Rejection> {
     let account = target.account;
     let url = format!(
@@ -248,25 +370,43 @@ fn prepare_api(
         path_for(account, upstream, inbound.path)
     );
     let mut headers = HeaderMap::new();
-    let upstream_model = target
+    let (upstream_model, route_notes) =
+        target
+            .caps
+            .route
+            .resolve_or_adapt(target.model, None, false, None);
+    let identity = rule
+        .identity
+        .unwrap_or_else(|| account.kind.identity_policy());
+    let has_body_rewrite = rule.has_body_rewrite()
+        || rule.identity.is_some()
+        || identity == IdentityPolicy::StripClientIdentity;
+    let has_unsupported_soft = target
         .caps
-        .route
-        .resolve(target.model, None, false, None)
-        .map_err(catalog::rejection)?;
+        .unsupported_feature(&inbound.peek.features)
+        .is_some();
     let needs_stream = account.kind.method() == Method::Siwc && !inbound.peek.stream;
     let needs_effort = target.effort_override.is_some() && inbound.peek.features.effort().is_none();
-    let relay = upstream == inbound.api && !needs_stream && !needs_effort;
-    let (body, notes) = if relay {
+    let relay = upstream == inbound.api
+        && !needs_stream
+        && !needs_effort
+        && !has_body_rewrite
+        && !has_unsupported_soft;
+    let (body, notes, wrapped_custom_tools) = if relay {
         copy_request_headers(inbound.headers, &mut headers);
         let body = proto::passthrough::splice_model(inbound.body, upstream_model)
             .map_err(|error| Rejection::unsupported(error.to_string()))?;
-        (body, Vec::new())
+        (body, route_notes, BTreeSet::new())
     } else {
         let mut request = codec::decode_request(inbound.api, inbound.body)?;
         upstream_model.clone_into(&mut request.model);
         if request.effort.is_none() {
             request.effort = target.effort_override;
         }
+        let profile = adapt_target(account, target.caps, upstream_kind(upstream), rule);
+        let adapted = adapt::adapt(&mut request, &profile);
+        let mut notes = route_notes;
+        notes.extend(adapted.notes);
         let options = EncodeOptions {
             cache_key: target.session.map(str::to_owned),
             default_max_output: target.caps.max_output,
@@ -278,7 +418,7 @@ fn prepare_api(
             },
         };
         let encoded = codec::encode_request(upstream, &request, &options)?;
-        let mut notes = encoded.notes;
+        notes.extend(encoded.notes);
         if inbound.peek.cache_ttl.is_some() {
             notes.push(Note::CacheTtlDefault);
         }
@@ -291,8 +431,10 @@ fn prepare_api(
         if upstream == Api::Messages {
             headers.insert(ANTHROPIC_VERSION, HeaderValue::from_static("2023-06-01"));
         }
-        (encoded.body, notes)
+        (encoded.body, notes, adapted.wrapped_custom_tools)
     };
+    account.kind.apply_request_headers(upstream, &mut headers);
+    rule.apply_headers(&mut headers);
     account.kind.apply_auth(
         account.secret.bearer(),
         account.secret.account_id(),
@@ -305,6 +447,7 @@ fn prepare_api(
         upstream: Upstream::Api(upstream),
         relay,
         notes,
+        wrapped_custom_tools,
     })
 }
 
@@ -654,6 +797,7 @@ fn transcode_stream(
     upstream: Api,
     response: reqwest::Response,
     target: &Target<'_>,
+    wrapped_custom_tools: BTreeSet<String>,
     trace: Trace,
 ) -> Response<Body> {
     let builder = with_gateway_headers(
@@ -667,6 +811,7 @@ fn transcode_stream(
         upstream: Box::pin(response.bytes_stream()),
         parser: sse::Parser::default(),
         decoder: StreamDecoder::new(upstream),
+        unwrapper: CustomToolUnwrapper::new(wrapped_custom_tools),
         encoder: StreamEncoder::new(client),
         ticker: tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY),
         finisher: Finisher::new(app, target, trace),
@@ -684,6 +829,7 @@ struct Transcode {
     upstream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     parser: sse::Parser,
     decoder: StreamDecoder,
+    unwrapper: CustomToolUnwrapper,
     encoder: StreamEncoder,
     ticker: tokio::time::Interval,
     finisher: Finisher,
@@ -718,7 +864,10 @@ impl Transcode {
         for frame in self.parser.push(chunk) {
             match self.decoder.push(&frame) {
                 Ok(events) => {
-                    for event in events {
+                    for event in events
+                        .into_iter()
+                        .flat_map(|event| self.unwrapper.push(event))
+                    {
                         match &event {
                             ir::Event::Usage(usage) => self.finisher.usage = Some(*usage),
                             ir::Event::Error(body) => {
@@ -763,6 +912,7 @@ async fn collect_stream(
     client: Api,
     upstream: Api,
     response: reqwest::Response,
+    wrapped_custom_tools: &BTreeSet<String>,
     mut trace: Trace,
 ) -> Response<Body> {
     let mut parser = sse::Parser::default();
@@ -786,7 +936,8 @@ async fn collect_stream(
         }
     }
     match collector.finish() {
-        Ok(response) => {
+        Ok(mut response) => {
+            unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
             json_response(app, client, &response, trace)
         }
@@ -802,6 +953,7 @@ async fn translate_body(
     client: Api,
     upstream: Api,
     response: reqwest::Response,
+    wrapped_custom_tools: &BTreeSet<String>,
     mut trace: Trace,
 ) -> Response<Body> {
     let bytes = match response.bytes().await {
@@ -812,7 +964,8 @@ async fn translate_body(
         }
     };
     match codec::decode_response(upstream, &bytes) {
-        Ok(response) => {
+        Ok(mut response) => {
+            unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
             json_response(app, client, &response, trace)
         }
@@ -841,6 +994,7 @@ async fn handle_devin(
     client_stream: bool,
     response: reqwest::Response,
     target: &Target<'_>,
+    wrapped_custom_tools: BTreeSet<String>,
     trace: Trace,
 ) -> Outcome {
     let mut parser = DevinFrameParser::default();
@@ -893,15 +1047,36 @@ async fn handle_devin(
     }
     if client_stream {
         Outcome::Done(transcode_devin_stream(
-            app, client, initial, parser, stream, target, trace,
+            app,
+            client,
+            initial,
+            parser,
+            stream,
+            target,
+            wrapped_custom_tools,
+            trace,
         ))
     } else {
         Outcome::Done(
-            collect_devin_stream(app, client, initial, parser, stream, target, trace).await,
+            collect_devin_stream(
+                app,
+                client,
+                initial,
+                parser,
+                stream,
+                target,
+                &wrapped_custom_tools,
+                trace,
+            )
+            .await,
         )
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream handoff passes owned connection state"
+)]
 fn transcode_devin_stream(
     app: &App,
     client: Api,
@@ -909,6 +1084,7 @@ fn transcode_devin_stream(
     parser: DevinFrameParser,
     upstream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     target: &Target<'_>,
+    wrapped_custom_tools: BTreeSet<String>,
     trace: Trace,
 ) -> Response<Body> {
     let builder = with_gateway_headers(
@@ -922,6 +1098,7 @@ fn transcode_devin_stream(
         upstream,
         parser,
         decoder: proto_devin::StreamDecoder::new(target.model),
+        unwrapper: CustomToolUnwrapper::new(wrapped_custom_tools),
         encoder: StreamEncoder::new(client),
         ticker: tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY),
         finisher: Finisher::new(app, target, trace),
@@ -943,6 +1120,7 @@ struct DevinTranscode {
     upstream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     parser: DevinFrameParser,
     decoder: proto_devin::StreamDecoder,
+    unwrapper: CustomToolUnwrapper,
     encoder: StreamEncoder,
     ticker: tokio::time::Interval,
     finisher: Finisher,
@@ -976,7 +1154,12 @@ impl DevinTranscode {
                 }
                 None => {
                     let mut out = Vec::new();
-                    for event in self.decoder.finish() {
+                    for event in self
+                        .decoder
+                        .finish()
+                        .into_iter()
+                        .flat_map(|event| self.unwrapper.push(event))
+                    {
                         if let ir::Event::Usage(usage) = &event {
                             self.finisher.usage = Some(*usage);
                         }
@@ -1006,7 +1189,10 @@ impl DevinTranscode {
             }
             match self.decoder.push(frame) {
                 Ok(events) => {
-                    for event in events {
+                    for event in events
+                        .into_iter()
+                        .flat_map(|event| self.unwrapper.push(event))
+                    {
                         if let ir::Event::Usage(usage) = &event {
                             self.finisher.usage = Some(*usage);
                         }
@@ -1033,6 +1219,10 @@ impl DevinTranscode {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stream handoff passes owned connection state"
+)]
 async fn collect_devin_stream(
     app: &App,
     client: Api,
@@ -1040,6 +1230,7 @@ async fn collect_devin_stream(
     mut parser: DevinFrameParser,
     mut stream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
     target: &Target<'_>,
+    wrapped_custom_tools: &BTreeSet<String>,
     mut trace: Trace,
 ) -> Response<Body> {
     let mut decoder = proto_devin::StreamDecoder::new(target.model);
@@ -1085,7 +1276,8 @@ async fn collect_devin_stream(
         collector.push(&event);
     }
     match collector.finish() {
-        Ok(response) => {
+        Ok(mut response) => {
+            unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
             json_response(app, client, &response, trace)
         }
@@ -1121,5 +1313,205 @@ pub(crate) fn describe_state(account: &Account) -> Option<String> {
             },
         )),
         State::Inactive { reason } => Some(format!("{} inactive: {reason}", account.name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Lane, Route};
+    use crate::provider::Kind;
+
+    #[test]
+    fn prepare_devin_strips_claude_code_identity_and_adapts_features() {
+        let account = Account {
+            name: "devin-1".to_owned(),
+            kind: Kind::new(Provider::Devin, Method::Token).unwrap(),
+            secret: Secret::Devin {
+                api_key: "devin-session-token$test".to_owned(),
+                user_jwt: "jwt".to_owned(),
+                expires_at: 9_999_999_999,
+                server_url: Some("http://127.0.0.1:9999".to_owned()),
+            },
+            state: State::Active,
+            usage: None,
+            usage_at: None,
+            created_at: 0,
+        };
+        let caps = Capabilities {
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            thinking: Some(vec!["adaptive".to_owned()]),
+            fast: Some(false),
+            max_output: Some(16_000),
+            route: Route::Variants {
+                default: Some("claude-high".to_owned()),
+                lanes: vec![
+                    Lane {
+                        effort: Some(Effort::Low),
+                        fast: false,
+                        thinking: true,
+                        model: "claude-low".to_owned(),
+                    },
+                    Lane {
+                        effort: Some(Effort::High),
+                        fast: false,
+                        thinking: true,
+                        model: "claude-high".to_owned(),
+                    },
+                ],
+            },
+            ..Capabilities::default()
+        };
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 32000,
+                "system": [
+                    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                    {"type": "text", "text": "Be concise."}
+                ],
+                "thinking": {"type": "enabled", "budget_tokens": 4000},
+                "output_config": {"effort": "max"},
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        );
+        let peek = proto::passthrough::peek(Api::Messages, &body).unwrap();
+        let headers = HeaderMap::new();
+        let inbound = Inbound {
+            api: Api::Messages,
+            path: "/v1/messages",
+            headers: &headers,
+            body: &body,
+            peek: &peek,
+        };
+        let target = Target {
+            account: &account,
+            caps: &caps,
+            model: "claude-opus-4-6",
+            effort_override: None,
+            session: Some("sess-1"),
+        };
+
+        let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
+        assert_eq!(prepared.upstream, Upstream::Devin);
+        assert!(prepared.notes.contains(&Note::SystemPromptNormalized));
+        assert!(prepared.notes.contains(&Note::HostedToolsDropped));
+        assert!(prepared.notes.contains(&Note::EffortAdjusted));
+        assert!(prepared.notes.contains(&Note::ThinkingAdjusted));
+        assert!(prepared.notes.contains(&Note::MaxTokensClamped));
+    }
+
+    #[test]
+    fn prepare_api_sanitizes_headers_on_cross_provider_same_api_relay() {
+        let account = Account {
+            name: "zai-1".to_owned(),
+            kind: Kind::new(Provider::Zai, Method::Plan).unwrap(),
+            secret: Secret::Key {
+                key: "sk-zai".to_owned(),
+            },
+            state: State::Active,
+            usage: None,
+            usage_at: None,
+            created_at: 0,
+        };
+        let caps = Capabilities::default();
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "glm-5.3",
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        );
+        let peek = proto::passthrough::peek(Api::Messages, &body).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static("claude-code-20250219"),
+        );
+        headers.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        let inbound = Inbound {
+            api: Api::Messages,
+            path: "/v1/messages",
+            headers: &headers,
+            body: &body,
+            peek: &peek,
+        };
+        let target = Target {
+            account: &account,
+            caps: &caps,
+            model: "glm-5.3",
+            effort_override: None,
+            session: None,
+        };
+
+        let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
+        assert!(prepared.relay);
+        assert!(prepared.headers.get("anthropic-beta").is_none());
+        assert!(prepared.headers.get("x-stainless-lang").is_none());
+        assert_eq!(prepared.headers["anthropic-version"], "2023-06-01");
+    }
+
+    #[test]
+    fn prepare_api_codex_to_anthropic_oauth_wraps_custom_tools_and_adds_identity() {
+        let account = Account {
+            name: "claude-sub".to_owned(),
+            kind: Kind::new(Provider::Anthropic, Method::Oauth).unwrap(),
+            secret: Secret::Token {
+                token: "tok".to_owned(),
+                expires_at: None,
+            },
+            state: State::Active,
+            usage: None,
+            usage_at: None,
+            created_at: 0,
+        };
+        let caps = Capabilities {
+            max_output: Some(16_384),
+            ..Capabilities::default()
+        };
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "claude-opus-4-6",
+                "instructions": "You are Codex.",
+                "stream": true,
+                "tools": [
+                    {"type": "web_search"},
+                    {"type": "custom", "name": "apply_patch", "description": "Patch files"}
+                ],
+                "input": [{"type": "message", "role": "user", "content": "fix it"}]
+            })
+            .to_string(),
+        );
+        let peek = proto::passthrough::peek(Api::Responses, &body).unwrap();
+        let headers = HeaderMap::new();
+        let inbound = Inbound {
+            api: Api::Responses,
+            path: "/v1/responses",
+            headers: &headers,
+            body: &body,
+            peek: &peek,
+        };
+        let target = Target {
+            account: &account,
+            caps: &caps,
+            model: "claude-opus-4-6",
+            effort_override: None,
+            session: None,
+        };
+
+        let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
+        assert!(!prepared.relay);
+        assert!(prepared.wrapped_custom_tools.contains("apply_patch"));
+        assert!(prepared.notes.contains(&Note::SystemPromptNormalized));
+        assert!(prepared.notes.contains(&Note::HostedToolsDropped));
+        assert!(prepared.notes.contains(&Note::CustomToolsWrapped));
+        assert_eq!(
+            prepared.headers["anthropic-beta"],
+            "claude-code-20250219,oauth-2025-04-20"
+        );
     }
 }
