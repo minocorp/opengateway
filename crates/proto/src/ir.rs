@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::raw::RawJson;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +136,8 @@ pub enum ToolChoice {
     Named(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Effort {
     None,
     Minimal,

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::Capabilities;
+use super::{Capabilities, Route};
 use crate::provider::Provider;
 
 #[derive(Debug, Default, Deserialize)]
@@ -12,6 +12,7 @@ pub(crate) struct Overrides(BTreeMap<String, BTreeMap<String, Patch>>);
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
+    alias: Option<String>,
     context: Option<u64>,
     max_output: Option<u32>,
     efforts: Option<Vec<String>>,
@@ -40,16 +41,24 @@ impl Overrides {
             .filter_map(|scope| self.0.get(*scope))
             .flatten();
         for (model, patch) in patches {
-            let caps = if let Some((_, caps)) = models.iter_mut().find(|(id, _)| id == model) {
-                caps
+            let index = if let Some(index) = models.iter().position(|(id, _)| id == model) {
+                index
             } else {
                 models.push((model.clone(), Capabilities::default()));
-                match models.last_mut() {
-                    Some((_, caps)) => caps,
-                    None => continue,
-                }
+                models.len() - 1
             };
-            patch.apply(caps);
+            if let Some((id, caps)) = models.get_mut(index) {
+                patch.apply(caps);
+                if let Some(alias) = &patch.alias {
+                    if caps.route.is_canonical() {
+                        caps.route = Route::Direct { model: id.clone() };
+                    }
+                    alias.clone_into(id);
+                    if !caps.overridden.iter().any(|n| n == "alias") {
+                        caps.overridden.push("alias".to_owned());
+                    }
+                }
+            }
         }
     }
 }
@@ -156,6 +165,21 @@ mod tests {
         let mut b = Vec::new();
         overrides.apply(Provider::Custom, "local-b", &mut b);
         assert_eq!(b.first().unwrap().1.context, Some(1));
+    }
+
+    #[test]
+    fn alias_renames_canonical_id_and_preserves_upstream_route() {
+        let overrides = Overrides::parse("[devin.\"glm-5-3\"]\nalias = \"glm-5.3\"\n").unwrap();
+        let mut models = vec![("glm-5-3".to_owned(), Capabilities::default())];
+        overrides.apply(Provider::Devin, "devin-1", &mut models);
+        assert_eq!(models[0].0, "glm-5.3");
+        assert_eq!(
+            models[0].1.route,
+            Route::Direct {
+                model: "glm-5-3".to_owned()
+            }
+        );
+        assert_eq!(models[0].1.overridden, ["alias"]);
     }
 
     #[test]

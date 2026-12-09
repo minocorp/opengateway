@@ -33,7 +33,7 @@ pub(crate) fn models(catalog: &Catalog, accounts: &[Account]) -> Vec<ModelView> 
             accounts: serving.iter().map(|(a, _)| a.name.clone()).collect(),
             context: common(&serving, |c| c.context).and_then(|v| v.into_iter().min()),
             max_output: common(&serving, |c| c.max_output).and_then(|v| v.into_iter().min()),
-            efforts: common(&serving, |c| c.efforts.clone()).map(intersect),
+            efforts: common(&serving, |c| c.efforts.clone()).map(union_efforts),
             fast: serving.iter().all(|(_, c)| c.fast == Some(true)),
             image: serving.iter().all(|(_, c)| c.image == Some(true)),
             responses_everywhere: serving
@@ -51,12 +51,24 @@ fn common<T>(
     serving.iter().map(|(_, caps)| field(caps)).collect()
 }
 
-fn intersect(lists: Vec<Vec<String>>) -> Vec<String> {
-    let mut lists = lists.into_iter();
-    let first = lists.next().unwrap_or_default();
-    lists.fold(first, |acc, next| {
-        acc.into_iter().filter(|v| next.contains(v)).collect()
-    })
+const EFFORT_ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn union_efforts(lists: Vec<Vec<String>>) -> Vec<String> {
+    let mut merged = Vec::new();
+    for list in lists {
+        for effort in list {
+            if !merged.contains(&effort) {
+                merged.push(effort);
+            }
+        }
+    }
+    merged.sort_by_key(|name| {
+        EFFORT_ORDER
+            .iter()
+            .position(|known| known == name)
+            .unwrap_or(EFFORT_ORDER.len())
+    });
+    merged
 }
 
 // Codex rejects the whole catalog when a model lacks an instructions template, and the template is
@@ -197,6 +209,41 @@ mod tests {
         assert_eq!(gpt.context, None);
         assert_eq!(gpt.efforts, None);
         assert!(gpt.responses_everywhere);
+    }
+
+    #[test]
+    fn unions_efforts_in_canonical_order() {
+        let accounts = vec![
+            account("codex", Provider::OpenAi, Method::Codex),
+            account("devin", Provider::Devin, Method::Oauth),
+        ];
+        let mut catalog = Catalog::default();
+        catalog.insert(
+            "codex",
+            "gpt-6.1-sol",
+            Capabilities {
+                efforts: Some(vec!["medium".to_owned(), "max".to_owned()]),
+                ..Capabilities::default()
+            },
+        );
+        catalog.insert(
+            "devin",
+            "gpt-6.1-sol",
+            Capabilities {
+                efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+                ..Capabilities::default()
+            },
+        );
+        let views = models(&catalog, &accounts);
+        assert_eq!(
+            views[0].efforts,
+            Some(vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "max".to_owned(),
+            ])
+        );
     }
 
     #[test]
