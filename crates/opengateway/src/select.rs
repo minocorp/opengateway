@@ -1,25 +1,45 @@
 use std::cmp::Ordering;
 
 use proto::features::{Feature, Features};
+use proto::ir::Effort;
 
 use crate::account::Account;
-use crate::catalog::{Catalog, Support};
+use crate::catalog::Catalog;
 use crate::provider::Billing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Suffix {
+pub(crate) enum BillingFilter {
     Any,
     Sub,
     Api,
 }
 
-pub(crate) fn parse_model(name: &str) -> (&str, Suffix) {
-    if let Some(model) = name.strip_suffix(":sub") {
-        (model, Suffix::Sub)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ModelSpec<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) effort: Option<Effort>,
+    pub(crate) billing: BillingFilter,
+}
+
+pub(crate) fn parse_model(name: &str) -> ModelSpec<'_> {
+    let (rest, billing) = if let Some(model) = name.strip_suffix(":sub") {
+        (model, BillingFilter::Sub)
     } else if let Some(model) = name.strip_suffix(":api") {
-        (model, Suffix::Api)
+        (model, BillingFilter::Api)
     } else {
-        (name, Suffix::Any)
+        (name, BillingFilter::Any)
+    };
+    let (id, effort) = match rest.rsplit_once(':') {
+        Some((prefix, suffix)) if !prefix.is_empty() => match Effort::parse(suffix) {
+            Some(effort) => (prefix, Some(effort)),
+            None => (rest, None),
+        },
+        Some(_) | None => (rest, None),
+    };
+    ModelSpec {
+        id,
+        effort,
+        billing,
     }
 }
 
@@ -46,7 +66,7 @@ pub(crate) enum NoCandidate {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Query<'a> {
     pub(crate) model: &'a str,
-    pub(crate) suffix: Suffix,
+    pub(crate) billing: BillingFilter,
     pub(crate) features: &'a Features,
     pub(crate) pinned: Option<&'a str>,
     pub(crate) skip: &'a [String],
@@ -61,7 +81,7 @@ pub(crate) fn select(
     let serving: Vec<&Account> = accounts
         .iter()
         .filter(|a| catalog.get(&a.name, query.model).is_some())
-        .filter(|a| suffix_allows(query.suffix, a.kind.billing()))
+        .filter(|a| billing_allows(query.billing, a.kind.billing()))
         .collect();
     if serving.is_empty() {
         return Err(NoCandidate::UnknownModel);
@@ -123,11 +143,11 @@ pub(crate) fn order(a: &Account, b: &Account) -> Ordering {
         .then_with(|| a.created_at.cmp(&b.created_at))
 }
 
-fn suffix_allows(suffix: Suffix, billing: Billing) -> bool {
-    match suffix {
-        Suffix::Any => true,
-        Suffix::Sub => billing == Billing::Sub,
-        Suffix::Api => billing == Billing::Api,
+fn billing_allows(filter: BillingFilter, billing: Billing) -> bool {
+    match filter {
+        BillingFilter::Any => true,
+        BillingFilter::Sub => billing == Billing::Sub,
+        BillingFilter::Api => billing == Billing::Api,
     }
 }
 
@@ -137,10 +157,9 @@ fn unsupported(
     account: &Account,
     model: &str,
 ) -> Option<Feature> {
-    let caps = catalog.get(&account.name, model)?;
-    features
-        .iter()
-        .find(|feature| caps.support(*feature) == Support::No)
+    catalog
+        .get(&account.name, model)?
+        .unsupported_feature(features)
 }
 
 fn earliest_block_reset(accounts: &[&Account], now: i64) -> Option<i64> {
@@ -200,7 +219,7 @@ mod tests {
     fn query<'a>(features: &'a Features, pinned: Option<&'a str>, skip: &'a [String]) -> Query<'a> {
         Query {
             model: "m",
-            suffix: Suffix::Any,
+            billing: BillingFilter::Any,
             features,
             pinned,
             skip,
@@ -209,10 +228,47 @@ mod tests {
     }
 
     #[test]
-    fn parses_suffix_only_at_the_end() {
-        assert_eq!(parse_model("gpt:api"), ("gpt", Suffix::Api));
-        assert_eq!(parse_model("qwen3:32b"), ("qwen3:32b", Suffix::Any));
-        assert_eq!(parse_model("qwen3:32b:sub"), ("qwen3:32b", Suffix::Sub));
+    fn parses_effort_and_billing_qualifiers_only_at_the_end() {
+        assert_eq!(
+            parse_model("gpt:api"),
+            ModelSpec {
+                id: "gpt",
+                effort: None,
+                billing: BillingFilter::Api
+            }
+        );
+        assert_eq!(
+            parse_model("qwen3:32b"),
+            ModelSpec {
+                id: "qwen3:32b",
+                effort: None,
+                billing: BillingFilter::Any
+            }
+        );
+        assert_eq!(
+            parse_model("qwen3:32b:sub"),
+            ModelSpec {
+                id: "qwen3:32b",
+                effort: None,
+                billing: BillingFilter::Sub
+            }
+        );
+        assert_eq!(
+            parse_model("gpt-6.1-sol:high"),
+            ModelSpec {
+                id: "gpt-6.1-sol",
+                effort: Some(Effort::High),
+                billing: BillingFilter::Any
+            }
+        );
+        assert_eq!(
+            parse_model("qwen3:32b:xhigh:sub"),
+            ModelSpec {
+                id: "qwen3:32b",
+                effort: Some(Effort::Xhigh),
+                billing: BillingFilter::Sub
+            }
+        );
     }
 
     #[test]
@@ -344,6 +400,58 @@ mod tests {
     }
 
     #[test]
+    fn routes_around_variant_account_missing_effort_fast_combination() {
+        use crate::catalog::{Lane, Route};
+
+        let accounts = vec![
+            account("devin", Method::Token, Some(10), 0),
+            account("codex", Method::Codex, Some(20), 1),
+        ];
+        let mut catalog = Catalog::default();
+        catalog.insert(
+            "devin",
+            "m",
+            Capabilities {
+                efforts: Some(vec!["low".into(), "high".into()]),
+                fast: Some(true),
+                route: Route::Variants {
+                    default: Some("m-high".into()),
+                    lanes: vec![
+                        Lane {
+                            effort: Some(Effort::Low),
+                            fast: false,
+                            thinking: true,
+                            model: "m-low".into(),
+                        },
+                        Lane {
+                            effort: Some(Effort::High),
+                            fast: true,
+                            thinking: true,
+                            model: "m-high-fast".into(),
+                        },
+                    ],
+                },
+                ..Capabilities::default()
+            },
+        );
+        catalog.insert(
+            "codex",
+            "m",
+            Capabilities {
+                efforts: Some(vec!["low".into(), "high".into()]),
+                fast: Some(true),
+                ..Capabilities::default()
+            },
+        );
+
+        let mut features = Features::default();
+        features.insert(Feature::Effort(Effort::Low));
+        features.insert(Feature::Fast);
+        let choice = select(query(&features, None, &[]), &accounts, &catalog).unwrap();
+        assert_eq!(choice.account, "codex");
+    }
+
+    #[test]
     fn suffix_restricts_billing() {
         let accounts = vec![
             account("sub", Method::Oauth, Some(1), 0),
@@ -351,7 +459,7 @@ mod tests {
         ];
         let features = Features::default();
         let q = Query {
-            suffix: Suffix::Api,
+            billing: BillingFilter::Api,
             ..query(&features, None, &[])
         };
         assert_eq!(

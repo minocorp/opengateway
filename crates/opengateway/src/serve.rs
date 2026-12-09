@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use axum::routing::{get, post};
 use proto::Api;
 use proto::error::{ErrorBody, ErrorKind};
+use proto::features::Feature;
 use proto::passthrough::peek;
 use proto::reject::Rejection;
 use tokio::signal::unix::{SignalKind, signal};
@@ -406,7 +407,26 @@ async fn generate(
             started,
         );
     }
-    let (model, suffix) = select::parse_model(&peeked.model);
+    let spec = select::parse_model(&peeked.model);
+    let model = spec.id;
+    let mut features = peeked.features.clone();
+    if let Some(effort) = spec.effort {
+        if let Some(body_effort) = features.effort()
+            && body_effort != effort
+        {
+            let body = ErrorBody::new(
+                400,
+                ErrorKind::InvalidRequest,
+                format!(
+                    "model effort qualifier :{} conflicts with request effort {}",
+                    effort.as_str(),
+                    body_effort.as_str()
+                ),
+            );
+            return reject(app, api, &body, base, started);
+        }
+        features.insert(Feature::Effort(effort));
+    }
     let ttl = peeked
         .cache_ttl
         .and_then(|ttl| i64::try_from(ttl).ok())
@@ -436,8 +456,8 @@ async fn generate(
             .resolve(session.as_deref(), model, now, ttl, |pinned| {
                 let query = Query {
                     model,
-                    suffix,
-                    features: &peeked.features,
+                    billing: spec.billing,
+                    features: &features,
                     pinned,
                     skip: &skip,
                     now,
@@ -501,6 +521,7 @@ async fn generate(
             account: &account,
             caps: &caps,
             model,
+            effort_override: spec.effort,
             session: session.as_deref(),
         };
         match forward::forward(app, &inbound, &target, trace).await {

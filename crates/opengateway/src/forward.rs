@@ -7,13 +7,15 @@ use futures_util::{Stream, StreamExt};
 use proto::collect::Collector;
 use proto::devin::{self as proto_devin, Frame as DevinFrame, FrameParser as DevinFrameParser};
 use proto::error::{ErrorBody, ErrorKind};
+use proto::features::{Feature, ThinkingKind};
+use proto::ir::{Effort, Speed, Thinking};
 use proto::passthrough::{Peek, Tap};
 use proto::reject::Rejection;
 use proto::{Api, EncodeOptions, MaxTokensField, Note, ir, sse};
 use serde_json::Value;
 
 use crate::account::{Account, Secret, State};
-use crate::catalog::Capabilities;
+use crate::catalog::{self, Capabilities, Support};
 use crate::codec::{self, StreamDecoder, StreamEncoder};
 use crate::provider::{Limit, Method, Provider, devin, limit_signal, usage_from_headers};
 use crate::serve::App;
@@ -26,6 +28,7 @@ pub(crate) struct Target<'a> {
     pub(crate) account: &'a Account,
     pub(crate) caps: &'a Capabilities,
     pub(crate) model: &'a str,
+    pub(crate) effort_override: Option<Effort>,
     pub(crate) session: Option<&'a str>,
 }
 
@@ -181,7 +184,29 @@ fn prepare_devin(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared,
         ));
     };
     let mut request = codec::decode_request(inbound.api, inbound.body)?;
-    target.model.clone_into(&mut request.model);
+    if request.effort.is_none() {
+        request.effort = target.effort_override;
+    }
+    let thinking_kind = request.thinking.map(Thinking::kind);
+    let fast = request.speed == Some(Speed::Fast);
+    let upstream_model = target
+        .caps
+        .route
+        .resolve(target.model, request.effort, fast, thinking_kind)
+        .map_err(catalog::rejection)?;
+    upstream_model.clone_into(&mut request.model);
+    if target.caps.route.is_variants() {
+        request.effort = None;
+        request.speed = None;
+        request.thinking = None;
+    } else if request.thinking == Some(Thinking::Adaptive)
+        && target
+            .caps
+            .support(Feature::Thinking(ThinkingKind::Adaptive))
+            == Support::Yes
+    {
+        request.thinking = None;
+    }
     let options = EncodeOptions {
         cache_key: target.session.map(str::to_owned),
         default_max_output: target.caps.max_output,
@@ -223,16 +248,25 @@ fn prepare_api(
         path_for(account, upstream, inbound.path)
     );
     let mut headers = HeaderMap::new();
+    let upstream_model = target
+        .caps
+        .route
+        .resolve(target.model, None, false, None)
+        .map_err(catalog::rejection)?;
     let needs_stream = account.kind.method() == Method::Siwc && !inbound.peek.stream;
-    let relay = upstream == inbound.api && !needs_stream;
+    let needs_effort = target.effort_override.is_some() && inbound.peek.features.effort().is_none();
+    let relay = upstream == inbound.api && !needs_stream && !needs_effort;
     let (body, notes) = if relay {
         copy_request_headers(inbound.headers, &mut headers);
-        let body = proto::passthrough::splice_model(inbound.body, target.model)
+        let body = proto::passthrough::splice_model(inbound.body, upstream_model)
             .map_err(|error| Rejection::unsupported(error.to_string()))?;
         (body, Vec::new())
     } else {
         let mut request = codec::decode_request(inbound.api, inbound.body)?;
-        target.model.clone_into(&mut request.model);
+        upstream_model.clone_into(&mut request.model);
+        if request.effort.is_none() {
+            request.effort = target.effort_override;
+        }
         let options = EncodeOptions {
             cache_key: target.session.map(str::to_owned),
             default_max_output: target.caps.max_output,

@@ -3,11 +3,168 @@ pub(crate) mod view;
 
 use std::collections::BTreeMap;
 
-use proto::features::{Feature, ThinkingKind};
+use proto::features::{Feature, Features, ThinkingKind};
+use proto::ir::Effort;
 use proto::reject::Rejection;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use overrides::Overrides;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Route {
+    #[default]
+    Canonical,
+    Direct {
+        model: String,
+    },
+    Variants {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default: Option<String>,
+        lanes: Vec<Lane>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Lane {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fast: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) thinking: bool,
+    pub(crate) model: String,
+}
+
+impl Route {
+    pub(crate) fn is_canonical(&self) -> bool {
+        matches!(self, Self::Canonical)
+    }
+
+    pub(crate) fn is_variants(&self) -> bool {
+        matches!(self, Self::Variants { .. })
+    }
+
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        canonical: &'a str,
+        effort: Option<Effort>,
+        fast: bool,
+        thinking: Option<ThinkingKind>,
+    ) -> Result<&'a str, Feature> {
+        match self {
+            Self::Canonical => Ok(canonical),
+            Self::Direct { model } => Ok(model.as_str()),
+            Self::Variants { default, lanes } => {
+                resolve_variant(canonical, default.as_deref(), lanes, effort, fast, thinking)
+            }
+        }
+    }
+}
+
+fn thinking_matches(lane: &Lane, thinking: Option<ThinkingKind>) -> bool {
+    match thinking {
+        None => true,
+        Some(ThinkingKind::Adaptive) => lane.thinking,
+        Some(ThinkingKind::Disabled) => !lane.thinking,
+        Some(ThinkingKind::Enabled) => false,
+    }
+}
+
+fn resolve_variant<'a>(
+    canonical: &'a str,
+    default: Option<&'a str>,
+    lanes: &'a [Lane],
+    effort: Option<Effort>,
+    fast: bool,
+    thinking: Option<ThinkingKind>,
+) -> Result<&'a str, Feature> {
+    if thinking == Some(ThinkingKind::Enabled) {
+        return Err(Feature::Thinking(ThinkingKind::Enabled));
+    }
+    if let Some(effort) = effort {
+        let mut matching = lanes
+            .iter()
+            .filter(|lane| {
+                lane.effort == Some(effort) && lane.fast == fast && thinking_matches(lane, thinking)
+            })
+            .peekable();
+        if let Some(first) = matching.peek().copied() {
+            let preferred = if thinking.is_none() {
+                let want_thinking = effort != Effort::None;
+                matching
+                    .find(|lane| lane.thinking == want_thinking)
+                    .unwrap_or(first)
+            } else {
+                first
+            };
+            return Ok(preferred.model.as_str());
+        }
+        if lanes
+            .iter()
+            .any(|lane| lane.effort == Some(effort) && thinking_matches(lane, thinking))
+        {
+            return Err(Feature::Fast);
+        }
+        if let Some(kind) = thinking
+            && lanes
+                .iter()
+                .any(|lane| lane.effort == Some(effort) && lane.fast == fast)
+        {
+            return Err(Feature::Thinking(kind));
+        }
+        return Err(Feature::Effort(effort));
+    }
+
+    let default_lane = default.and_then(|name| lanes.iter().find(|lane| lane.model == name));
+    if !fast && thinking.is_none() {
+        if let Some(name) = default {
+            return Ok(name);
+        }
+        if let Some(lane) = lanes
+            .iter()
+            .find(|lane| lane.effort.is_none() && !lane.fast)
+            .or_else(|| lanes.first())
+        {
+            return Ok(lane.model.as_str());
+        }
+        return Ok(canonical);
+    }
+
+    if let Some(lane) = default_lane
+        && lane.fast == fast
+        && thinking_matches(lane, thinking)
+    {
+        return Ok(lane.model.as_str());
+    }
+    if let Some(dl) = default_lane
+        && let Some(lane) = lanes.iter().find(|lane| {
+            lane.effort == dl.effort && lane.fast == fast && thinking_matches(lane, thinking)
+        })
+    {
+        return Ok(lane.model.as_str());
+    }
+    if thinking == Some(ThinkingKind::Disabled)
+        && let Some(lane) = lanes.iter().find(|lane| {
+            !lane.thinking && lane.fast == fast && matches!(lane.effort, None | Some(Effort::None))
+        })
+    {
+        return Ok(lane.model.as_str());
+    }
+    if let Some(lane) = lanes
+        .iter()
+        .find(|lane| lane.fast == fast && thinking_matches(lane, thinking))
+    {
+        return Ok(lane.model.as_str());
+    }
+    if fast && lanes.iter().any(|lane| thinking_matches(lane, thinking)) {
+        return Err(Feature::Fast);
+    }
+    if let Some(kind) = thinking {
+        return Err(Feature::Thinking(kind));
+    }
+    Err(Feature::Fast)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Capabilities {
@@ -33,6 +190,8 @@ pub(crate) struct Capabilities {
     pub(crate) overridden: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Route::is_canonical")]
+    pub(crate) route: Route,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +202,40 @@ pub(crate) enum Support {
 }
 
 impl Capabilities {
+    pub(crate) fn unsupported_feature(&self, features: &Features) -> Option<Feature> {
+        if self.route.is_variants() {
+            let mut effort = None;
+            let mut thinking = None;
+            let mut fast = false;
+            for feature in features.iter() {
+                match feature {
+                    Feature::Effort(value) => effort = Some(value),
+                    Feature::Thinking(kind) => thinking = Some(kind),
+                    Feature::Fast => fast = true,
+                    Feature::ImageInput
+                    | Feature::DocumentInput
+                    | Feature::StructuredOutput
+                    | Feature::StrictTools
+                    | Feature::CustomTools
+                    | Feature::MidConversationSystem
+                    | Feature::Temperature
+                    | Feature::TopP
+                    | Feature::MaxOutputTokens
+                    | Feature::Stop
+                    | Feature::User => {
+                        if self.support(feature) == Support::No {
+                            return Some(feature);
+                        }
+                    }
+                }
+            }
+            return self.route.resolve("", effort, fast, thinking).err();
+        }
+        features
+            .iter()
+            .find(|feature| self.support(*feature) == Support::No)
+    }
+
     pub(crate) fn support(&self, feature: Feature) -> Support {
         match feature {
             Feature::Effort(effort) => listed(self.efforts.as_deref(), effort.as_str()),
@@ -177,5 +370,81 @@ mod tests {
         assert_eq!(caps.support(Feature::Effort(Effort::Xhigh)), Support::No);
         assert_eq!(caps.support(Feature::Temperature), Support::No);
         assert_eq!(caps.support(Feature::TopP), Support::Unknown);
+    }
+
+    #[test]
+    fn variants_route_resolves_exact_combinations() {
+        let route = Route::Variants {
+            default: Some("gpt-6-1-sol-medium".to_owned()),
+            lanes: vec![
+                Lane {
+                    effort: Some(Effort::Low),
+                    fast: false,
+                    thinking: true,
+                    model: "gpt-6-1-sol-low".to_owned(),
+                },
+                Lane {
+                    effort: Some(Effort::Medium),
+                    fast: false,
+                    thinking: true,
+                    model: "gpt-6-1-sol-medium".to_owned(),
+                },
+                Lane {
+                    effort: Some(Effort::High),
+                    fast: false,
+                    thinking: true,
+                    model: "gpt-6-1-sol-high".to_owned(),
+                },
+                Lane {
+                    effort: Some(Effort::High),
+                    fast: true,
+                    thinking: true,
+                    model: "gpt-6-1-sol-high-fast".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(
+            route.resolve("gpt-6.1-sol", None, false, None),
+            Ok("gpt-6-1-sol-medium")
+        );
+        assert_eq!(
+            route.resolve(
+                "gpt-6.1-sol",
+                Some(Effort::High),
+                false,
+                Some(ThinkingKind::Adaptive)
+            ),
+            Ok("gpt-6-1-sol-high")
+        );
+        assert_eq!(
+            route.resolve("gpt-6.1-sol", Some(Effort::High), true, None),
+            Ok("gpt-6-1-sol-high-fast")
+        );
+        assert_eq!(
+            route.resolve("gpt-6.1-sol", Some(Effort::Low), true, None),
+            Err(Feature::Fast)
+        );
+        assert_eq!(
+            route.resolve("gpt-6.1-sol", Some(Effort::Max), false, None),
+            Err(Feature::Effort(Effort::Max))
+        );
+        assert_eq!(
+            route.resolve(
+                "gpt-6.1-sol",
+                Some(Effort::High),
+                false,
+                Some(ThinkingKind::Disabled)
+            ),
+            Err(Feature::Thinking(ThinkingKind::Disabled))
+        );
+        assert_eq!(
+            route.resolve(
+                "gpt-6.1-sol",
+                Some(Effort::High),
+                false,
+                Some(ThinkingKind::Enabled)
+            ),
+            Err(Feature::Thinking(ThinkingKind::Enabled))
+        );
     }
 }
