@@ -65,7 +65,7 @@
         <div class="metric">
           <span class="metric-label">Turns</span>
           <span class="metric-value mono">{count(data.requests)}</span>
-          <span class="metric-meta">{data.truncated ? "Showing latest 500" : "Complete"}</span>
+          <span class="metric-meta">{data.truncated ? "Showing latest 1,000" : "Complete"}</span>
         </div>
         <div class="metric">
           <span class="metric-label">Accounts</span>

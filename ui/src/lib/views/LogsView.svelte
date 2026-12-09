@@ -13,6 +13,7 @@
 
   let rows = $state<LogItem[]>([]);
   let nextBefore = $state<number | null>(null);
+  let scannedOut = $state(false);
   let loading = $state(true);
   let loadingMore = $state(false);
   let error = $state<string | null>(null);
@@ -26,7 +27,7 @@
   const key = $derived(router.route.params.get("key") ?? "");
   const model = $derived(router.route.params.get("model") ?? "");
   const apiFilter = $derived(router.route.params.get("api") ?? "");
-  const only = $derived(router.route.params.get("only") ?? "");
+  const outcome = $derived(router.route.params.get("outcome") ?? "");
 
   let searchDraft = $state("");
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -42,7 +43,7 @@
     if (key) sp.set("key", key);
     if (model) sp.set("model", model);
     if (apiFilter) sp.set("api", apiFilter);
-    if (only) sp.set("only", only);
+    if (outcome) sp.set("outcome", outcome);
     if (before) sp.set("before", String(before));
     return sp.toString();
   }
@@ -54,6 +55,7 @@
       const res = await api<LogsBody>(qs ? `/logs?${qs}` : "/logs");
       rows = res.rows;
       nextBefore = res.next_before;
+      scannedOut = res.scanned_out;
       nowSec = Math.floor(Date.now() / 1000);
       error = null;
     } catch (err) {
@@ -73,6 +75,7 @@
       const merged = [...rows, ...res.rows.filter((r) => !existing.has(r.id))];
       rows = merged;
       nextBefore = res.next_before;
+      scannedOut = res.scanned_out;
     } catch (err) {
       error = err instanceof Error ? err.message : "Failed to load more logs";
     } finally {
@@ -101,7 +104,7 @@
     void key;
     void model;
     void apiFilter;
-    void only;
+    void outcome;
     void loadInitial();
   });
 
@@ -111,7 +114,7 @@
     void key;
     void model;
     void apiFilter;
-    void only;
+    void outcome;
 
     if (!live) {
       streamState = "paused";
@@ -148,6 +151,9 @@
         } catch {
           return;
         }
+      });
+      es.addEventListener("resync", () => {
+        void pollLatest();
       });
       es.addEventListener("error", () => {
         if (es && es.readyState === EventSource.CLOSED) {
@@ -261,24 +267,24 @@
       <button
         type="button"
         class="seg-btn"
-        class:active={only === ""}
-        onclick={() => router.setQuery({ only: null })}
+        class:active={outcome === ""}
+        onclick={() => router.setQuery({ outcome: null })}
       >
         All
       </button>
       <button
         type="button"
         class="seg-btn"
-        class:active={only === "limits"}
-        onclick={() => router.setQuery({ only: "limits" })}
+        class:active={outcome === "limit"}
+        onclick={() => router.setQuery({ outcome: "limit" })}
       >
         Limits
       </button>
       <button
         type="button"
         class="seg-btn"
-        class:active={only === "errors"}
-        onclick={() => router.setQuery({ only: "errors" })}
+        class:active={outcome === "error"}
+        onclick={() => router.setQuery({ outcome: "error" })}
       >
         Errors
       </button>
@@ -301,7 +307,7 @@
         type="button"
         class="btn-link"
         onclick={() =>
-          router.setQuery({ account: null, key: null, model: null, api: null, q: null, only: null })}
+          router.setQuery({ account: null, key: null, model: null, api: null, q: null, outcome: null })}
       >
         Clear all
       </button>
@@ -314,7 +320,16 @@
     <p class="form-error">{error}</p>
   {:else if rows.length === 0}
     <div class="empty-block">
-      <p>No requests match the current filter.</p>
+      <p>
+        {scannedOut && nextBefore
+          ? "No matches in the recent logs scanned."
+          : "No requests match the current filter."}
+      </p>
+      {#if nextBefore}
+        <button type="button" class="btn" disabled={loadingMore} onclick={loadOlder}>
+          {loadingMore ? "Loading..." : "Scan older logs"}
+        </button>
+      {/if}
     </div>
   {:else}
     <table class="tbl tbl-logs">
