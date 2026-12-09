@@ -100,7 +100,11 @@ impl StreamDecoder {
             } else {
                 chunk.message_id
             };
-            let model = chunk.actual_model_uid.unwrap_or_else(|| self.model.clone());
+            let model = if self.model.is_empty() {
+                chunk.actual_model_uid.unwrap_or_default()
+            } else {
+                self.model.clone()
+            };
             events.push(Event::Start { id, model });
         }
 

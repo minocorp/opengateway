@@ -23,8 +23,24 @@ pub struct CliModelConfig {
     pub label: String,
     pub disabled: bool,
     pub supports_images: bool,
+    pub supports_thinking: bool,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
+    pub family: Option<ModelFamily>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelFamily {
+    pub label: String,
+    pub is_default: bool,
+    pub entries: Vec<ModelFamilyEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelFamilyEntry {
+    pub key: String,
+    pub name: String,
+    pub order: u64,
 }
 
 #[derive(Debug, Default)]
@@ -276,12 +292,13 @@ pub fn decode_get_cli_model_configs_response(
 fn decode_cli_model_config(data: &[u8]) -> Result<CliModelConfig, DecodeError> {
     let mut decoder = Decoder::new(data);
     let mut config = CliModelConfig::default();
+    let mut default_in_family = false;
     while !decoder.done() {
         let (field, wire) = decoder.read_tag()?;
         match (field, wire) {
             (1, 2) => config.label = decoder.read_string()?,
+            (4, 0) => config.disabled = decoder.read_bool()?,
             (5, 0) => config.supports_images = decoder.read_bool()?,
-            (16, 0) => config.disabled = decoder.read_bool()?,
             (18, 0) => {
                 let tokens = decoder.read_varint()?;
                 if tokens > 0 {
@@ -291,12 +308,34 @@ fn decode_cli_model_config(data: &[u8]) -> Result<CliModelConfig, DecodeError> {
             (22, 2) => config.uid = decoder.read_string()?,
             (23, 2) => {
                 let bytes = decoder.read_bytes()?;
-                let (context, max_output) = decode_model_info(bytes)?;
+                let info = decode_model_info(bytes)?;
                 if config.context_window.is_none() {
-                    config.context_window = context;
+                    config.context_window = info.context;
                 }
                 if config.max_output_tokens.is_none() {
-                    config.max_output_tokens = max_output;
+                    config.max_output_tokens = info.max_output;
+                }
+                if let Some(images) = info.supports_images {
+                    config.supports_images = images;
+                }
+                if info.supports_thinking {
+                    config.supports_thinking = true;
+                }
+            }
+            (30, 2) => {
+                let bytes = decoder.read_bytes()?;
+                let mut family = decode_model_family(bytes)?;
+                if default_in_family {
+                    family.is_default = true;
+                }
+                config.family = Some(family);
+            }
+            (31, 0) => {
+                if decoder.read_bool()? {
+                    default_in_family = true;
+                    if let Some(family) = &mut config.family {
+                        family.is_default = true;
+                    }
                 }
             }
             (_, wire) => decoder.skip(wire)?,
@@ -305,27 +344,105 @@ fn decode_cli_model_config(data: &[u8]) -> Result<CliModelConfig, DecodeError> {
     Ok(config)
 }
 
-fn decode_model_info(data: &[u8]) -> Result<(Option<u64>, Option<u32>), DecodeError> {
+#[derive(Default)]
+struct ModelInfo {
+    context: Option<u64>,
+    max_output: Option<u32>,
+    supports_images: Option<bool>,
+    supports_thinking: bool,
+}
+
+fn decode_model_info(data: &[u8]) -> Result<ModelInfo, DecodeError> {
     let mut decoder = Decoder::new(data);
-    let mut context = None;
-    let mut max_output = None;
+    let mut info = ModelInfo::default();
     while !decoder.done() {
         let (field, wire) = decoder.read_tag()?;
         match (field, wire) {
             (5, 0) => {
                 let value = decoder.read_varint()?;
                 if value > 0 {
-                    context = Some(value);
+                    info.context = Some(value);
+                }
+            }
+            (6, 2) => {
+                let bytes = decoder.read_bytes()?;
+                let (images, thinking) = decode_model_features(bytes)?;
+                if images.is_some() {
+                    info.supports_images = images;
+                }
+                if thinking {
+                    info.supports_thinking = true;
                 }
             }
             (13, 0) => {
                 let value = decoder.read_varint()?;
                 if value > 0 {
-                    max_output = u32::try_from(value).ok();
+                    info.max_output = u32::try_from(value).ok();
                 }
             }
             (_, wire) => decoder.skip(wire)?,
         }
     }
-    Ok((context, max_output))
+    Ok(info)
+}
+
+fn decode_model_features(data: &[u8]) -> Result<(Option<bool>, bool), DecodeError> {
+    let mut decoder = Decoder::new(data);
+    let mut supports_images = None;
+    let mut supports_thinking = false;
+    while !decoder.done() {
+        let (field, wire) = decoder.read_tag()?;
+        match (field, wire) {
+            (11, 0) => supports_images = Some(decoder.read_bool()?),
+            (15, 0) => supports_thinking = decoder.read_bool()?,
+            (_, wire) => decoder.skip(wire)?,
+        }
+    }
+    Ok((supports_images, supports_thinking))
+}
+
+fn decode_model_family(data: &[u8]) -> Result<ModelFamily, DecodeError> {
+    let mut decoder = Decoder::new(data);
+    let mut family = ModelFamily::default();
+    while !decoder.done() {
+        let (field, wire) = decoder.read_tag()?;
+        match (field, wire) {
+            (1, 2) => family.label = decoder.read_string()?,
+            (2, 2) => {
+                let bytes = decoder.read_bytes()?;
+                let entry = decode_model_family_entry(bytes)?;
+                if !entry.key.is_empty() {
+                    family.entries.push(entry);
+                }
+            }
+            (3, 0) => family.is_default = decoder.read_bool()?,
+            (_, wire) => decoder.skip(wire)?,
+        }
+    }
+    Ok(family)
+}
+
+fn decode_model_family_entry(data: &[u8]) -> Result<ModelFamilyEntry, DecodeError> {
+    let mut decoder = Decoder::new(data);
+    let mut entry = ModelFamilyEntry::default();
+    while !decoder.done() {
+        let (field, wire) = decoder.read_tag()?;
+        match (field, wire) {
+            (1, 2) => entry.key = decoder.read_string()?,
+            (2, 2) => {
+                let bytes = decoder.read_bytes()?;
+                let mut val = Decoder::new(bytes);
+                while !val.done() {
+                    let (vfield, vwire) = val.read_tag()?;
+                    match (vfield, vwire) {
+                        (1, 0) => entry.order = val.read_varint()?,
+                        (2, 2) => entry.name = val.read_string()?,
+                        (_, vwire) => val.skip(vwire)?,
+                    }
+                }
+            }
+            (_, wire) => decoder.skip(wire)?,
+        }
+    }
+    Ok(entry)
 }
