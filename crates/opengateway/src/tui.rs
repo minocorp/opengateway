@@ -245,7 +245,7 @@ impl App {
             return;
         }
         if let Some(reply) = self.modals.last().and_then(|modal| modal.shortcut(&key)) {
-            update(self, Action::Reply(reply));
+            update(self, Action::Reply(Box::new(reply)));
             return;
         }
         if let Some(command) = keymap::lookup(context, &key) {

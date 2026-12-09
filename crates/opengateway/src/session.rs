@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::id::AccountId;
+
 #[derive(Debug, Default)]
 pub(crate) struct Sessions {
     pins: Mutex<HashMap<(String, String), Pin>>,
@@ -8,7 +10,7 @@ pub(crate) struct Sessions {
 
 #[derive(Debug, Clone)]
 struct Pin {
-    account: String,
+    account: AccountId,
     expires_at: i64,
 }
 
@@ -19,7 +21,7 @@ impl Sessions {
         model: &str,
         now: i64,
         ttl: i64,
-        choose: impl FnOnce(Option<&str>) -> Option<(String, T)>,
+        choose: impl FnOnce(Option<&AccountId>) -> Option<(AccountId, T)>,
     ) -> Option<T> {
         let Some(key) = key else {
             return choose(None).map(|(_, value)| value);
@@ -31,7 +33,7 @@ impl Sessions {
         pins.retain(|_, pin| pin.expires_at > now);
         let slot = (key.to_owned(), model.to_owned());
         let pinned = pins.get(&slot).map(|pin| pin.account.clone());
-        let (account, value) = choose(pinned.as_deref())?;
+        let (account, value) = choose(pinned.as_ref())?;
         pins.insert(
             slot,
             Pin {
@@ -47,45 +49,54 @@ impl Sessions {
 mod tests {
     use super::*;
 
+    fn id(raw: &str) -> AccountId {
+        AccountId::from_stored(raw.to_owned())
+    }
+
     #[test]
     fn pins_per_session_and_model() {
         let sessions = Sessions::default();
+        let a = id("acc_a");
+        let b = id("acc_b");
         let first = sessions.resolve(Some("s"), "opus", 0, 300, |pinned| {
             assert_eq!(pinned, None);
-            Some(("a".to_owned(), ()))
+            Some((a.clone(), ()))
         });
         assert_eq!(first, Some(()));
         sessions.resolve(Some("s"), "opus", 10, 300, |pinned| {
-            assert_eq!(pinned, Some("a"));
-            Some(("a".to_owned(), ()))
+            assert_eq!(pinned, Some(&a));
+            Some((a.clone(), ()))
         });
         sessions.resolve(Some("s"), "haiku", 10, 300, |pinned| {
             assert_eq!(pinned, None);
-            Some(("b".to_owned(), ()))
+            Some((b.clone(), ()))
         });
     }
 
     #[test]
     fn expires_after_ttl_since_last_use() {
         let sessions = Sessions::default();
-        sessions.resolve(Some("s"), "m", 0, 300, |_| Some(("a".to_owned(), ())));
+        let a = id("acc_a");
+        let b = id("acc_b");
+        sessions.resolve(Some("s"), "m", 0, 300, |_| Some((a.clone(), ())));
         sessions.resolve(Some("s"), "m", 299, 300, |pinned| {
-            assert_eq!(pinned, Some("a"));
-            Some(("a".to_owned(), ()))
+            assert_eq!(pinned, Some(&a));
+            Some((a.clone(), ()))
         });
         sessions.resolve(Some("s"), "m", 600, 300, |pinned| {
             assert_eq!(pinned, None);
-            Some(("b".to_owned(), ()))
+            Some((b.clone(), ()))
         });
     }
 
     #[test]
     fn requests_without_session_key_are_not_pinned() {
         let sessions = Sessions::default();
-        sessions.resolve(None, "m", 0, 300, |_| Some(("a".to_owned(), ())));
+        let a = id("acc_a");
+        sessions.resolve(None, "m", 0, 300, |_| Some((a.clone(), ())));
         sessions.resolve(None, "m", 1, 300, |pinned| {
             assert_eq!(pinned, None);
-            Some(("a".to_owned(), ()))
+            Some((a.clone(), ()))
         });
     }
 }

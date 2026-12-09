@@ -5,6 +5,7 @@ use serde::Serialize;
 use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::display::{Health, health, kind_label, rank, window_label};
+use crate::id::AccountId;
 use crate::provider::{Billing, Method, Provider, Scope, Window};
 use crate::select::{self, Choice, NoCandidate};
 
@@ -17,6 +18,7 @@ pub(super) struct AccountState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) reset_at: Option<i64>,
     pub(super) can_sign_in: bool,
+    pub(super) can_unblock: bool,
 }
 
 pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
@@ -26,12 +28,14 @@ pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
             text: "Serves no models".to_owned(),
             reset_at: None,
             can_sign_in: false,
+            can_unblock: false,
         },
         Health::Ready => AccountState {
             tone: "ok",
             text: "Ready".to_owned(),
             reset_at: None,
             can_sign_in: false,
+            can_unblock: false,
         },
         Health::Limited { reset_at, scope } => {
             let text = match scope {
@@ -41,8 +45,9 @@ pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
             AccountState {
                 tone: "warn",
                 text,
-                reset_at: Some(reset_at),
+                reset_at,
                 can_sign_in: false,
+                can_unblock: true,
             }
         }
         Health::SignedOut(reason) => AccountState {
@@ -54,6 +59,7 @@ pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
             },
             reset_at: None,
             can_sign_in: !matches!(account.kind.method(), Method::Custom),
+            can_unblock: false,
         },
     }
 }
@@ -127,7 +133,7 @@ pub(super) fn windows(account: &Account, now: i64) -> Vec<WindowSnapshot> {
 }
 
 pub(super) fn serves(catalog: &Catalog, account: &Account) -> bool {
-    catalog.models().any(|(name, _, _)| name == account.name)
+    catalog.models().any(|(id, _, _)| id == &account.id)
 }
 
 pub(super) fn sorted(accounts: &[Account], provider: Provider, now: i64) -> Vec<&Account> {
@@ -156,6 +162,7 @@ pub(super) fn account_kind_label(account: &Account) -> &'static str {
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct RouteInfo {
+    pub(super) target_id: Option<AccountId>,
     pub(super) target: Option<String>,
     pub(super) blocked: bool,
     pub(super) message: String,
@@ -163,21 +170,30 @@ pub(super) struct RouteInfo {
     pub(super) reset_at: Option<i64>,
 }
 
-pub(super) fn route(result: Result<Choice, NoCandidate>) -> RouteInfo {
+pub(super) fn route(result: Result<Choice, NoCandidate>, accounts: &[Account]) -> RouteInfo {
     match result {
-        Ok(choice) => RouteInfo {
-            target: Some(choice.account.clone()),
-            blocked: false,
-            message: choice.account,
-            reset_at: None,
-        },
+        Ok(choice) => {
+            let name = accounts
+                .iter()
+                .find(|a| a.id == choice.account)
+                .map_or_else(|| choice.account.to_string(), |a| a.name.clone());
+            RouteInfo {
+                target_id: Some(choice.account),
+                target: Some(name.clone()),
+                blocked: false,
+                message: name,
+                reset_at: None,
+            }
+        }
         Err(NoCandidate::Limited { reset_at }) => RouteInfo {
+            target_id: None,
             target: None,
             blocked: true,
             message: "All accounts limited".to_owned(),
             reset_at,
         },
         Err(NoCandidate::UnknownModel | NoCandidate::Unsupported(_)) => RouteInfo {
+            target_id: None,
             target: None,
             blocked: true,
             message: "No account serves it".to_owned(),

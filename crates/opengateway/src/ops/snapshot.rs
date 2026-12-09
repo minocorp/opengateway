@@ -4,6 +4,7 @@ use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::catalog::view::{self, ModelView};
 use crate::clock;
+use crate::id::{AccountId, KeyId};
 use crate::ops::{self, model};
 use crate::select::{Choice, NoCandidate};
 use crate::store::{AccountUse, LogRow, LogSummary};
@@ -15,6 +16,7 @@ const HEARTBEAT_FRESH_SECS: i64 = 10;
 
 #[derive(Debug, Clone)]
 pub(crate) struct KeyInfo {
+    pub(crate) id: KeyId,
     pub(crate) name: String,
     pub(crate) created_at: i64,
     pub(crate) last_used: Option<i64>,
@@ -62,8 +64,13 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn account(&self, name: &str) -> Option<&Account> {
-        self.accounts.iter().find(|account| account.name == name)
+    pub(crate) fn account(&self, id: &AccountId) -> Option<&Account> {
+        self.accounts.iter().find(|account| &account.id == id)
+    }
+
+    pub(crate) fn account_name<'a>(&'a self, id: &'a AccountId) -> &'a str {
+        self.account(id)
+            .map_or_else(|| id.as_str(), |account| account.name.as_str())
     }
 
     pub(crate) fn account_names(&self) -> Vec<String> {
@@ -99,8 +106,9 @@ pub(crate) async fn load(home: &Path) -> anyhow::Result<Snapshot> {
         .map(|key| KeyInfo {
             last_used: last_used
                 .iter()
-                .find(|(name, _)| *name == key.name)
+                .find(|(id, _)| id == &key.id)
                 .map(|(_, at)| *at),
+            id: key.id,
             name: key.name,
             created_at: key.created_at,
         })

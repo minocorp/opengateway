@@ -58,19 +58,23 @@ pub(crate) fn kind_label(kind: Kind) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Health<'a> {
     Ready,
-    Limited { reset_at: i64, scope: &'a Scope },
+    Limited {
+        reset_at: Option<i64>,
+        scope: &'a Scope,
+    },
     SignedOut(&'a str),
 }
 
 pub(crate) fn health(account: &Account, now: i64) -> Health<'_> {
     match &account.state {
-        State::Active => Health::Ready,
-        State::Blocked { reset_at, .. } if *reset_at <= now => Health::Ready,
-        State::Blocked { scope, reset_at } => Health::Limited {
-            reset_at: *reset_at,
-            scope,
-        },
         State::Inactive { reason } => Health::SignedOut(reason),
+        State::Active => match account.primary_block(now) {
+            Some(block) => Health::Limited {
+                reset_at: block.reset_at,
+                scope: &block.scope,
+            },
+            None => Health::Ready,
+        },
     }
 }
 

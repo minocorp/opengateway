@@ -5,6 +5,7 @@ use proto::ir::Effort;
 
 use crate::account::Account;
 use crate::catalog::Catalog;
+use crate::id::AccountId;
 use crate::provider::Billing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,12 +48,12 @@ pub(crate) fn parse_model(name: &str) -> ModelSpec<'_> {
 pub(crate) enum Reason {
     Reused,
     New,
-    Moved { from: String },
+    Moved { from: AccountId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Choice {
-    pub(crate) account: String,
+    pub(crate) account: AccountId,
     pub(crate) reason: Reason,
 }
 
@@ -68,8 +69,8 @@ pub(crate) struct Query<'a> {
     pub(crate) model: &'a str,
     pub(crate) billing: BillingFilter,
     pub(crate) features: &'a Features,
-    pub(crate) pinned: Option<&'a str>,
-    pub(crate) skip: &'a [String],
+    pub(crate) pinned: Option<&'a AccountId>,
+    pub(crate) skip: &'a [AccountId],
     pub(crate) now: i64,
 }
 
@@ -80,7 +81,7 @@ pub(crate) fn select(
 ) -> Result<Choice, NoCandidate> {
     let serving: Vec<&Account> = accounts
         .iter()
-        .filter(|a| catalog.get(&a.name, query.model).is_some())
+        .filter(|a| catalog.get(&a.id, query.model).is_some())
         .filter(|a| billing_allows(query.billing, a.kind.billing()))
         .collect();
     if serving.is_empty() {
@@ -90,7 +91,7 @@ pub(crate) fn select(
         .iter()
         .copied()
         .filter(|a| a.is_usable_for(query.model, query.now))
-        .filter(|a| !query.skip.contains(&a.name))
+        .filter(|a| !query.skip.contains(&a.id))
         .collect();
     if usable.is_empty() {
         return Err(NoCandidate::Limited {
@@ -116,22 +117,20 @@ pub(crate) fn select(
         return Err(feature.map_or(NoCandidate::UnknownModel, NoCandidate::Unsupported));
     }
     if let Some(pinned) = query.pinned
-        && capable.iter().any(|a| a.name == pinned)
+        && capable.iter().any(|a| &a.id == pinned)
     {
         return Ok(Choice {
-            account: pinned.to_owned(),
+            account: pinned.clone(),
             reason: Reason::Reused,
         });
     }
     capable.sort_by(|a, b| order(a, b));
     let account = capable
         .first()
-        .map(|a| a.name.clone())
+        .map(|a| a.id.clone())
         .ok_or(NoCandidate::UnknownModel)?;
     let reason = match query.pinned {
-        Some(from) => Reason::Moved {
-            from: from.to_owned(),
-        },
+        Some(from) => Reason::Moved { from: from.clone() },
         None => Reason::New,
     };
     Ok(Choice { account, reason })
@@ -148,6 +147,7 @@ pub(crate) fn order(a: &Account, b: &Account) -> Ordering {
             (None, None) => Ordering::Equal,
         })
         .then_with(|| a.created_at.cmp(&b.created_at))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 fn billing_allows(filter: BillingFilter, billing: Billing) -> bool {
@@ -165,7 +165,7 @@ fn unsupported(
     model: &str,
 ) -> Option<Feature> {
     catalog
-        .get(&account.name, model)?
+        .get(&account.id, model)?
         .unsupported_feature(features)
 }
 
@@ -176,19 +176,14 @@ fn unsupported_hard(
     model: &str,
 ) -> Option<Feature> {
     catalog
-        .get(&account.name, model)?
+        .get(&account.id, model)?
         .unsupported_hard_feature(features)
 }
 
 fn earliest_block_reset(accounts: &[&Account], now: i64) -> Option<i64> {
     accounts
         .iter()
-        .filter_map(|a| match &a.state {
-            crate::account::State::Blocked { reset_at, .. } if *reset_at > now => Some(*reset_at),
-            crate::account::State::Blocked { .. }
-            | crate::account::State::Active
-            | crate::account::State::Inactive { .. } => None,
-        })
+        .filter_map(|a| a.earliest_block_reset(now))
         .min()
 }
 
@@ -197,9 +192,13 @@ mod tests {
     use proto::ir::Effort;
 
     use super::*;
-    use crate::account::{Secret, State};
+    use crate::account::{Block, Secret, State};
     use crate::catalog::Capabilities;
     use crate::provider::{Kind, Method, Provider, Scope, Usage, Window};
+
+    fn id(name: &str) -> AccountId {
+        AccountId::from_stored(format!("acc_{name}"))
+    }
 
     fn account(name: &str, method: Method, reset: Option<i64>, created_at: i64) -> Account {
         let provider = match method {
@@ -210,10 +209,12 @@ mod tests {
             }
         };
         Account {
+            id: id(name),
             name: name.to_owned(),
             kind: Kind::new(provider, method).unwrap(),
             secret: Secret::Key { key: String::new() },
             state: State::Active,
+            blocks: Vec::new(),
             usage: reset.map(|reset_at| Usage {
                 windows: vec![Window {
                     label: "5h".to_owned(),
@@ -229,12 +230,16 @@ mod tests {
     fn catalog(accounts: &[Account], model: &str) -> Catalog {
         let mut catalog = Catalog::default();
         for a in accounts {
-            catalog.insert(&a.name, model, Capabilities::default());
+            catalog.insert(&a.id, model, Capabilities::default());
         }
         catalog
     }
 
-    fn query<'a>(features: &'a Features, pinned: Option<&'a str>, skip: &'a [String]) -> Query<'a> {
+    fn query<'a>(
+        features: &'a Features,
+        pinned: Option<&'a AccountId>,
+        skip: &'a [AccountId],
+    ) -> Query<'a> {
         Query {
             model: "m",
             billing: BillingFilter::Any,
@@ -304,7 +309,7 @@ mod tests {
             &catalog(&accounts, "m"),
         )
         .unwrap();
-        assert_eq!(choice.account, "soon");
+        assert_eq!(choice.account, id("soon"));
         assert_eq!(choice.reason, Reason::New);
     }
 
@@ -315,8 +320,9 @@ mod tests {
             account("pinned", Method::Oauth, Some(900), 1),
         ];
         let features = Features::default();
+        let pinned = id("pinned");
         let choice = select(
-            query(&features, Some("pinned"), &[]),
+            query(&features, Some(&pinned), &[]),
             &accounts,
             &catalog(&accounts, "m"),
         )
@@ -331,34 +337,34 @@ mod tests {
             account("other", Method::Oauth, Some(900), 1),
         ];
         let features = Features::default();
-        let skip = vec!["pinned".to_owned()];
+        let pinned = id("pinned");
+        let skip = vec![pinned.clone()];
         let choice = select(
-            query(&features, Some("pinned"), &skip),
+            query(&features, Some(&pinned), &skip),
             &accounts,
             &catalog(&accounts, "m"),
         )
         .unwrap();
-        assert_eq!(choice.account, "other");
-        assert_eq!(
-            choice.reason,
-            Reason::Moved {
-                from: "pinned".to_owned()
-            }
-        );
+        assert_eq!(choice.account, id("other"));
+        assert_eq!(choice.reason, Reason::Moved { from: pinned });
     }
 
     #[test]
     fn reports_earliest_reset_when_all_blocked() {
         let mut a = account("a", Method::Oauth, None, 0);
-        a.state = State::Blocked {
+        a.blocks.push(Block {
             scope: Scope::Account,
-            reset_at: 500,
-        };
+            reset_at: Some(500),
+            reason: None,
+            created_at: 0,
+        });
         let mut b = account("b", Method::Oauth, None, 1);
-        b.state = State::Blocked {
+        b.blocks.push(Block {
             scope: Scope::Account,
-            reset_at: 300,
-        };
+            reset_at: Some(300),
+            reason: None,
+            created_at: 0,
+        });
         let accounts = vec![a, b];
         let features = Features::default();
         let err = select(
@@ -383,7 +389,7 @@ mod tests {
         ];
         let mut catalog = catalog(&accounts, "m");
         catalog.insert(
-            "siwc",
+            &id("siwc"),
             "m",
             Capabilities {
                 unsupported: vec!["max_output_tokens".to_owned()],
@@ -393,7 +399,7 @@ mod tests {
         let mut features = Features::default();
         features.insert(Feature::MaxOutputTokens);
         let choice = select(query(&features, None, &[]), &accounts, &catalog).unwrap();
-        assert_eq!(choice.account, "codex");
+        assert_eq!(choice.account, id("codex"));
     }
 
     #[test]
@@ -401,7 +407,7 @@ mod tests {
         let accounts = vec![account("a", Method::Oauth, None, 0)];
         let mut catalog = Catalog::default();
         catalog.insert(
-            "a",
+            &id("a"),
             "m",
             Capabilities {
                 image: Some(false),
@@ -419,7 +425,7 @@ mod tests {
         let accounts = vec![account("a", Method::Oauth, None, 0)];
         let mut catalog = Catalog::default();
         catalog.insert(
-            "a",
+            &id("a"),
             "m",
             Capabilities {
                 efforts: Some(vec!["low".to_owned()]),
@@ -429,7 +435,7 @@ mod tests {
         let mut features = Features::default();
         features.insert(Feature::Effort(Effort::Xhigh));
         let choice = select(query(&features, None, &[]), &accounts, &catalog).unwrap();
-        assert_eq!(choice.account, "a");
+        assert_eq!(choice.account, id("a"));
     }
 
     #[test]
@@ -442,7 +448,7 @@ mod tests {
         ];
         let mut catalog = Catalog::default();
         catalog.insert(
-            "devin",
+            &id("devin"),
             "m",
             Capabilities {
                 efforts: Some(vec!["low".into(), "high".into()]),
@@ -468,7 +474,7 @@ mod tests {
             },
         );
         catalog.insert(
-            "codex",
+            &id("codex"),
             "m",
             Capabilities {
                 efforts: Some(vec!["low".into(), "high".into()]),
@@ -481,7 +487,7 @@ mod tests {
         features.insert(Feature::Effort(Effort::Low));
         features.insert(Feature::Fast);
         let choice = select(query(&features, None, &[]), &accounts, &catalog).unwrap();
-        assert_eq!(choice.account, "codex");
+        assert_eq!(choice.account, id("codex"));
     }
 
     #[test]
@@ -499,7 +505,7 @@ mod tests {
             select(q, &accounts, &catalog(&accounts, "m"))
                 .unwrap()
                 .account,
-            "api"
+            id("api")
         );
     }
 }

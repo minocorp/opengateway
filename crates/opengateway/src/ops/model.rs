@@ -4,6 +4,7 @@ use super::{is_unauthorized, refreshed, with_store};
 use crate::account::Account;
 use crate::catalog::{Catalog, Overrides, view};
 use crate::clock;
+use crate::id::AccountId;
 use crate::provider::{Balance, list_models, query_balance, query_usage};
 use crate::select::{self, Choice, NoCandidate, Query};
 use proto::features::{Feature, Features};
@@ -18,14 +19,14 @@ pub(crate) struct Refreshed {
 pub(crate) async fn refresh(
     home: &Path,
     http: &reqwest::Client,
-    only: Option<&str>,
+    only: Option<&AccountId>,
 ) -> anyhow::Result<Vec<Refreshed>> {
     let overrides = load_overrides(home)?;
     let accounts = with_store(home, |store| store.accounts()).await?;
     let mut report = Vec::new();
     for account in accounts
         .into_iter()
-        .filter(|a| only.is_none_or(|name| a.name == name))
+        .filter(|a| only.is_none_or(|id| &a.id == id))
     {
         report.push(refresh_one(home, http, &overrides, account).await?);
     }
@@ -70,20 +71,22 @@ async fn refresh_one(
     };
     let result = match listed {
         Ok(mut models) => {
-            overrides.apply(account.kind.provider(), &account.name, &mut models);
+            overrides.apply(
+                account.kind.provider(),
+                &account.id,
+                &account.name,
+                &mut models,
+            );
             let count = models.len();
-            let name = account.name.clone();
-            with_store(home, move |store| {
-                store.replace_catalog(&name, &models, now)
-            })
-            .await?;
+            let id = account.id.clone();
+            with_store(home, move |store| store.replace_catalog(&id, &models, now)).await?;
             Ok(count)
         }
         Err(error) => Err(error.to_string()),
     };
     if let Some(Ok(usage)) = query_usage(http, &account).await {
-        let name = account.name.clone();
-        with_store(home, move |store| store.set_usage(&name, &usage, now)).await?;
+        let id = account.id.clone();
+        with_store(home, move |store| store.set_usage(&id, &usage, now)).await?;
     }
     let balance = query_balance(http, &account).await.and_then(Result::ok);
     Ok(Refreshed {
@@ -135,11 +138,18 @@ pub(crate) async fn capabilities(
     model: &str,
 ) -> anyhow::Result<Vec<(String, crate::catalog::Capabilities)>> {
     let wanted = model.to_owned();
-    let catalog = with_store(home, |store| store.catalog()).await?;
+    let (accounts, catalog) =
+        with_store(home, |store| Ok((store.accounts()?, store.catalog()?))).await?;
     Ok(catalog
         .models()
         .filter(|(_, id, _)| *id == wanted)
-        .map(|(account, _, caps)| (account.to_owned(), caps.clone()))
+        .filter_map(|(account_id, _, caps)| {
+            let name = accounts
+                .iter()
+                .find(|a| &a.id == account_id)
+                .map(|a| a.name.clone())?;
+            Some((name, caps.clone()))
+        })
         .collect())
 }
 
@@ -150,12 +160,14 @@ mod tests {
     use crate::catalog::Capabilities;
     use crate::provider::{Kind, Method, Provider};
 
-    fn account(name: &str, method: Method, created_at: i64) -> Account {
+    fn account(id: &str, name: &str, method: Method, created_at: i64) -> Account {
         Account {
+            id: AccountId::from_stored(id.to_owned()),
             name: name.to_owned(),
             kind: Kind::new(Provider::Anthropic, method).unwrap(),
             secret: Secret::Key { key: String::new() },
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at,
@@ -212,9 +224,11 @@ mod tests {
             seen
         });
 
+        let account_id = AccountId::generate().unwrap();
         let store = Store::open(&crate::home::database(&dir).unwrap()).unwrap();
         store
             .insert_account(&Account {
+                id: account_id.clone(),
                 name: "devin-1".to_owned(),
                 kind: Kind::new(Provider::Devin, Method::Oauth).unwrap(),
                 secret: Secret::Devin {
@@ -224,6 +238,7 @@ mod tests {
                     server_url: Some(base_url),
                 },
                 state: State::Active,
+                blocks: Vec::new(),
                 usage: None,
                 usage_at: None,
                 created_at: 0,
@@ -231,7 +246,7 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let report = refresh(&dir, &reqwest::Client::new(), Some("devin-1"))
+        let report = refresh(&dir, &reqwest::Client::new(), Some(&account_id))
             .await
             .unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -247,15 +262,15 @@ mod tests {
     #[test]
     fn next_prefers_subscriptions_over_api_keys() {
         let accounts = vec![
-            account("api", Method::Key, 1),
-            account("sub", Method::Oauth, 2),
+            account("acc_api", "api", Method::Key, 1),
+            account("acc_sub", "sub", Method::Oauth, 2),
         ];
         let mut catalog = Catalog::default();
         for a in &accounts {
-            catalog.insert(&a.name, "m", Capabilities::default());
+            catalog.insert(&a.id, "m", Capabilities::default());
         }
         let choice = next_in(&accounts, &catalog, "m", 0).unwrap();
-        assert_eq!(choice.account, "sub");
+        assert_eq!(choice.account, accounts[1].id);
         assert_eq!(
             next_in(&accounts, &catalog, "x", 0),
             Err(NoCandidate::UnknownModel)

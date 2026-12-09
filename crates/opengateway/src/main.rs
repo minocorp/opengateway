@@ -8,6 +8,7 @@ mod display;
 mod format;
 mod forward;
 mod home;
+mod id;
 mod ops;
 mod provider;
 mod rewrite;

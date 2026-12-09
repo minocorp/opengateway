@@ -2,9 +2,10 @@ use std::path::Path;
 
 use anyhow::{Context as _, bail};
 
-use super::{is_unauthorized, name, refreshed, with_store};
+use super::{is_unauthorized, refreshed, with_store};
 use crate::account::{Account, Secret, State};
 use crate::clock;
+use crate::id::{AccountId, Name};
 use crate::provider::{Kind, LoginSession, Method, Provider, query_usage, start_login};
 use crate::select;
 use crate::store::{LogRow, Store};
@@ -105,22 +106,25 @@ pub(crate) fn default_name(accounts: &[Account], kind: Kind) -> String {
 
 pub(crate) async fn add(
     home: &Path,
-    name: String,
+    name: Name,
     kind: Kind,
     secret: Secret,
 ) -> anyhow::Result<Account> {
+    let id = AccountId::generate()?;
     let account = Account {
-        name,
+        id,
+        name: name.into_inner(),
         kind,
         secret,
         state: State::Active,
+        blocks: Vec::new(),
         usage: None,
         usage_at: None,
         created_at: clock::now(),
     };
     let stored = account.clone();
     with_store(home, move |store| {
-        if store.account(&stored.name)?.is_some() {
+        if store.account_by_name(&stored.name)?.is_some() {
             return Err(crate::store::Error::Invalid(format!(
                 "account {} already exists",
                 stored.name
@@ -132,38 +136,48 @@ pub(crate) async fn add(
     Ok(account)
 }
 
-pub(crate) async fn relogin(home: &Path, name: &str, secret: Secret) -> anyhow::Result<()> {
-    let name = name.to_owned();
-    with_store(home, move |store| store.replace_secret(&name, &secret)).await
-}
-
-pub(crate) async fn find(home: &Path, name: &str) -> anyhow::Result<Account> {
-    let wanted = name.to_owned();
-    with_store(home, move |store| store.account(&wanted))
-        .await?
-        .with_context(|| format!("no account named {name}"))
-}
-
-pub(crate) async fn rename(home: &Path, old: &str, new: &str) -> anyhow::Result<()> {
-    let (from, to) = (old.to_owned(), new.to_owned());
-    let taken: Vec<String> = with_store(home, |store| store.accounts())
-        .await?
-        .into_iter()
-        .map(|a| a.name)
-        .collect();
-    name::check(new, &taken)?;
-    if !with_store(home, move |store| store.rename_account(&from, &to)).await? {
-        bail!("no account named {old}");
+pub(crate) async fn relogin(home: &Path, id: &AccountId, secret: Secret) -> anyhow::Result<()> {
+    let target = id.clone();
+    if !with_store(home, move |store| store.replace_secret(&target, &secret)).await? {
+        bail!("account not found");
     }
     Ok(())
+}
+
+pub(crate) async fn find(home: &Path, id: &AccountId) -> anyhow::Result<Account> {
+    let wanted = id.clone();
+    with_store(home, move |store| store.account(&wanted))
+        .await?
+        .with_context(|| format!("no account with id {id}"))
+}
+
+pub(crate) async fn resolve(home: &Path, ident: &str) -> anyhow::Result<Account> {
+    let wanted = ident.to_owned();
+    with_store(home, move |store| store.resolve_account(&wanted))
+        .await?
+        .with_context(|| format!("no account named {ident}"))
+}
+
+pub(crate) async fn rename(home: &Path, id: &AccountId, new: &Name) -> anyhow::Result<()> {
+    let target = id.clone();
+    let to = new.clone();
+    if !with_store(home, move |store| store.rename_account(&target, &to)).await? {
+        bail!("account not found");
+    }
+    Ok(())
+}
+
+pub(crate) async fn unblock(home: &Path, id: &AccountId) -> anyhow::Result<bool> {
+    let target = id.clone();
+    with_store(home, move |store| store.clear_blocks(&target)).await
 }
 
 pub(crate) async fn refresh_usage(
     home: &Path,
     http: &reqwest::Client,
-    name: &str,
+    id: &AccountId,
 ) -> anyhow::Result<()> {
-    let account = find(home, name).await?;
+    let account = find(home, id).await?;
     let account = refreshed(home, http, account, false).await?;
     let usage = match query_usage(http, &account)
         .await
@@ -178,15 +192,16 @@ pub(crate) async fn refresh_usage(
         }
         Err(error) => return Err(error.into()),
     };
-    let wanted = name.to_owned();
+    let wanted = id.clone();
     let now = clock::now();
     with_store(home, move |store| store.set_usage(&wanted, &usage, now)).await
 }
 
-pub(crate) async fn remove(home: &Path, name: &str) -> anyhow::Result<()> {
-    let wanted = name.to_owned();
-    if !with_store(home, move |store| store.remove_account(&wanted)).await? {
-        bail!("no account named {name}");
+pub(crate) async fn remove(home: &Path, id: &AccountId) -> anyhow::Result<()> {
+    let wanted = id.clone();
+    let now = clock::now();
+    if !with_store(home, move |store| store.remove_account(&wanted, now)).await? {
+        bail!("account not found");
     }
     Ok(())
 }
@@ -204,10 +219,9 @@ pub(crate) async fn list(home: &Path) -> anyhow::Result<Vec<Account>> {
 
 fn problem(account: &Account, now: i64) -> u8 {
     match &account.state {
-        State::Active => 0,
-        State::Blocked { reset_at, .. } if *reset_at <= now => 0,
-        State::Blocked { .. } => 1,
         State::Inactive { .. } => 2,
+        State::Active if account.primary_block(now).is_some() => 1,
+        State::Active => 0,
     }
 }
 
@@ -222,21 +236,22 @@ pub(crate) struct Detail {
     pub(crate) errors: Vec<(i64, String)>,
 }
 
-pub(crate) async fn detail(home: &Path, name: &str) -> anyhow::Result<Detail> {
-    let wanted = name.to_owned();
+pub(crate) async fn detail(home: &Path, id: &AccountId) -> anyhow::Result<Detail> {
+    let wanted = id.clone();
+    let wanted_for_query = id.clone();
     let now = clock::now();
     let (catalog, rows) = with_store(home, move |store| {
-        Ok((store.catalog()?, store.log_since(now - 86_400)?))
+        Ok((
+            store.catalog()?,
+            store.log_for_account_since(&wanted_for_query, now - 86_400)?,
+        ))
     })
     .await?;
-    let mine: Vec<&LogRow> = rows
-        .iter()
-        .filter(|r| r.account.as_deref() == Some(wanted.as_str()))
-        .collect();
+    let mine: Vec<&LogRow> = rows.iter().collect();
     let mut detail = Detail {
         models: catalog
             .models()
-            .filter(|(account, _, _)| *account == wanted)
+            .filter(|(account_id, _, _)| *account_id == &wanted)
             .count(),
         requests_24h: mine.len(),
         ..Detail::default()
@@ -277,10 +292,12 @@ mod tests {
     fn default_names_count_up_per_kind() {
         let kind = Kind::new(Provider::Anthropic, Method::Oauth).unwrap();
         let existing = Account {
+            id: AccountId::from_stored("acc_1".to_owned()),
             name: "anthropic-oauth-1".to_owned(),
             kind,
             secret: Secret::Key { key: String::new() },
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at: 0,

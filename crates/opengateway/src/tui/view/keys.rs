@@ -4,6 +4,7 @@ use ratatui::text::{Line, Span};
 
 use super::{Env, Filter, draw, empty, heading, panes, render_divider};
 use crate::format;
+use crate::id::KeyId;
 use crate::ops::key;
 use crate::ops::snapshot::KeyInfo;
 use crate::tui::action::{Command, Effect, Reply};
@@ -83,7 +84,9 @@ fn visible<'a>(env: &Env<'a>, filter: &Filter) -> Vec<&'a KeyInfo> {
 }
 
 fn rows(keys: &[&KeyInfo]) -> Vec<Row> {
-    keys.iter().map(|key| Some(key.name.clone())).collect()
+    keys.iter()
+        .map(|key| Some(key.id.as_str().to_owned()))
+        .collect()
 }
 
 fn used_text(key: &KeyInfo, env: &Env<'_>) -> String {
@@ -107,8 +110,8 @@ impl State {
     }
 
     fn selected<'a>(&self, env: &Env<'a>) -> Option<&'a KeyInfo> {
-        let name = self.list.selected()?;
-        env.snapshot.keys.iter().find(|key| key.name == name)
+        let id = KeyId::from_stored(self.list.selected()?.to_owned());
+        env.snapshot.keys.iter().find(|key| key.id == id)
     }
 
     pub(crate) fn sync(&mut self, env: &Env<'_>) {
@@ -170,6 +173,7 @@ impl State {
             | Command::Help
             | Command::Relogin
             | Command::Rename
+            | Command::Unblock
             | Command::RefreshUsage
             | Command::RefreshModels
             | Command::CopySettings
@@ -185,7 +189,10 @@ impl State {
                 format!("Revoke {}?", key.name),
                 "Devices using this key stop working. You can issue a new key later.",
                 "Revoke",
-                Effect::Revoke(key.name.clone()),
+                Effect::Revoke {
+                    id: key.id.clone(),
+                    name: key.name.clone(),
+                },
             )))
         })
     }

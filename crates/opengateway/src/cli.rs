@@ -7,6 +7,7 @@ use clap::Subcommand;
 use crate::account::{Account, Secret, State};
 use crate::catalog::Capabilities;
 use crate::clock;
+use crate::id::Name;
 use crate::ops::{self, log::Filter};
 use crate::provider::{Kind, Method, Prompt, Provider};
 
@@ -30,8 +31,10 @@ pub(crate) enum AccountCommand {
     List,
     #[command(about = "show one account with recent sessions and errors")]
     Show { name: String },
-    #[command(about = "rename an account; past log rows keep the old name")]
+    #[command(about = "rename an account")]
     Rename { old: String, new: String },
+    #[command(about = "clear recorded usage limits on an account")]
+    Unblock { name: String },
     #[command(about = "remove an account")]
     Remove {
         name: String,
@@ -99,10 +102,10 @@ pub(crate) async fn account(home: &Path, command: AccountCommand) -> anyhow::Res
             api,
         } => add(home, &provider, method.as_deref(), name, url, api).await,
         AccountCommand::Login { name } => {
-            let existing = ops::account::find(home, &name).await?;
+            let existing = ops::account::resolve(home, &name).await?;
             let secret = obtain_secret(home, existing.kind).await?;
-            ops::account::relogin(home, &name, secret).await?;
-            out(&format!("{name}: signed in again"));
+            ops::account::relogin(home, &existing.id, secret).await?;
+            out(&format!("{}: signed in again", existing.name));
             Ok(())
         }
         AccountCommand::List => {
@@ -113,9 +116,10 @@ pub(crate) async fn account(home: &Path, command: AccountCommand) -> anyhow::Res
             Ok(())
         }
         AccountCommand::Show { name } => {
-            let account = ops::account::find(home, &name).await?;
-            let detail = ops::account::detail(home, &name).await?;
+            let account = ops::account::resolve(home, &name).await?;
+            let detail = ops::account::detail(home, &account.id).await?;
             out(&account_line(&account, clock::now()));
+            out(&format!("id {}", account.id));
             out(&format!(
                 "models {}   requests 24h {}   5h tokens {} in ({} cached) {} out",
                 detail.models,
@@ -136,14 +140,26 @@ pub(crate) async fn account(home: &Path, command: AccountCommand) -> anyhow::Res
             Ok(())
         }
         AccountCommand::Rename { old, new } => {
-            ops::account::rename(home, &old, &new).await?;
-            out(&format!("{old}: renamed to {new}"));
+            let existing = ops::account::resolve(home, &old).await?;
+            let parsed = Name::parse(new.trim())?;
+            ops::account::rename(home, &existing.id, &parsed).await?;
+            out(&format!("{}: renamed to {parsed}", existing.name));
+            Ok(())
+        }
+        AccountCommand::Unblock { name } => {
+            let existing = ops::account::resolve(home, &name).await?;
+            if ops::account::unblock(home, &existing.id).await? {
+                out(&format!("{}: limits cleared", existing.name));
+            } else {
+                out(&format!("{}: no active limits", existing.name));
+            }
             Ok(())
         }
         AccountCommand::Remove { name, yes } => {
-            confirm(&name, yes)?;
-            ops::account::remove(home, &name).await?;
-            out(&format!("{name}: removed"));
+            let existing = ops::account::resolve(home, &name).await?;
+            confirm(&existing.name, yes)?;
+            ops::account::remove(home, &existing.id).await?;
+            out(&format!("{}: removed", existing.name));
             Ok(())
         }
     }
@@ -163,6 +179,10 @@ async fn add(
         None => choose_method(provider)?,
     };
     let kind = Kind::new(provider, method)?;
+    let requested_name = match name {
+        Some(raw) => Some(Name::parse(raw.trim())?),
+        None => None,
+    };
     let secret = if provider == Provider::Custom {
         let url = url.context("custom accounts need --url")?;
         let api = api.context("custom accounts need --api messages|responses|chat")?;
@@ -179,9 +199,12 @@ async fn add(
         obtain_secret(home, kind).await?
     };
     let accounts = ops::account::list(home).await?;
-    let name = name.unwrap_or_else(|| ops::account::default_name(&accounts, kind));
+    let name = match requested_name {
+        Some(name) => name,
+        None => Name::parse(&ops::account::default_name(&accounts, kind))?,
+    };
     let account = ops::account::add(home, name, kind, secret).await?;
-    for refreshed in ops::model::refresh(home, &http()?, Some(&account.name)).await? {
+    for refreshed in ops::model::refresh(home, &http()?, Some(&account.id)).await? {
         match refreshed.result {
             Ok(count) => out(&format!("{}: added, {count} models", refreshed.account)),
             Err(error) => out(&format!(
@@ -310,12 +333,14 @@ fn confirm(name: &str, yes: bool) -> anyhow::Result<()> {
 
 fn account_line(account: &Account, now: i64) -> String {
     let state = match &account.state {
-        State::Active => "ok".to_owned(),
-        State::Blocked { reset_at, .. } if *reset_at <= now => "ok".to_owned(),
-        State::Blocked { reset_at, .. } => {
-            format!("limited until {}", clock::format_utc(*reset_at))
-        }
         State::Inactive { reason } => format!("inactive ({reason})"),
+        State::Active => match account.primary_block(now) {
+            Some(block) => match block.reset_at {
+                Some(reset_at) => format!("limited until {}", clock::format_utc(reset_at)),
+                None => "limited".to_owned(),
+            },
+            None => "ok".to_owned(),
+        },
     };
     let windows: Vec<String> = account
         .usage
@@ -347,12 +372,13 @@ pub(crate) async fn admin(home: &Path, command: AdminCommand) -> anyhow::Result<
 pub(crate) async fn key(home: &Path, command: KeyCommand) -> anyhow::Result<()> {
     match command {
         KeyCommand::Create { name, url } => {
+            let parsed = Name::parse(name.trim())?;
             let base = match url {
                 Some(url) => url,
                 None => server_url(home).await?,
             };
             let created = ops::with_store(home, move |store| {
-                ops::key::create(store, &name, &base, clock::now())
+                ops::key::create(store, &parsed, &base, clock::now())
                     .map_err(|error| crate::store::Error::Invalid(error.to_string()))
             })
             .await?;
@@ -373,12 +399,17 @@ pub(crate) async fn key(home: &Path, command: KeyCommand) -> anyhow::Result<()> 
             Ok(())
         }
         KeyCommand::Revoke { name, yes } => {
-            confirm(&name, yes)?;
             let wanted = name.clone();
-            if !ops::with_store(home, move |store| store.revoke_key(&wanted)).await? {
+            let existing = ops::with_store(home, move |store| store.resolve_key(&wanted))
+                .await?
+                .with_context(|| format!("no key named {name}"))?;
+            confirm(&existing.name, yes)?;
+            let id = existing.id.clone();
+            let now = clock::now();
+            if !ops::with_store(home, move |store| store.revoke_key(&id, now)).await? {
                 bail!("no key named {name}");
             }
-            out(&format!("{name}: revoked"));
+            out(&format!("{}: revoked", existing.name));
             Ok(())
         }
     }
@@ -394,7 +425,11 @@ async fn server_url(home: &Path) -> anyhow::Result<String> {
 pub(crate) async fn model(home: &Path, command: ModelCommand) -> anyhow::Result<()> {
     match command {
         ModelCommand::Refresh { account } => {
-            for refreshed in ops::model::refresh(home, &http()?, account.as_deref()).await? {
+            let only = match account {
+                Some(ident) => Some(ops::account::resolve(home, &ident).await?.id),
+                None => None,
+            };
+            for refreshed in ops::model::refresh(home, &http()?, only.as_ref()).await? {
                 match refreshed.result {
                     Ok(count) => out(&format!("{}: {count} models", refreshed.account)),
                     Err(error) => out(&format!("{}: failed: {error}", refreshed.account)),

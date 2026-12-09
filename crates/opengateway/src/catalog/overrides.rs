@@ -3,11 +3,17 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use super::{Capabilities, Route};
+use crate::id::AccountId;
 use crate::provider::Provider;
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct Overrides(BTreeMap<String, BTreeMap<String, Patch>>);
+type ScopePatches = BTreeMap<String, Patch>;
+
+#[derive(Debug, Default)]
+pub(crate) struct Overrides {
+    providers: BTreeMap<String, ScopePatches>,
+    accounts: BTreeMap<String, ScopePatches>,
+    legacy: BTreeMap<String, ScopePatches>,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,21 +32,57 @@ struct Patch {
 
 impl Overrides {
     pub(crate) fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+        let table: toml::Table = toml::from_str(text)?;
+        let mut overrides = Self::default();
+        for (key, value) in table {
+            if key == "providers" {
+                overrides.providers = value.try_into()?;
+            } else if key == "accounts" {
+                overrides.accounts = value.try_into()?;
+            } else {
+                overrides.legacy.insert(key, value.try_into()?);
+            }
+        }
+        Ok(overrides)
     }
 
     pub(crate) fn apply(
         &self,
         provider: Provider,
-        account: &str,
+        account_id: &AccountId,
+        account_name: &str,
         models: &mut Vec<(String, Capabilities)>,
     ) {
-        let scopes = [provider.as_str(), account];
-        let patches = scopes
-            .iter()
-            .filter_map(|scope| self.0.get(*scope))
-            .flatten();
-        for (model, patch) in patches {
+        let provider_key = provider.as_str();
+        let id_key = account_id.as_str();
+        let mut scopes: Vec<&ScopePatches> = Vec::new();
+        if let Some(patches) = self.legacy.get(provider_key) {
+            scopes.push(patches);
+        }
+        if let Some(patches) = self.providers.get(provider_key) {
+            scopes.push(patches);
+        }
+        if account_name != provider_key
+            && let Some(patches) = self.legacy.get(account_name)
+        {
+            scopes.push(patches);
+        }
+        if let Some(patches) = self.accounts.get(account_name) {
+            scopes.push(patches);
+        }
+        if id_key != provider_key
+            && id_key != account_name
+            && let Some(patches) = self.legacy.get(id_key)
+        {
+            scopes.push(patches);
+        }
+        if id_key != account_name
+            && let Some(patches) = self.accounts.get(id_key)
+        {
+            scopes.push(patches);
+        }
+
+        for (model, patch) in scopes.into_iter().flatten() {
             let index = if let Some(index) = models.iter().position(|(id, _)| id == model) {
                 index
             } else {
@@ -122,6 +164,10 @@ fn set<T>(
 mod tests {
     use super::*;
 
+    fn id(raw: &str) -> AccountId {
+        AccountId::from_stored(raw.to_owned())
+    }
+
     #[test]
     fn adds_missing_models_and_marks_overridden_fields() {
         let overrides = Overrides::parse(
@@ -133,9 +179,9 @@ mod tests {
         )
         .unwrap();
         let mut models = Vec::new();
-        overrides.apply(Provider::Zai, "zai-plan-1", &mut models);
-        let (id, caps) = models.first().unwrap();
-        assert_eq!(id, "glm-5.3");
+        overrides.apply(Provider::Zai, &id("acc_1"), "zai-plan-1", &mut models);
+        let (model_id, caps) = models.first().unwrap();
+        assert_eq!(model_id, "glm-5.3");
         assert_eq!(caps.context, Some(200_000));
         assert_eq!(caps.overridden, ["context", "efforts"]);
     }
@@ -150,7 +196,7 @@ mod tests {
                 ..Capabilities::default()
             },
         )];
-        overrides.apply(Provider::OpenAi, "openai-key-1", &mut models);
+        overrides.apply(Provider::OpenAi, &id("acc_1"), "openai-key-1", &mut models);
         assert_eq!(models.first().unwrap().1.context, Some(1));
     }
 
@@ -160,18 +206,46 @@ mod tests {
             Overrides::parse("[custom.\"m\"]\ncontext = 1\n[local-a.\"m\"]\ncontext = 2\n")
                 .unwrap();
         let mut a = Vec::new();
-        overrides.apply(Provider::Custom, "local-a", &mut a);
+        overrides.apply(Provider::Custom, &id("acc_a"), "local-a", &mut a);
         assert_eq!(a.first().unwrap().1.context, Some(2));
         let mut b = Vec::new();
-        overrides.apply(Provider::Custom, "local-b", &mut b);
+        overrides.apply(Provider::Custom, &id("acc_b"), "local-b", &mut b);
         assert_eq!(b.first().unwrap().1.context, Some(1));
+    }
+
+    #[test]
+    fn namespaced_provider_and_account_id_scopes_work_without_double_apply() {
+        let overrides = Overrides::parse(
+            r#"
+            [providers.anthropic."m"]
+            context = 100
+            max_output = 10
+
+            [accounts.anthropic."m"]
+            context = 200
+
+            [accounts.acc_target."m"]
+            max_output = 20
+            "#,
+        )
+        .unwrap();
+        let mut models = Vec::new();
+        overrides.apply(
+            Provider::Anthropic,
+            &id("acc_target"),
+            "anthropic",
+            &mut models,
+        );
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].1.context, Some(200));
+        assert_eq!(models[0].1.max_output, Some(20));
     }
 
     #[test]
     fn alias_renames_canonical_id_and_preserves_upstream_route() {
         let overrides = Overrides::parse("[devin.\"glm-5-3\"]\nalias = \"glm-5.3\"\n").unwrap();
         let mut models = vec![("glm-5-3".to_owned(), Capabilities::default())];
-        overrides.apply(Provider::Devin, "devin-1", &mut models);
+        overrides.apply(Provider::Devin, &id("acc_1"), "devin-1", &mut models);
         assert_eq!(models[0].0, "glm-5.3");
         assert_eq!(
             models[0].1.route,
