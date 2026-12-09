@@ -610,10 +610,12 @@ mod tests {
 
     fn account(kind: Kind, secret: Secret) -> Account {
         Account {
+            id: crate::id::AccountId::from_stored("acc_test".to_owned()),
             name: "a".to_owned(),
             kind,
             secret,
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at: 0,

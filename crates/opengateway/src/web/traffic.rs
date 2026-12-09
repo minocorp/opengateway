@@ -63,7 +63,10 @@ struct TrafficBucket {
 
 #[derive(Serialize)]
 struct BreakdownRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     name: String,
+    deleted: bool,
     requests: i64,
     input: i64,
     cache_read: i64,
@@ -126,7 +129,7 @@ pub(super) async fn get(
     let all_tokens = totals.tokens();
     let breakdown = stats::by_group(&points, by)
         .into_iter()
-        .map(|(name, mut row)| {
+        .map(|(group, mut row)| {
             let share = if all_tokens > 0 {
                 float(row.tokens()) / float(all_tokens)
             } else if totals.requests > 0 {
@@ -135,7 +138,9 @@ pub(super) async fn get(
                 0.0
             };
             BreakdownRow {
-                name,
+                id: group.id,
+                name: group.label,
+                deleted: group.deleted,
                 requests: row.requests,
                 input: row.input(),
                 cache_read: row.cache_read,

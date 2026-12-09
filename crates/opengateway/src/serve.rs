@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -22,7 +22,8 @@ use crate::forward::{
     self, Inbound, Outcome, Target, Trace, X_OPENGATEWAY_ACCOUNT, X_OPENGATEWAY_REASON,
     describe_limit, describe_state, error_response, finish_row,
 };
-use crate::ops::key;
+use crate::id::{AccountId, KeyId};
+use crate::ops::{self, key};
 use crate::provider::{self, Limit, ProviderError, Usage};
 use crate::rewrite::Rewrites;
 use crate::select::{self, NoCandidate, Query, Reason};
@@ -31,6 +32,7 @@ use crate::store::{self, LogRow, Store};
 
 const DEFAULT_PIN_TTL: i64 = 300;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
+const POOL_LIMIT: usize = 8;
 const SESSION_HEADERS: [&str; 5] = [
     "x-claude-code-session-id",
     "session-id",
@@ -43,23 +45,61 @@ const SESSION_HEADERS: [&str; 5] = [
 pub(crate) struct App(Arc<Inner>);
 
 struct Inner {
-    db: PathBuf,
+    pool: Arc<StorePool>,
     http: reqwest::Client,
     sessions: Sessions,
     writes: mpsc::Sender<Write>,
     rewrites: Rewrites,
 }
 
+struct StorePool {
+    db: PathBuf,
+    idle: Mutex<Vec<Store>>,
+}
+
+impl StorePool {
+    fn new(db: PathBuf) -> Self {
+        Self {
+            db,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn checkout(&self) -> store::Result<Store> {
+        let existing = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        match existing {
+            Some(store) => Ok(store),
+            None => Store::open(&self.db),
+        }
+    }
+
+    fn checkin(&self, store: Store) {
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if idle.len() < POOL_LIMIT {
+            idle.push(store);
+        }
+    }
+}
+
 enum Write {
     Log(Box<LogRow>),
     Usage {
-        account: String,
+        account_id: AccountId,
         usage: Usage,
         at: i64,
     },
-    State {
-        account: String,
-        state: State,
+    Block {
+        account_id: AccountId,
+        limit: Limit,
+        reason: Option<String>,
+        at: i64,
     },
     Heartbeat {
         listen: String,
@@ -80,23 +120,50 @@ impl App {
         self.write(Write::Log(Box::new(row)));
     }
 
-    pub(crate) fn record_usage(&self, account: &str, usage: Usage) {
+    pub(crate) fn record_usage(&self, account_id: &AccountId, usage: Usage) {
         self.write(Write::Usage {
-            account: account.to_owned(),
+            account_id: account_id.clone(),
             usage,
             at: clock::now(),
         });
     }
 
-    pub(crate) fn record_limit(&self, account: &str, limit: &Limit) {
-        if let Some(reset_at) = limit.reset_at {
-            self.write(Write::State {
-                account: account.to_owned(),
-                state: State::Blocked {
-                    scope: limit.scope.clone(),
-                    reset_at,
-                },
-            });
+    pub(crate) fn record_limit_async(
+        &self,
+        account_id: AccountId,
+        limit: Limit,
+        reason: Option<String>,
+    ) {
+        self.write(Write::Block {
+            account_id,
+            limit,
+            reason,
+            at: clock::now(),
+        });
+    }
+
+    async fn record_limit_now(
+        &self,
+        account_id: &AccountId,
+        limit: &Limit,
+        reason: Option<String>,
+    ) {
+        let id = account_id.clone();
+        let scope = limit.scope.clone();
+        let reset_at = limit.reset_at;
+        let now = clock::now();
+        if let Err(error) = self
+            .db(move |store| store.set_block(&id, &scope, reset_at, reason.as_deref(), now))
+            .await
+        {
+            tracing::warn!(%error, "could not record account limit");
+        }
+    }
+
+    async fn record_state_now(&self, account_id: &AccountId, state: State) {
+        let id = account_id.clone();
+        if let Err(error) = self.db(move |store| store.set_state(&id, &state)).await {
+            tracing::warn!(%error, "could not record account state");
         }
     }
 
@@ -110,10 +177,17 @@ impl App {
         &self,
         work: impl FnOnce(&mut Store) -> store::Result<T> + Send + 'static,
     ) -> store::Result<T> {
-        let db = self.0.db.clone();
-        tokio::task::spawn_blocking(move || work(&mut Store::open(&db)?))
-            .await
-            .map_err(|error| store::Error::Invalid(error.to_string()))?
+        let pool = Arc::clone(&self.0.pool);
+        tokio::task::spawn_blocking(move || {
+            let mut store = pool.checkout()?;
+            let result = work(&mut store);
+            if result.is_ok() {
+                pool.checkin(store);
+            }
+            result
+        })
+        .await
+        .map_err(|error| store::Error::Invalid(error.to_string()))?
     }
 
     async fn refreshed(&self, account: Account, force: bool) -> Result<Account, String> {
@@ -122,28 +196,46 @@ impl App {
         if !kind.refreshes() || (!force && !provider::needs_refresh(kind, &account.secret, now)) {
             return Ok(account);
         }
-        let app = self.clone();
-        let name = account.name.clone();
-        let stale = account.secret.clone();
-        let handle = tokio::runtime::Handle::current();
-        let outcome = self
-            .db(move |store| {
-                store.refresh_secret(&name, &stale, |secret| {
-                    handle.block_on(provider::refresh(app.http(), kind, secret))
-                })
-            })
+        let lock = ops::refresh_lock(&account.id);
+        let _guard = lock.lock().await;
+
+        let id = account.id.clone();
+        let current = self
+            .db(move |store| store.account_secret(&id))
             .await
-            .map_err(|error| error.to_string())?;
-        match outcome {
-            Ok(secret) => Ok(Account { secret, ..account }),
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("{} removed during refresh", account.name))?;
+
+        if current != account.secret && (!force || !provider::needs_refresh(kind, &current, now)) {
+            return Ok(Account {
+                secret: current,
+                ..account
+            });
+        }
+
+        match provider::refresh(self.http(), kind, &current).await {
+            Ok(fresh) => {
+                let id = account.id.clone();
+                let expected = current;
+                let saved = self
+                    .db(move |store| store.compare_and_swap_secret(&id, &expected, &fresh))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("{} removed during refresh", account.name))?;
+                Ok(Account {
+                    secret: saved,
+                    ..account
+                })
+            }
             Err(ProviderError::Expired) => {
                 let reason = format!("refresh failed {}", clock::format_utc(now));
-                self.write(Write::State {
-                    account: account.name.clone(),
-                    state: State::Inactive {
+                self.record_state_now(
+                    &account.id,
+                    State::Inactive {
                         reason: reason.clone(),
                     },
-                });
+                )
+                .await;
                 Err(format!("{} inactive: {reason}", account.name))
             }
             Err(error) => Err(format!("{} refresh failed: {error}", account.name)),
@@ -164,7 +256,7 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         move || write_loop(&db, receiver, &log_events)
     });
     let app = App(Arc::new(Inner {
-        db,
+        pool: Arc::new(StorePool::new(db)),
         http: reqwest::Client::builder().build()?,
         sessions: Sessions::default(),
         writes,
@@ -259,8 +351,25 @@ fn write_loop(
                 row.id = id;
                 log_events.send(*row).ok();
             }),
-            Write::Usage { account, usage, at } => store.set_usage(&account, &usage, at),
-            Write::State { account, state } => store.set_state(&account, &state),
+            Write::Usage {
+                account_id,
+                usage,
+                at,
+            } => store.set_usage(&account_id, &usage, at),
+            Write::Block {
+                account_id,
+                limit,
+                reason,
+                at,
+            } => store
+                .set_block(
+                    &account_id,
+                    &limit.scope,
+                    limit.reset_at,
+                    reason.as_deref(),
+                    at,
+                )
+                .map(|_| ()),
             Write::Heartbeat { listen, at } => store.heartbeat(&listen, at),
         };
         if let Err(error) = result {
@@ -386,7 +495,7 @@ async fn generate(
 ) -> Response<Body> {
     let started = Instant::now();
     let now = clock::now();
-    let Some(key_name) = authenticate(app, headers).await else {
+    let Some((key_id, key_name)) = authenticate(app, headers).await else {
         return error_response(api, &unauthorized(), &blank_trace());
     };
     let peeked = match peek(api, body) {
@@ -399,6 +508,7 @@ async fn generate(
     let session = session_key(headers).or_else(|| peeked.cache_key.clone());
     let base = LogRow {
         ts: now,
+        key_id: Some(key_id),
         key: Some(key_name),
         session: session.clone(),
         api: api_name(api).to_owned(),
@@ -446,9 +556,9 @@ async fn generate(
         body,
         peek: &peeked,
     };
-    let mut skip: Vec<String> = Vec::new();
+    let mut skip: Vec<AccountId> = Vec::new();
     let mut moved_because: Option<String> = None;
-    let mut retried_auth: Vec<String> = Vec::new();
+    let mut retried_auth: Vec<AccountId> = Vec::new();
     loop {
         let loaded = app
             .db(|store| Ok((store.accounts()?, store.catalog()?)))
@@ -482,7 +592,7 @@ async fn generate(
             let body = no_candidate(api, &peeked.model, failure.as_ref());
             return reject(app, api, &body, base, started);
         };
-        let Some(account) = accounts.iter().find(|a| a.name == choice.account).cloned() else {
+        let Some(account) = accounts.iter().find(|a| a.id == choice.account).cloned() else {
             return reject(
                 app,
                 api,
@@ -508,13 +618,11 @@ async fn generate(
             );
             return reject(app, api, &body, base, started);
         }
-        let reason = reason_text(&choice.reason, moved_because.as_deref(), &accounts);
-        let caps = catalog
-            .get(&account.name, model)
-            .cloned()
-            .unwrap_or_default();
+        let reason = reason_text(&choice.reason, moved_because.as_deref(), &accounts, now);
+        let caps = catalog.get(&account.id, model).cloned().unwrap_or_default();
         let trace = Trace {
             row: LogRow {
+                account_id: Some(account.id.clone()),
                 account: Some(account.name.clone()),
                 reason: reason.clone(),
                 ..base.clone()
@@ -534,22 +642,24 @@ async fn generate(
         };
         match forward::forward(app, &inbound, &target, trace).await {
             Outcome::Done(response) => return response,
-            Outcome::Unauthorized if !retried_auth.contains(&account.name) => {
-                retried_auth.push(account.name.clone());
+            Outcome::Unauthorized if !retried_auth.contains(&account.id) => {
+                retried_auth.push(account.id.clone());
                 if let Err(reason) = app.refreshed(account.clone(), true).await {
-                    skip.push(account.name.clone());
+                    skip.push(account.id.clone());
                     moved_because = Some(reason);
                 }
             }
             Outcome::Unauthorized => {
-                skip.push(account.name.clone());
+                skip.push(account.id.clone());
                 moved_because = Some(format!("{} unauthorized after refresh", account.name));
             }
             Outcome::Limited(limit) => {
-                app.record_limit(&account.name, &limit);
                 let because = describe_limit(&account.name, &limit);
+                app.record_limit_now(&account.id, &limit, Some(because.clone()))
+                    .await;
                 app.log(finish_row(
                     LogRow {
+                        account_id: Some(account.id.clone()),
                         account: Some(account.name.clone()),
                         reason: "limit".to_owned(),
                         status: 429,
@@ -558,25 +668,24 @@ async fn generate(
                     },
                     started,
                 ));
-                skip.push(account.name.clone());
+                skip.push(account.id.clone());
                 moved_because = Some(because);
             }
         }
     }
 }
 
-fn reason_text(reason: &Reason, because: Option<&str>, accounts: &[Account]) -> String {
+fn reason_text(reason: &Reason, because: Option<&str>, accounts: &[Account], now: i64) -> String {
     match reason {
         Reason::Reused => "reused".to_owned(),
         Reason::New => "new".to_owned(),
         Reason::Moved { from } => {
-            let why = because.map(str::to_owned).or_else(|| {
-                accounts
-                    .iter()
-                    .find(|a| &a.name == from)
-                    .and_then(describe_state)
-            });
-            format!("moved ({})", why.unwrap_or_else(|| from.clone()))
+            let account = accounts.iter().find(|a| &a.id == from);
+            let why = because
+                .map(str::to_owned)
+                .or_else(|| account.and_then(|a| describe_state(a, now)));
+            let fallback = account.map_or_else(|| from.to_string(), |a| a.name.clone());
+            format!("moved ({})", why.unwrap_or(fallback))
         }
     }
 }
@@ -644,7 +753,7 @@ fn internal(error: &dyn std::fmt::Display) -> ErrorBody {
     ErrorBody::new(500, ErrorKind::Server, error.to_string())
 }
 
-async fn authenticate(app: &App, headers: &HeaderMap) -> Option<String> {
+async fn authenticate(app: &App, headers: &HeaderMap) -> Option<(KeyId, String)> {
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -655,7 +764,7 @@ async fn authenticate(app: &App, headers: &HeaderMap) -> Option<String> {
                 .and_then(|value| value.to_str().ok())
         })?;
     let hash = key::hash(presented.trim());
-    app.db(move |store| store.key_name(&hash))
+    app.db(move |store| store.key_by_hash(&hash))
         .await
         .ok()
         .flatten()

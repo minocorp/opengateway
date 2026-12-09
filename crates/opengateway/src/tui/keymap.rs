@@ -287,6 +287,13 @@ const TABLE: &[Binding] = &[
     ),
     bind(
         Context::Accounts,
+        &[ch('u')],
+        Command::Unblock,
+        "clear limits",
+        None,
+    ),
+    bind(
+        Context::Accounts,
         &[ch('d')],
         Command::Remove,
         "remove",

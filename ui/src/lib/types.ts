@@ -4,6 +4,7 @@ export interface AuthStatus {
 }
 
 export interface RouteInfo {
+  target_id: string | null;
   target: string | null;
   blocked: boolean;
   message: string;
@@ -15,6 +16,7 @@ export interface AccountState {
   text: string;
   reset_at?: number;
   can_sign_in: boolean;
+  can_unblock: boolean;
 }
 
 export interface WindowSnapshot {
@@ -123,6 +125,7 @@ export interface PaceInfo {
 }
 
 export interface AccountBurn {
+  id: string;
   name: string;
   state: AccountState;
   read_at: number | null;
@@ -167,7 +170,7 @@ export interface QuotaBody {
   accounts: AccountBurn[];
   ledger: {
     heads: string[];
-    rows: { name: string; cells: ({ left: number; at: number } | null)[]; average: number }[];
+    rows: { id: string; name: string; cells: ({ left: number; at: number } | null)[]; average: number }[];
   } | null;
 }
 
@@ -189,7 +192,9 @@ export interface TrafficBucket {
 }
 
 export interface BreakdownRow {
+  id?: string;
   name: string;
+  deleted: boolean;
   requests: number;
   input: number;
   cache_read: number;
@@ -233,11 +238,15 @@ export interface TrafficBody {
 export interface LogItem {
   id: number;
   ts: number;
+  key_id: string | null;
   key: string | null;
+  key_deleted: boolean;
   session: string | null;
   api: string;
   model: string;
+  account_id: string | null;
   account: string | null;
+  account_deleted: boolean;
   reason: string;
   status: number;
   tone: "ok" | "warn" | "bad";
@@ -292,6 +301,7 @@ export interface SessionDetail {
 }
 
 export interface AccountSummary {
+  id: string;
   name: string;
   provider: string;
   provider_title: string;
@@ -333,6 +343,7 @@ export interface MethodsBody {
 
 export interface AccountDetailBody {
   now: number;
+  id: string;
   name: string;
   provider: string;
   provider_title: string;
@@ -394,7 +405,7 @@ export interface ModelRow {
   image: boolean;
   fast: boolean;
   requests_7d: number;
-  accounts: { name: string; tone: "ok" | "warn" | "bad" | "idle" }[];
+  accounts: { id: string; name: string; tone: "ok" | "warn" | "bad" | "idle" }[];
 }
 
 export interface ModelsBody {
@@ -403,6 +414,7 @@ export interface ModelsBody {
 }
 
 export interface KeySummary {
+  id: string;
   name: string;
   created_at: number;
   last_used_at: number | null;
@@ -421,6 +433,7 @@ export interface KeysBody {
 
 export interface IssuedKeyBody {
   id: string;
+  key_id: string;
   name: string;
   key: string;
   snippets: { client: string; parts: { place: string; body: string }[] }[];
@@ -430,11 +443,12 @@ export interface IssuedKeyBody {
 export interface ActionResult {
   message: string;
   warn?: boolean;
+  id?: string;
   name?: string;
 }
 
 export type CreateAccountResponse =
-  | { status: "added"; name: string; message: string; warn: boolean }
+  | { status: "added"; id: string; name: string; message: string; warn: boolean }
   | { status: "login"; login_id: string };
 
 export interface ModelsRefreshBody {

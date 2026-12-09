@@ -15,7 +15,7 @@ use super::widget::dialog;
 use super::widget::menu::Menu;
 use super::widget::text_field::TextField;
 use crate::format::{self, Clock};
-use crate::ops::name;
+use crate::id::{AccountId, Name};
 use crate::ops::snapshot::Snapshot;
 
 pub(crate) enum Modal {
@@ -73,21 +73,24 @@ impl Help {
 #[derive(Debug, Clone)]
 pub(crate) struct Rename {
     title: &'static str,
+    id: AccountId,
     old: String,
     field: TextField,
     taken: Vec<String>,
-    make: fn(String, String) -> Effect,
+    make: fn(AccountId, String, Name) -> Effect,
 }
 
 impl Rename {
     pub(crate) fn new(
         title: &'static str,
+        id: AccountId,
         old: &str,
         taken: Vec<String>,
-        make: fn(String, String) -> Effect,
+        make: fn(AccountId, String, Name) -> Effect,
     ) -> Self {
         Self {
             title,
+            id,
             old: old.to_owned(),
             field: TextField::new().with_value(old),
             taken: taken.into_iter().filter(|name| name != old).collect(),
@@ -100,8 +103,8 @@ impl Rename {
         if new == self.old {
             return Reply::Close;
         }
-        match name::check(&new, &self.taken) {
-            Ok(()) => Reply::CloseDo((self.make)(self.old.clone(), new)),
+        match Name::parse_unique(&new, &self.taken) {
+            Ok(parsed) => Reply::CloseDo((self.make)(self.id.clone(), self.old.clone(), parsed)),
             Err(error) => {
                 self.field.set_error(format::capitalize(&error.to_string()));
                 Reply::None

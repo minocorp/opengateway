@@ -1,15 +1,27 @@
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Row, params};
 
-use super::{LogRow, Result, Store, read_log};
+use super::{LOG_FROM, LOG_SELECT, LogRow, Result, Store, read_log};
+use crate::id::{AccountId, KeyId};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PointOutcome {
+    #[default]
+    Ok,
+    Limit,
+    Error,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Point {
     pub(crate) ts: i64,
+    pub(crate) key_id: Option<KeyId>,
     pub(crate) key: Option<String>,
+    pub(crate) key_deleted: bool,
     pub(crate) model: String,
+    pub(crate) account_id: Option<AccountId>,
     pub(crate) account: Option<String>,
-    pub(crate) limit: bool,
-    pub(crate) failed: bool,
+    pub(crate) account_deleted: bool,
+    pub(crate) outcome: PointOutcome,
     pub(crate) input: i64,
     pub(crate) cache_read: i64,
     pub(crate) cache_write: i64,
@@ -17,57 +29,113 @@ pub(crate) struct Point {
     pub(crate) duration_ms: i64,
 }
 
-const COLUMNS: &str = "id, ts, key, session, api, model, account, reason, status, error, note,
-                       input, cache_read, cache_write, output, duration_ms";
+const POINT_SELECT: &str = "
+    l.ts,
+    l.key_id,
+    COALESCE(k.name, l.key_name),
+    CASE WHEN k.deleted_at IS NOT NULL OR (l.key_id IS NULL AND l.key_name IS NOT NULL) THEN 1 ELSE 0 END,
+    l.model,
+    l.account_id,
+    COALESCE(a.name, l.account_name),
+    CASE WHEN a.deleted_at IS NOT NULL OR (l.account_id IS NULL AND l.account_name IS NOT NULL) THEN 1 ELSE 0 END,
+    l.reason = 'limit',
+    l.status >= 400 OR l.error IS NOT NULL,
+    COALESCE(l.input, 0),
+    COALESCE(l.cache_read, 0),
+    COALESCE(l.cache_write, 0),
+    COALESCE(l.output, 0),
+    l.duration_ms
+";
+
+fn read_point(row: &Row<'_>) -> rusqlite::Result<Point> {
+    let limit: bool = row.get(8)?;
+    let failed: bool = row.get(9)?;
+    let outcome = if limit {
+        PointOutcome::Limit
+    } else if failed {
+        PointOutcome::Error
+    } else {
+        PointOutcome::Ok
+    };
+    Ok(Point {
+        ts: row.get(0)?,
+        key_id: row.get::<_, Option<String>>(1)?.map(KeyId::from_stored),
+        key: row.get(2)?,
+        key_deleted: row.get::<_, i64>(3)? != 0,
+        model: row.get(4)?,
+        account_id: row.get::<_, Option<String>>(5)?.map(AccountId::from_stored),
+        account: row.get(6)?,
+        account_deleted: row.get::<_, i64>(7)? != 0,
+        outcome,
+        input: row.get(10)?,
+        cache_read: row.get(11)?,
+        cache_write: row.get(12)?,
+        output: row.get(13)?,
+        duration_ms: row.get(14)?,
+    })
+}
 
 impl Store {
     pub(crate) fn log_points(&self, since: i64) -> Result<Vec<Point>> {
-        self.points("ts >= ?1", since)
+        self.points("l.ts >= ?1", since)
     }
 
     pub(crate) fn limit_points(&self, since: i64) -> Result<Vec<Point>> {
-        self.points("ts >= ?1 AND reason = 'limit'", since)
+        self.points("l.ts >= ?1 AND l.reason = 'limit'", since)
+    }
+
+    pub(crate) fn log_points_for_account(
+        &self,
+        account_id: &AccountId,
+        since: i64,
+    ) -> Result<Vec<Point>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {POINT_SELECT} {LOG_FROM}
+             WHERE l.account_id = ?1 AND l.ts >= ?2 ORDER BY l.id"
+        ))?;
+        let rows = stmt.query_map(params![account_id.as_str(), since], read_point)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn points(&self, filter: &str, since: i64) -> Result<Vec<Point>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT ts, key, model, account, reason = 'limit',
-                    status >= 400 OR error IS NOT NULL,
-                    COALESCE(input, 0), COALESCE(cache_read, 0), COALESCE(cache_write, 0),
-                    COALESCE(output, 0), duration_ms
-             FROM log WHERE {filter} ORDER BY id"
+            "SELECT {POINT_SELECT} {LOG_FROM} WHERE {filter} ORDER BY l.id"
         ))?;
-        let rows = stmt.query_map([since], |row| {
-            Ok(Point {
-                ts: row.get(0)?,
-                key: row.get(1)?,
-                model: row.get(2)?,
-                account: row.get(3)?,
-                limit: row.get(4)?,
-                failed: row.get(5)?,
-                input: row.get(6)?,
-                cache_read: row.get(7)?,
-                cache_write: row.get(8)?,
-                output: row.get(9)?,
-                duration_ms: row.get(10)?,
-            })
-        })?;
+        let rows = stmt.query_map([since], read_point)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn log_before(&self, before_id: i64, limit: u32) -> Result<Vec<LogRow>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM log WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+            "SELECT {LOG_SELECT} {LOG_FROM} WHERE l.id < ?1 ORDER BY l.id DESC LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![before_id, limit], read_log)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn log_for_account(&self, account: &str, limit: u32) -> Result<Vec<LogRow>> {
+    pub(crate) fn log_for_account(
+        &self,
+        account_id: &AccountId,
+        limit: u32,
+    ) -> Result<Vec<LogRow>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM log WHERE account = ?1 ORDER BY ts DESC, id DESC LIMIT ?2"
+            "SELECT {LOG_SELECT} {LOG_FROM}
+             WHERE l.account_id = ?1 ORDER BY l.ts DESC, l.id DESC LIMIT ?2"
         ))?;
-        let rows = stmt.query_map(params![account, limit], read_log)?;
+        let rows = stmt.query_map(params![account_id.as_str(), limit], read_log)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn log_for_account_since(
+        &self,
+        account_id: &AccountId,
+        since: i64,
+    ) -> Result<Vec<LogRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {LOG_SELECT} {LOG_FROM}
+             WHERE l.account_id = ?1 AND l.ts >= ?2 ORDER BY l.id"
+        ))?;
+        let rows = stmt.query_map(params![account_id.as_str(), since], read_log)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -75,7 +143,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {COLUMNS} FROM log WHERE id = ?1"),
+                &format!("SELECT {LOG_SELECT} {LOG_FROM} WHERE l.id = ?1"),
                 [id],
                 read_log,
             )
@@ -84,8 +152,10 @@ impl Store {
 
     pub(crate) fn log_session(&self, session: &str, limit: u32) -> Result<Vec<LogRow>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM (SELECT * FROM log WHERE session = ?1 ORDER BY id DESC LIMIT ?2)
-             ORDER BY id"
+            "SELECT {LOG_SELECT} FROM (SELECT * FROM log WHERE session = ?1 ORDER BY id DESC LIMIT ?2) l
+             LEFT JOIN keys k ON k.id = l.key_id
+             LEFT JOIN accounts a ON a.id = l.account_id
+             ORDER BY l.id"
         ))?;
         let rows = stmt.query_map(params![session, limit], read_log)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

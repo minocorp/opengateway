@@ -4,9 +4,9 @@
   import { theme } from "../theme.svelte";
 
   export interface PaletteIndex {
-    accounts: { name: string; provider: string }[];
+    accounts: { id: string; name: string; provider: string }[];
     models: string[];
-    keys: string[];
+    keys: { id: string; name: string }[];
   }
 
   interface Props {
@@ -47,7 +47,7 @@
         group: "Accounts",
         label: a.name,
         meta: a.provider,
-        run: () => router.go(`/accounts/${encodeURIComponent(a.name)}`),
+        run: () => router.go(`/accounts/${encodeURIComponent(a.id)}`),
       });
     }
     for (const m of index.models) {
@@ -60,8 +60,8 @@
     for (const k of index.keys) {
       list.push({
         group: "Keys",
-        label: k,
-        run: () => router.go("/logs", { key: k }),
+        label: k.name,
+        run: () => router.go("/logs", { key_id: k.id }),
       });
     }
     return list;

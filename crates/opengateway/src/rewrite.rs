@@ -6,11 +6,15 @@ use http::header::{HeaderName, HeaderValue};
 use proto::adapt::{IdentityPolicy, TextReplace};
 use serde::Deserialize;
 
+use crate::id::AccountId;
 use crate::provider::Provider;
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct Rewrites(BTreeMap<String, Rule>);
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Rewrites {
+    providers: BTreeMap<String, Rule>,
+    accounts: BTreeMap<String, Rule>,
+    legacy: BTreeMap<String, Rule>,
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,15 +63,57 @@ impl Rewrites {
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+        let table: toml::Table = toml::from_str(text)?;
+        let mut rewrites = Self::default();
+        for (key, value) in table {
+            if key == "providers" {
+                rewrites.providers = value.try_into()?;
+            } else if key == "accounts" {
+                rewrites.accounts = value.try_into()?;
+            } else {
+                rewrites.legacy.insert(key, value.try_into()?);
+            }
+        }
+        Ok(rewrites)
     }
 
-    pub(crate) fn resolve(&self, provider: Provider, account: &str) -> ResolvedRule {
+    pub(crate) fn resolve(
+        &self,
+        provider: Provider,
+        account_id: &AccountId,
+        account_name: &str,
+    ) -> ResolvedRule {
         let mut out = ResolvedRule::default();
-        for scope in [provider.as_str(), account] {
-            let Some(rule) = self.0.get(scope) else {
-                continue;
-            };
+        let provider_key = provider.as_str();
+        let id_key = account_id.as_str();
+        let mut rules: Vec<&Rule> = Vec::new();
+        if let Some(rule) = self.legacy.get(provider_key) {
+            rules.push(rule);
+        }
+        if let Some(rule) = self.providers.get(provider_key) {
+            rules.push(rule);
+        }
+        if account_name != provider_key
+            && let Some(rule) = self.legacy.get(account_name)
+        {
+            rules.push(rule);
+        }
+        if let Some(rule) = self.accounts.get(account_name) {
+            rules.push(rule);
+        }
+        if id_key != provider_key
+            && id_key != account_name
+            && let Some(rule) = self.legacy.get(id_key)
+        {
+            rules.push(rule);
+        }
+        if id_key != account_name
+            && let Some(rule) = self.accounts.get(id_key)
+        {
+            rules.push(rule);
+        }
+
+        for rule in rules {
             if let Some(mode) = rule.identity {
                 out.identity = Some(match mode {
                     IdentityMode::PassThrough => IdentityPolicy::PassThrough,
@@ -122,6 +168,10 @@ impl ResolvedRule {
 mod tests {
     use super::*;
 
+    fn id(raw: &str) -> AccountId {
+        AccountId::from_stored(raw.to_owned())
+    }
+
     #[test]
     fn account_scope_overrides_and_extends_provider_scope() {
         let rewrites = Rewrites::parse(
@@ -140,7 +190,7 @@ mod tests {
         )
         .unwrap();
 
-        let rule = rewrites.resolve(Provider::Devin, "devin-personal");
+        let rule = rewrites.resolve(Provider::Devin, &id("acc_1"), "devin-personal");
         assert_eq!(rule.identity, Some(IdentityPolicy::StripClientIdentity));
         assert_eq!(
             rule.system_replace,
@@ -163,6 +213,23 @@ mod tests {
         assert!(headers.get("x-drop").is_none());
         assert_eq!(headers["x-one"], "2");
         assert_eq!(headers["x-two"], "3");
+    }
+
+    #[test]
+    fn does_not_double_apply_when_account_name_equals_provider_and_supports_namespaces() {
+        let rewrites = Rewrites::parse(
+            r#"
+            [anthropic]
+            system_replace = [{ from = "A", to = "B" }]
+
+            [accounts.acc_1]
+            system_prepend = "By ID"
+            "#,
+        )
+        .unwrap();
+        let rule = rewrites.resolve(Provider::Anthropic, &id("acc_1"), "anthropic");
+        assert_eq!(rule.system_replace.len(), 1);
+        assert_eq!(rule.system_prepend.as_deref(), Some("By ID"));
     }
 
     #[test]
