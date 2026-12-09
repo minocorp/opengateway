@@ -4,7 +4,7 @@ use super::types::{
     CallType, Completion, ContentPart, FormatType, ImageUrl, Message, MessageRole, Request,
     ResponseFormat, StringOrList, ToolCall, ToolDef, Usage,
 };
-use crate::codec::DecodeError;
+use crate::codec::{DecodeError, DecodeResult, Decoded, Note};
 use crate::ir::{
     self, Document, Effort, Item, Media, Origin, Part, Reasoning, Speed, StopReason,
     StructuredOutput, Tool, ToolChoice, ToolKind,
@@ -15,9 +15,15 @@ use crate::reject::Rejection;
 const EMPTY_PARAMETERS: &str = r#"{"type":"object","properties":{}}"#;
 
 pub fn decode_request(body: &[u8]) -> Result<ir::Request, Rejection> {
+    decode_request_with_notes(body).map(|decoded| decoded.request)
+}
+
+pub fn decode_request_with_notes(body: &[u8]) -> DecodeResult {
     let wire: Request = serde_json::from_slice(body)
         .map_err(|error| Rejection::unsupported(format!("invalid chat request: {error}")))?;
     reject_unsupported_fields(&wire)?;
+    let mut notes = Vec::new();
+    note_soft_fields(&wire, &mut notes);
 
     let max_output_tokens = match (wire.max_completion_tokens, wire.max_tokens) {
         (Some(_), Some(_)) => {
@@ -41,37 +47,42 @@ pub fn decode_request(body: &[u8]) -> Result<ir::Request, Rejection> {
         None => None,
     };
 
-    Ok(ir::Request {
-        model: wire.model,
-        system,
-        items,
-        tools,
-        tool_choice: wire
-            .tool_choice
-            .as_ref()
-            .map(decode_tool_choice)
-            .transpose()?,
-        parallel_tool_calls: wire.parallel_tool_calls,
-        max_output_tokens,
-        temperature: wire.temperature,
-        top_p: wire.top_p,
-        stop: match wire.stop {
-            None => Vec::new(),
-            Some(StringOrList::Text(text)) => vec![text],
-            Some(StringOrList::List(list)) => list,
+    notes.sort_unstable();
+    notes.dedup();
+    Ok(Decoded {
+        request: ir::Request {
+            model: wire.model,
+            system,
+            items,
+            tools,
+            tool_choice: wire
+                .tool_choice
+                .as_ref()
+                .map(decode_tool_choice)
+                .transpose()?,
+            parallel_tool_calls: wire.parallel_tool_calls,
+            max_output_tokens,
+            temperature: wire.temperature,
+            top_p: wire.top_p,
+            stop: match wire.stop {
+                None => Vec::new(),
+                Some(StringOrList::Text(text)) => vec![text],
+                Some(StringOrList::List(list)) => list,
+            },
+            effort,
+            thinking: None,
+            reasoning_summary: false,
+            speed: decode_service_tier(wire.service_tier.as_deref())?,
+            structured_output: wire
+                .response_format
+                .map(decode_response_format)
+                .transpose()?
+                .flatten(),
+            stream: wire.stream.unwrap_or(false),
+            cache_key: wire.prompt_cache_key,
+            user: wire.user,
         },
-        effort,
-        thinking: None,
-        reasoning_summary: false,
-        speed: decode_service_tier(wire.service_tier.as_deref())?,
-        structured_output: wire
-            .response_format
-            .map(decode_response_format)
-            .transpose()?
-            .flatten(),
-        stream: wire.stream.unwrap_or(false),
-        cache_key: wire.prompt_cache_key,
-        user: wire.user,
+        notes,
     })
 }
 
@@ -208,10 +219,6 @@ fn reject_unsupported_fields(wire: &Request) -> Result<(), Rejection> {
         ("web_search_options", &wire.web_search_options),
         ("functions", &wire.functions),
         ("function_call", &wire.function_call),
-        ("metadata", &wire.metadata),
-        ("safety_identifier", &wire.safety_identifier),
-        ("prompt_cache_retention", &wire.prompt_cache_retention),
-        ("verbosity", &wire.verbosity),
     ];
     for (name, value) in present {
         if value.as_ref().is_some_and(|value| !value.is_null()) {
@@ -219,6 +226,33 @@ fn reject_unsupported_fields(wire: &Request) -> Result<(), Rejection> {
         }
     }
     Ok(())
+}
+
+fn note_soft_fields(wire: &Request, notes: &mut Vec<Note>) {
+    if wire.metadata.as_ref().is_some_and(|value| !value.is_null()) {
+        notes.push(Note::MetadataDropped);
+    }
+    if wire
+        .safety_identifier
+        .as_ref()
+        .is_some_and(|value| !value.is_null())
+    {
+        notes.push(Note::SafetyIdentifierDropped);
+    }
+    if wire
+        .prompt_cache_retention
+        .as_ref()
+        .is_some_and(|value| !value.is_null())
+    {
+        notes.push(Note::CacheRetentionDropped);
+    }
+    if wire
+        .verbosity
+        .as_ref()
+        .is_some_and(|value| !value.is_null())
+    {
+        notes.push(Note::VerbosityDropped);
+    }
 }
 
 fn decode_messages(messages: Vec<Message>) -> Result<(Vec<Part>, Vec<Item>), Rejection> {

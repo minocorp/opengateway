@@ -139,7 +139,7 @@ pub(super) fn outcome(point: &Point) -> &'static str {
     match point.outcome {
         PointOutcome::Limit => "limit",
         PointOutcome::Error => "error",
-        PointOutcome::Ok => "ok",
+        PointOutcome::Ok | PointOutcome::Capability => "ok",
     }
 }
 
@@ -158,10 +158,11 @@ pub(super) struct Totals {
 impl Totals {
     pub(super) fn add(&mut self, point: &Point) {
         self.requests += 1;
-        match outcome(point) {
-            "limit" => self.limits += 1,
-            "error" => self.errors += 1,
-            _ => self.durations.push(point.duration_ms),
+        match point.outcome {
+            PointOutcome::Limit => self.limits += 1,
+            PointOutcome::Error => self.errors += 1,
+            PointOutcome::Capability => {}
+            PointOutcome::Ok => self.durations.push(point.duration_ms),
         }
         self.uncached += point.input;
         self.cache_read += point.cache_read;

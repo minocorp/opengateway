@@ -62,16 +62,28 @@ impl Outcome {
 enum Kind {
     Ok,
     Limit,
+    Capability,
     Error,
 }
 
 fn kind(row: &LogRow) -> Kind {
     if row.reason == "limit" {
         Kind::Limit
+    } else if row.is_capability_negotiation() {
+        Kind::Capability
     } else if row.status >= 400 || row.error.is_some() {
         Kind::Error
     } else {
         Kind::Ok
+    }
+}
+
+fn tone_of(row: &LogRow) -> &'static str {
+    match kind(row) {
+        Kind::Ok => "ok",
+        Kind::Limit => "warn",
+        Kind::Capability => "idle",
+        Kind::Error => "bad",
     }
 }
 
@@ -102,11 +114,6 @@ pub(super) struct LogItem {
 
 impl From<&LogRow> for LogItem {
     fn from(row: &LogRow) -> Self {
-        let tone = match kind(row) {
-            Kind::Ok => "ok",
-            Kind::Limit => "warn",
-            Kind::Error => "bad",
-        };
         Self {
             id: row.id,
             ts: row.ts,
@@ -121,7 +128,7 @@ impl From<&LogRow> for LogItem {
             account_deleted: row.account_deleted,
             reason: row.reason.clone(),
             status: row.status,
-            tone,
+            tone: tone_of(row),
             error: row.error.clone(),
             note: row.note.clone(),
             input: row.input,
@@ -569,11 +576,7 @@ fn build_turns(rows: &[LogRow]) -> (Vec<SessionTurn>, Vec<String>, usize) {
             }
             previous = Some((cur_id, cur_name));
         }
-        let tone = match kind(row) {
-            Kind::Ok => "ok",
-            Kind::Limit => "warn",
-            Kind::Error => "bad",
-        };
+        let tone = tone_of(row);
         turns.push(SessionTurn {
             id: row.id,
             ts: row.ts,

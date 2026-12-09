@@ -503,6 +503,75 @@ async fn logs_filter_by_structured_params_and_outcome() {
 }
 
 #[tokio::test]
+async fn capability_negotiation_is_idle_in_logs_and_excluded_from_account_errors() {
+    let home = temp_home();
+    let (account_id, key_id) = seed(&home);
+    let now = clock::now();
+    {
+        let store = Store::open(&crate::home::database(&home).unwrap()).unwrap();
+        store
+            .insert_log(&LogRow {
+                ts: now - 5,
+                key_id: Some(key_id),
+                key: Some("laptop".to_owned()),
+                session: Some("sess-cap".to_owned()),
+                api: "messages".to_owned(),
+                model: "gemini-4-neon".to_owned(),
+                account_id: Some(account_id.clone()),
+                account: Some("claude-max-1".to_owned()),
+                reason: "capability".to_owned(),
+                status: 400,
+                error: Some(
+                    "capability_rejected: beta_header:advanced-tool-use-2025-11-20".to_owned(),
+                ),
+                duration_ms: 2,
+                ..LogRow::default()
+            })
+            .unwrap();
+    }
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/logs?model=gemini-4-neon",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let logs: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(logs["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(logs["rows"][0]["tone"], "idle");
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/logs?outcome=error",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let errors: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(errors["rows"].as_array().unwrap().len(), 0);
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        &format!("/admin/api/accounts/{account_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["stats"]["errors_24h"], 0);
+    assert_eq!(detail["errors"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn account_rename_preserves_id_and_historical_stats() {
     let home = temp_home();
     let (account_id, _) = seed(&home);

@@ -450,12 +450,28 @@ fn rejects_untranslatable_transport_fields() {
         Rejection::unsupported("include message.output_text.logprobs")
     );
     assert_eq!(
-        rejection(&minimal(&json!({"text": {"verbosity": "low"}}))),
-        Rejection::unsupported("text.verbosity")
-    );
-    assert_eq!(
         rejection(&minimal(&json!({"prompt_cache_options": {"ttl": "1h"}}))),
         Rejection::unsupported("prompt_cache_options")
+    );
+}
+
+#[test]
+fn drops_soft_hints_with_notes() {
+    let body = minimal(&json!({
+        "text": {"verbosity": "low"},
+        "metadata": {"trace": "1"},
+        "safety_identifier": "user-hash",
+        "prompt_cache_retention": "24h"
+    }));
+    let decoded = proto::responses::decode_request_with_notes(body.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        decoded.notes,
+        vec![
+            Note::CacheRetentionDropped,
+            Note::VerbosityDropped,
+            Note::MetadataDropped,
+            Note::SafetyIdentifierDropped,
+        ]
     );
 }
 

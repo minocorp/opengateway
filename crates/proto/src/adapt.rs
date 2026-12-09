@@ -37,6 +37,7 @@ pub struct Target {
     pub identity: IdentityPolicy,
     pub system_replace: Vec<TextReplace>,
     pub system_prepend: Option<String>,
+    pub tool_replace: Vec<TextReplace>,
     pub supported_efforts: Option<Vec<Effort>>,
     pub supported_thinking: Option<Vec<ThinkingKind>>,
     pub unsupported: Features,
@@ -71,7 +72,7 @@ const CUSTOM_TOOL_SCHEMA: &str = r#"{"type":"object","properties":{"input":{"typ
 // Agent SDK), Codex, Cline and Grok CLI.
 // https://github.com/dwgx/WindsurfAPI/blob/master/src/handlers/identity-neutralize.js
 // https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/runtime/executor/helps/devin_wire.go
-const STRIP_LINE_CONTAINS: [&str; 9] = [
+const STRIP_LINE_CONTAINS: [&str; 12] = [
     "x-anthropic-billing-header:",
     "claude code is available as a cli",
     "fast mode for claude code",
@@ -81,6 +82,9 @@ const STRIP_LINE_CONTAINS: [&str; 9] = [
     "codex refers to the open-source agentic coding interface",
     "output ansi escape codes directly",
     "generated with [claude code]",
+    "co-authored-by: claude",
+    "claude code's own earlier attribution guidance",
+    "noreply@anthropic.com",
 ];
 
 const IDENTITY_REPLACE_PREFIXES: [&str; 4] = [
@@ -88,6 +92,14 @@ const IDENTITY_REPLACE_PREFIXES: [&str; 4] = [
     "you are a claude agent, built on anthropic",
     "you are grok ",
     "you are grok,",
+];
+
+const IDENTITY_REPLACE_CONTAINS: [&str; 5] = [
+    "for claude code, anthropic's official cli",
+    "anthropic's official cli for claude",
+    "running in the codex cli",
+    "codex cli is an open source project led by openai",
+    "built on anthropic's claude agent sdk",
 ];
 
 const SECURITY_TRIGGERS: [&str; 3] = [
@@ -101,6 +113,8 @@ const CLINE_NEUTRAL: &str = "a software engineer.";
 
 const CARE_OPEN: &str = "<executing_actions_with_care>";
 const CARE_CLOSE: &str = "</executing_actions_with_care>";
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 
 // Verified Devin tool-description content-policy / MCP-configuration triggers from Codex tools.
 // https://github.com/dwgx/WindsurfAPI/pull/219
@@ -258,16 +272,41 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
                 }
             }
             for item in &mut request.items {
-                if let Item::System { parts } = item {
-                    for part in parts.iter_mut() {
-                        if let Part::Text(text) = part {
-                            let cleaned = strip_client_identity(text);
-                            if cleaned != *text {
-                                *text = cleaned;
-                                changed = true;
+                match item {
+                    Item::System { parts } => {
+                        for part in parts.iter_mut() {
+                            if let Part::Text(text) = part {
+                                let cleaned = strip_client_identity(text);
+                                if cleaned != *text {
+                                    *text = cleaned;
+                                    changed = true;
+                                }
                             }
                         }
                     }
+                    Item::Message {
+                        role: Role::User,
+                        parts,
+                    } => {
+                        for part in parts.iter_mut() {
+                            if let Part::Text(text) = part
+                                && text.contains(SYSTEM_REMINDER_OPEN)
+                            {
+                                let cleaned = sanitize_system_reminders(text);
+                                if cleaned != *text {
+                                    *text = cleaned;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    Item::Message {
+                        role: Role::Assistant,
+                        ..
+                    }
+                    | Item::Reasoning(_)
+                    | Item::ToolCall(_)
+                    | Item::ToolResult(_) => {}
                 }
             }
         }
@@ -335,11 +374,50 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
                 changed = true;
             }
         }
+        for item in &mut request.items {
+            if let Item::System { parts } = item {
+                for part in parts.iter_mut() {
+                    if let Part::Text(text) = part
+                        && text.contains(rule.from.as_str())
+                    {
+                        *text = text.replace(rule.from.as_str(), &rule.to);
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
     if changed {
         request.system.retain(|part| match part {
             Part::Text(text) => !text.trim().is_empty(),
             Part::Image(_) | Part::Document(_) => true,
+        });
+        for item in &mut request.items {
+            match item {
+                Item::System { parts }
+                | Item::Message {
+                    role: Role::User,
+                    parts,
+                } => {
+                    parts.retain(|part| match part {
+                        Part::Text(text) => !text.trim().is_empty(),
+                        Part::Image(_) | Part::Document(_) => true,
+                    });
+                }
+                Item::Message {
+                    role: Role::Assistant,
+                    ..
+                }
+                | Item::Reasoning(_)
+                | Item::ToolCall(_)
+                | Item::ToolResult(_) => {}
+            }
+        }
+        request.items.retain(|item| match item {
+            Item::System { parts } => !parts.is_empty(),
+            Item::Message { .. } | Item::Reasoning(_) | Item::ToolCall(_) | Item::ToolResult(_) => {
+                true
+            }
         });
     }
     if let Some(prepend) = &target.system_prepend
@@ -390,6 +468,39 @@ fn strip_tag_block(text: &str, open: &str, close: &str) -> String {
     out
 }
 
+fn sanitize_system_reminders(text: &str) -> String {
+    let mut current = text;
+    let mut out = String::new();
+    let mut changed = false;
+    while let Some((before, after_open)) = current.split_once(SYSTEM_REMINDER_OPEN) {
+        let Some((inner, after_close)) = after_open.split_once(SYSTEM_REMINDER_CLOSE) else {
+            break;
+        };
+        let cleaned = strip_client_identity(inner);
+        if cleaned != inner {
+            changed = true;
+        }
+        out.push_str(before);
+        if !cleaned.trim().is_empty() {
+            out.push_str(SYSTEM_REMINDER_OPEN);
+            if inner.starts_with('\n') && !cleaned.starts_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&cleaned);
+            if inner.ends_with('\n') && !cleaned.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(SYSTEM_REMINDER_CLOSE);
+        }
+        current = after_close;
+    }
+    if !changed {
+        return text.to_owned();
+    }
+    out.push_str(current);
+    out
+}
+
 fn strip_client_identity(text: &str) -> String {
     let without_blocks = strip_tag_block(text, CARE_OPEN, CARE_CLOSE);
     let mut changed = without_blocks != text;
@@ -416,11 +527,14 @@ fn strip_client_identity(text: &str) -> String {
             changed = true;
             continue;
         }
-        if IDENTITY_REPLACE_PREFIXES
+        let prefix_identity = IDENTITY_REPLACE_PREFIXES
             .iter()
             .any(|prefix| lower.starts_with(prefix))
-            && (!lower.starts_with("you are grok") || lower.contains("released by xai"))
-        {
+            && (!lower.starts_with("you are grok") || lower.contains("released by xai"));
+        let contains_identity = IDENTITY_REPLACE_CONTAINS
+            .iter()
+            .any(|needle| lower.contains(needle));
+        if prefix_identity || contains_identity {
             kept.push(NEUTRAL_IDENTITY.to_owned());
             changed = true;
             continue;
@@ -434,7 +548,8 @@ fn strip_client_identity(text: &str) -> String {
 }
 
 fn adapt_tool_descriptions(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
-    if target.identity != IdentityPolicy::StripClientIdentity {
+    let strip = target.identity == IdentityPolicy::StripClientIdentity;
+    if !strip && target.tool_replace.is_empty() {
         return;
     }
     let mut changed = false;
@@ -444,7 +559,16 @@ fn adapt_tool_descriptions(request: &mut Request, target: &Target, notes: &mut V
             Tool::Hosted { .. } => continue,
         };
         if let Some(text) = desc {
-            let cleaned = sanitize_tool_description(text);
+            let mut cleaned = if strip {
+                sanitize_tool_description(text)
+            } else {
+                text.clone()
+            };
+            for rule in &target.tool_replace {
+                if !rule.from.is_empty() && cleaned.contains(rule.from.as_str()) {
+                    cleaned = cleaned.replace(rule.from.as_str(), &rule.to);
+                }
+            }
             if cleaned != *text {
                 *text = cleaned;
                 changed = true;
@@ -788,6 +912,7 @@ mod tests {
             identity: IdentityPolicy::PassThrough,
             system_replace: Vec::new(),
             system_prepend: None,
+            tool_replace: Vec::new(),
             supported_efforts: None,
             supported_thinking: None,
             unsupported: Features::default(),
@@ -960,6 +1085,88 @@ mod tests {
             req.system,
             vec![Part::Text(format!("{NEUTRAL_IDENTITY}\n\nWork carefully."))]
         );
+    }
+
+    #[test]
+    fn strips_subagent_identities_codex_preamble_and_system_reminders() {
+        let mut req = base_request();
+        req.system = vec![
+            Part::Text(
+                "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude.\nSearch quickly."
+                    .to_owned(),
+            ),
+            Part::Text(
+                "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI."
+                    .to_owned(),
+            ),
+        ];
+        req.items = vec![
+            Item::Message {
+                role: Role::User,
+                parts: vec![
+                    Part::Text(
+                        "<system-reminder>\nAttribution (this replaces Claude Code's own earlier attribution guidance):\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nGenerated with [Claude Code](https://claude.com/claude-code)\n</system-reminder>"
+                            .to_owned(),
+                    ),
+                    Part::Text(
+                        "<system-reminder>\nKeep this reminder.\nCo-Authored-By: Claude <noreply@anthropic.com>\n</system-reminder>"
+                            .to_owned(),
+                    ),
+                    Part::Text("Inspect crates/opengateway/src/rewrite.rs".to_owned()),
+                ],
+            },
+            Item::System {
+                parts: vec![Part::Text("custom trigger token".to_owned())],
+            },
+        ];
+        req.tools = vec![Tool::Function {
+            name: "read".to_owned(),
+            description: Some("Reads local files via Acme tool.".to_owned()),
+            parameters: RawJson::parse("{}".to_owned()).unwrap(),
+            strict: None,
+        }];
+        let mut target = base_target(UpstreamKind::Devin);
+        target.identity = IdentityPolicy::StripClientIdentity;
+        target.system_replace = vec![TextReplace {
+            from: "trigger token".to_owned(),
+            to: "neutral token".to_owned(),
+        }];
+        target.tool_replace = vec![TextReplace {
+            from: "Acme".to_owned(),
+            to: "standard".to_owned(),
+        }];
+
+        let first = adapt(&mut req, &target);
+        assert!(first.notes.contains(&Note::SystemPromptNormalized));
+        assert!(first.notes.contains(&Note::ToolDescriptionsNormalized));
+        assert_eq!(
+            req.system,
+            vec![
+                Part::Text(format!("{NEUTRAL_IDENTITY}\nSearch quickly.")),
+                Part::Text(NEUTRAL_IDENTITY.to_owned()),
+            ]
+        );
+        assert!(matches!(
+            &req.items[0],
+            Item::Message {
+                role: Role::User,
+                parts,
+            } if parts == &[
+                Part::Text("<system-reminder>\nKeep this reminder.\n</system-reminder>".to_owned()),
+                Part::Text("Inspect crates/opengateway/src/rewrite.rs".to_owned()),
+            ]
+        ));
+        assert!(matches!(
+            &req.items[1],
+            Item::System { parts } if parts == &[Part::Text("custom neutral token".to_owned())]
+        ));
+        assert!(matches!(
+            &req.tools[0],
+            Tool::Function { description: Some(d), .. } if d == "Reads local files via standard tool."
+        ));
+
+        let second = adapt(&mut req, &target);
+        assert_eq!(second.notes, Vec::new());
     }
 
     #[test]

@@ -126,8 +126,8 @@
 
     {#if req.error}
       <section class="drawer-sec">
-        <h3 class="sec-kicker">Error</h3>
-        <pre class="code-pre mono tone-bad">{req.error}</pre>
+        <h3 class="sec-kicker">{req.tone === "idle" ? "Negotiation" : "Error"}</h3>
+        <pre class="code-pre mono tone-{req.tone}">{req.error}</pre>
       </section>
     {/if}
 

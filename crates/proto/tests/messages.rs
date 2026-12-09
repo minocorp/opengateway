@@ -19,8 +19,8 @@ use proto::ir::{
     ToolResult, Usage,
 };
 use proto::messages::{
-    StreamDecoder, StreamEncoder, decode_request, decode_response, encode_request, encode_response,
-    ping,
+    StreamDecoder, StreamEncoder, decode_request, decode_request_with_notes, decode_response,
+    encode_request, encode_response, ping,
 };
 use proto::raw::RawJson;
 use proto::reject::Rejection;
@@ -28,7 +28,7 @@ use proto::sse;
 use serde_json::{Value, json};
 
 const CONTEXT_MANAGEMENT: &str = "context-management-2025-06-27";
-const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
+const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 
 fn fixture_path(relative: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -43,10 +43,6 @@ fn claude_body(name: &str) -> Value {
 
 fn claude_retry_body(name: &str) -> Vec<u8> {
     let mut body = claude_body(name);
-    body.as_object_mut().unwrap().remove("context_management");
-    for message in body["messages"].as_array_mut().unwrap() {
-        message.as_object_mut().unwrap().remove("output_config");
-    }
     body["tools"]
         .as_array_mut()
         .unwrap()
@@ -162,29 +158,42 @@ fn top_level_keys(body: &[u8]) -> Vec<String> {
 }
 
 #[test]
-fn claude_fixtures_reject_context_management_beta() {
+fn claude_fixtures_reject_only_advanced_tool_use_beta() {
     for name in ["plain-1", "tool-1", "tool-2"] {
         let bytes = fs::read(fixture_path(&format!("claude/{name}.body.json"))).unwrap();
         assert_eq!(
             decode_request(&bytes),
-            Err(Rejection::BetaHeader(CONTEXT_MANAGEMENT.to_owned())),
+            Err(Rejection::BetaHeader(ADVANCED_TOOL_USE.to_owned())),
             "{name}"
         );
     }
 }
 
 #[test]
-fn claude_fixtures_reject_per_turn_control_after_retry_without_context_management() {
+fn claude_fixtures_decode_after_dropping_deferred_tools_with_soft_notes() {
     for name in ["plain-1", "tool-1", "tool-2"] {
-        let mut body = claude_body(name);
-        body.as_object_mut().unwrap().remove("context_management");
-        let bytes = serde_json::to_vec(&body).unwrap();
+        let decoded = decode_request_with_notes(&claude_retry_body(name)).unwrap();
         assert_eq!(
-            decode_request(&bytes),
-            Err(Rejection::BetaHeader(PER_TURN_CONTROL.to_owned())),
+            decoded.notes,
+            vec![Note::ContextManagementDropped, Note::PerTurnControlDropped],
             "{name}"
         );
     }
+}
+
+#[test]
+fn unknown_context_management_edit_still_rejects_beta() {
+    let body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "context_management": {
+            "edits": [{"type": "compact_20260112"}]
+        }
+    });
+    assert_eq!(
+        decode_request(&serde_json::to_vec(&body).unwrap()),
+        Err(Rejection::BetaHeader(CONTEXT_MANAGEMENT.to_owned()))
+    );
 }
 
 #[test]
@@ -198,9 +207,7 @@ fn claude_fixtures_reject_deferred_tool_after_other_beta_fields_are_dropped() {
     }));
     assert_eq!(
         decode_request(&serde_json::to_vec(&body).unwrap()),
-        Err(Rejection::BetaHeader(
-            "advanced-tool-use-2025-11-20".to_owned()
-        ))
+        Err(Rejection::BetaHeader(ADVANCED_TOOL_USE.to_owned()))
     );
 }
 
@@ -305,13 +312,27 @@ fn rejects_unknown_block_field() {
 }
 
 #[test]
-fn cache_control_scope_is_a_beta_field() {
-    let body = br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":{"type":"ephemeral","scope":"global"}}]}]}"#;
+fn drops_soft_beta_hints_with_notes() {
+    let body = json!({
+        "model": "m",
+        "cache_control": {"type": "ephemeral", "scope": "global"},
+        "output_config": {"effort": "high", "task_budget": {"total": 20000}},
+        "messages": [{
+            "role": "user",
+            "output_config": {"effort": "low"},
+            "content": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "scope": "global"}}]
+        }]
+    });
+    let decoded = decode_request_with_notes(&serde_json::to_vec(&body).unwrap()).unwrap();
+    assert_eq!(decoded.request.items, vec![text_message(Role::User, "a")]);
+    assert_eq!(decoded.request.effort, Some(Effort::High));
     assert_eq!(
-        decode_request(body),
-        Err(Rejection::BetaHeader(
-            "prompt-caching-scope-2026-01-05".to_owned()
-        ))
+        decoded.notes,
+        vec![
+            Note::CacheScopeDropped,
+            Note::PerTurnControlDropped,
+            Note::TaskBudgetDropped,
+        ]
     );
 }
 

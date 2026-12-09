@@ -262,6 +262,22 @@ fn connect_parser_handles_byte_splits_and_error_trailer() {
     };
     assert_eq!(err.status, 429);
     assert_eq!(err.kind, ErrorKind::RateLimit);
+
+    let policy = ConnectError {
+        code: "permission_denied".to_owned(),
+        message: "Your request was blocked by our content policy.".to_owned(),
+    }
+    .into_error_body();
+    assert_eq!(policy.status, 400);
+    assert_eq!(policy.kind, ErrorKind::InvalidRequest);
+
+    let denied = ConnectError {
+        code: "permission_denied".to_owned(),
+        message: "forbidden account".to_owned(),
+    }
+    .into_error_body();
+    assert_eq!(denied.status, 403);
+    assert_eq!(denied.kind, ErrorKind::Permission);
 }
 
 #[test]

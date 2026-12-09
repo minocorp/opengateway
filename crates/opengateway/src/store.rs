@@ -81,6 +81,16 @@ pub(crate) struct LogRow {
     pub(crate) duration_ms: i64,
 }
 
+impl LogRow {
+    pub(crate) fn is_capability_negotiation(&self) -> bool {
+        self.reason == "capability"
+            || self
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("capability_rejected:"))
+    }
+}
+
 pub(super) const LOG_SELECT: &str = "
     l.id,
     l.ts,
@@ -574,7 +584,11 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(reason = 'limit'), 0),
-                    COALESCE(SUM(status >= 400 AND reason != 'limit'), 0)
+                    COALESCE(SUM(
+                        status >= 400
+                        AND reason NOT IN ('limit', 'capability')
+                        AND COALESCE(error, '') NOT LIKE 'capability_rejected:%'
+                    ), 0)
              FROM log WHERE ts >= ?1",
             [since],
             |row| {
@@ -594,7 +608,10 @@ impl Store {
                     COALESCE(SUM(COALESCE(cache_read, 0)), 0),
                     COALESCE(SUM(COALESCE(output, 0)), 0)
              FROM log
-             WHERE ts >= ?1 AND account_id IS NOT NULL AND reason != 'limit'
+             WHERE ts >= ?1
+               AND account_id IS NOT NULL
+               AND reason NOT IN ('limit', 'capability')
+               AND COALESCE(error, '') NOT LIKE 'capability_rejected:%'
              GROUP BY account_id",
         )?;
         let rows = stmt.query_map([since], |row| {
@@ -1288,6 +1305,72 @@ mod tests {
             1
         );
         assert_eq!(points.first().map(|p| p.input), Some(2));
+    }
+
+    #[test]
+    fn capability_negotiation_is_excluded_from_error_summaries_and_failed_points() {
+        let store = store();
+        let acct = account("devin-1");
+        store.insert_account(&acct).unwrap();
+        for row in [
+            LogRow {
+                ts: 10,
+                account_id: Some(acct.id.clone()),
+                account: Some("devin-1".to_owned()),
+                reason: "capability".to_owned(),
+                status: 400,
+                error: Some(
+                    "capability_rejected: beta_header:advanced-tool-use-2025-11-20".to_owned(),
+                ),
+                ..LogRow::default()
+            },
+            LogRow {
+                ts: 11,
+                account_id: Some(acct.id.clone()),
+                account: Some("devin-1".to_owned()),
+                reason: "new".to_owned(),
+                status: 400,
+                error: Some(
+                    "capability_rejected: beta_header:context-management-2025-06-27".to_owned(),
+                ),
+                ..LogRow::default()
+            },
+            LogRow {
+                ts: 12,
+                account_id: Some(acct.id),
+                account: Some("devin-1".to_owned()),
+                reason: "new".to_owned(),
+                status: 502,
+                error: Some("upstream failed".to_owned()),
+                ..LogRow::default()
+            },
+        ] {
+            store.insert_log(&row).unwrap();
+        }
+        let summary = store.log_summary(0).unwrap();
+        assert_eq!(summary.requests, 3);
+        assert_eq!(summary.limits, 0);
+        assert_eq!(summary.errors, 1);
+
+        let points = store.log_points(0).unwrap();
+        assert_eq!(
+            points
+                .iter()
+                .filter(|p| p.outcome == PointOutcome::Capability)
+                .count(),
+            2
+        );
+        assert_eq!(
+            points
+                .iter()
+                .filter(|p| p.outcome == PointOutcome::Error)
+                .count(),
+            1
+        );
+
+        let account_use = store.account_use_since(0).unwrap();
+        assert_eq!(account_use.len(), 1);
+        assert_eq!(account_use[0].requests, 1);
     }
 
     #[test]
