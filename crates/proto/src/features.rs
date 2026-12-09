@@ -63,6 +63,16 @@ impl Features {
         self.0.iter().copied()
     }
 
+    pub fn effort(&self) -> Option<Effort> {
+        self.iter().find_map(|feature| {
+            if let Feature::Effort(effort) = feature {
+                Some(effort)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn of(request: &Request) -> Self {
         let mut features = Self::default();
         if let Some(effort) = request.effort {

@@ -355,22 +355,84 @@ fn decodes_user_jwt_and_cli_model_configs() {
     let cfg_req = encode_get_cli_model_configs_request(&metadata());
     assert_ne!(cfg_req, [] as [u8; 0]);
 
+    let mut features = Vec::new();
+    push_varint(&mut features, 11, 1);
+    push_varint(&mut features, 15, 1);
     let mut info = Vec::new();
+    push_bytes(&mut info, 6, &features);
     push_varint(&mut info, 13, 128_000);
+    let mut val = Vec::new();
+    push_varint(&mut val, 1, 2);
+    push_string(&mut val, 2, "High");
+    let mut entry = Vec::new();
+    push_string(&mut entry, 1, "Reasoning Effort");
+    push_bytes(&mut entry, 2, &val);
+    let mut family = Vec::new();
+    push_string(&mut family, 1, "GPT-6.1 Sol");
+    push_bytes(&mut family, 2, &entry);
+    push_varint(&mut family, 3, 1);
     let mut cfg = Vec::new();
-    push_string(&mut cfg, 1, "SWE-1.7 Medium");
+    push_string(&mut cfg, 1, "GPT-6.1 Sol High");
     push_varint(&mut cfg, 5, 1);
     push_varint(&mut cfg, 18, 262_000);
-    push_string(&mut cfg, 22, "swe-1-7-medium");
+    push_string(&mut cfg, 22, "gpt-6-1-sol-high");
     push_bytes(&mut cfg, 23, &info);
+    push_bytes(&mut cfg, 30, &family);
+    let mut disabled = Vec::new();
+    push_varint(&mut disabled, 4, 1);
+    push_string(&mut disabled, 22, "old-model");
     let mut list = Vec::new();
     push_bytes(&mut list, 1, &cfg);
+    push_bytes(&mut list, 1, &disabled);
     let configs = decode_get_cli_model_configs_response(&list).unwrap();
-    assert_eq!(configs.len(), 1);
-    assert_eq!(configs[0].uid, "swe-1-7-medium");
+    assert_eq!(configs.len(), 2);
+    assert_eq!(configs[0].uid, "gpt-6-1-sol-high");
+    assert!(!configs[0].disabled);
     assert!(configs[0].supports_images);
+    assert!(configs[0].supports_thinking);
     assert_eq!(configs[0].context_window, Some(262_000));
     assert_eq!(configs[0].max_output_tokens, Some(128_000));
+    let fam = configs[0].family.as_ref().unwrap();
+    assert!(fam.is_default);
+    assert_eq!(fam.label, "GPT-6.1 Sol");
+    assert_eq!(fam.entries.len(), 1);
+    assert_eq!(fam.entries[0].key, "Reasoning Effort");
+    assert_eq!(fam.entries[0].name, "High");
+    assert_eq!(fam.entries[0].order, 2);
+    assert!(configs[1].disabled);
+}
+
+#[test]
+fn stream_decoder_keeps_canonical_model_and_signature_only_reasoning() {
+    let mut chunk = Vec::new();
+    push_string(&mut chunk, 1, "msg-1");
+    push_string(&mut chunk, 10, "sig-gemini");
+    push_string(&mut chunk, 21, "gemini");
+    push_string(&mut chunk, 23, "gemini-3-8-pro-high");
+    let mut chunk2 = Vec::new();
+    push_string(&mut chunk2, 3, "done");
+
+    let mut decoder = StreamDecoder::new("gemini-3.8-pro");
+    let mut collector = Collector::default();
+    for frame in [
+        Frame::Message(chunk),
+        Frame::Message(chunk2),
+        Frame::EndStream(None),
+    ] {
+        for event in decoder.push(frame).unwrap() {
+            collector.push(&event);
+        }
+    }
+    let response = collector.finish().unwrap();
+    assert_eq!(response.model, "gemini-3.8-pro");
+    assert!(matches!(
+        &response.output[0],
+        Item::Reasoning(Reasoning {
+            text,
+            origin: Origin::Devin { signature, signature_type },
+            ..
+        }) if text.is_empty() && signature == "sig-gemini" && signature_type.as_deref() == Some("gemini")
+    ));
 }
 
 #[test]
