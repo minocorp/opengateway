@@ -10,6 +10,7 @@ pub(crate) struct Point {
     pub(crate) account: Option<String>,
     pub(crate) limit: bool,
     pub(crate) failed: bool,
+    pub(crate) capability: bool,
     pub(crate) input: i64,
     pub(crate) cache_read: i64,
     pub(crate) cache_write: i64,
@@ -32,7 +33,11 @@ impl Store {
     fn points(&self, filter: &str, since: i64) -> Result<Vec<Point>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT ts, key, model, account, reason = 'limit',
-                    status >= 400 OR error IS NOT NULL,
+                    (status >= 400 OR error IS NOT NULL)
+                    AND reason != 'capability'
+                    AND COALESCE(error, '') NOT LIKE 'capability_rejected:%',
+                    reason = 'capability'
+                    OR COALESCE(error, '') LIKE 'capability_rejected:%',
                     COALESCE(input, 0), COALESCE(cache_read, 0), COALESCE(cache_write, 0),
                     COALESCE(output, 0), duration_ms
              FROM log WHERE {filter} ORDER BY id"
@@ -45,11 +50,12 @@ impl Store {
                 account: row.get(3)?,
                 limit: row.get(4)?,
                 failed: row.get(5)?,
-                input: row.get(6)?,
-                cache_read: row.get(7)?,
-                cache_write: row.get(8)?,
-                output: row.get(9)?,
-                duration_ms: row.get(10)?,
+                capability: row.get(6)?,
+                input: row.get(7)?,
+                cache_read: row.get(8)?,
+                cache_write: row.get(9)?,
+                output: row.get(10)?,
+                duration_ms: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

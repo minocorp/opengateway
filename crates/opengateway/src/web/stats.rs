@@ -119,6 +119,7 @@ impl Totals {
         match outcome(point) {
             "limit" => self.limits += 1,
             "error" => self.errors += 1,
+            _ if point.capability => {}
             _ => self.durations.push(point.duration_ms),
         }
         self.uncached += point.input;
@@ -336,6 +337,7 @@ mod tests {
             account: Some("a".to_owned()),
             limit: status.0,
             failed: status.1,
+            capability: false,
             input: tokens,
             cache_read: tokens,
             cache_write: 0,
