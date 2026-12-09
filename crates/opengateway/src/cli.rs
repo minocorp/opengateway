@@ -218,6 +218,7 @@ async fn obtain_secret(home: &Path, kind: Kind) -> anyhow::Result<Secret> {
     if ops::account::needs_paste(kind) {
         let label = match kind.method() {
             Method::SetupToken => "token from `claude setup-token`: ",
+            Method::Token => "session token: ",
             Method::Oauth
             | Method::Siwc
             | Method::Codex

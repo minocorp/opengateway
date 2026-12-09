@@ -60,6 +60,16 @@ pub(crate) fn pasted_secret(kind: Kind, value: String, now: i64) -> Secret {
             token: value,
             expires_at: Some(now + SETUP_TOKEN_LIFETIME),
         },
+        Method::Token if kind.provider() == Provider::Devin => Secret::Devin {
+            api_key: crate::provider::devin::normalize_api_key(&value),
+            user_jwt: String::new(),
+            expires_at: 0,
+            server_url: None,
+        },
+        Method::Token => Secret::Token {
+            token: value,
+            expires_at: None,
+        },
         Method::Oauth
         | Method::Siwc
         | Method::Codex
@@ -72,14 +82,18 @@ pub(crate) fn pasted_secret(kind: Kind, value: String, now: i64) -> Secret {
 pub(crate) fn needs_paste(kind: Kind) -> bool {
     matches!(
         kind.method(),
-        Method::SetupToken | Method::Plan | Method::Key
+        Method::SetupToken | Method::Token | Method::Plan | Method::Key
     )
 }
 
 pub(crate) fn default_name(accounts: &[Account], kind: Kind) -> String {
     let prefix = match kind.provider() {
         Provider::Custom => "custom".to_owned(),
-        Provider::Anthropic | Provider::OpenAi | Provider::Zai | Provider::Moonshot => {
+        Provider::Anthropic
+        | Provider::OpenAi
+        | Provider::Devin
+        | Provider::Zai
+        | Provider::Moonshot => {
             format!("{}-{}", kind.provider(), kind.method())
         }
     };

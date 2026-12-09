@@ -36,6 +36,12 @@ pub(crate) enum Secret {
     Key {
         key: String,
     },
+    Devin {
+        api_key: String,
+        user_jwt: String,
+        expires_at: i64,
+        server_url: Option<String>,
+    },
     Custom {
         url: String,
         api: String,
@@ -49,6 +55,7 @@ impl fmt::Debug for Secret {
             Self::Oauth { .. } => "Secret::Oauth(..)",
             Self::Token { .. } => "Secret::Token(..)",
             Self::Key { .. } => "Secret::Key(..)",
+            Self::Devin { .. } => "Secret::Devin(..)",
             Self::Custom { .. } => "Secret::Custom(..)",
         })
     }
@@ -60,6 +67,7 @@ impl Secret {
             Self::Oauth { access, .. } => access,
             Self::Token { token, .. } => token,
             Self::Key { key } => key,
+            Self::Devin { api_key, .. } => api_key,
             Self::Custom { key, .. } => key.as_deref().unwrap_or_default(),
         }
     }
@@ -67,13 +75,15 @@ impl Secret {
     pub(crate) fn account_id(&self) -> Option<&str> {
         match self {
             Self::Oauth { account_id, .. } => account_id.as_deref(),
-            Self::Token { .. } | Self::Key { .. } | Self::Custom { .. } => None,
+            Self::Token { .. } | Self::Key { .. } | Self::Devin { .. } | Self::Custom { .. } => {
+                None
+            }
         }
     }
 
     pub(crate) fn expires_at(&self) -> Option<i64> {
         match self {
-            Self::Oauth { expires_at, .. } => Some(*expires_at),
+            Self::Oauth { expires_at, .. } | Self::Devin { expires_at, .. } => Some(*expires_at),
             Self::Token { expires_at, .. } => *expires_at,
             Self::Key { .. } | Self::Custom { .. } => None,
         }

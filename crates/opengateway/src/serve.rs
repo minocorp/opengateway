@@ -471,8 +471,8 @@ async fn generate(
                 continue;
             }
         };
-        let upstream = forward::upstream_api(&account, api);
-        if path.ends_with("/count_tokens") && upstream != Api::Messages {
+        let upstream = forward::upstream_for(&account, api);
+        if path.ends_with("/count_tokens") && upstream != forward::Upstream::Api(Api::Messages) {
             let body = ErrorBody::new(
                 404,
                 ErrorKind::NotFound,

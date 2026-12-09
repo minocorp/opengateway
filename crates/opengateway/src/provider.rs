@@ -1,3 +1,4 @@
+pub(crate) mod devin;
 mod error;
 mod limit;
 mod login;
@@ -26,6 +27,7 @@ pub(crate) use usage::{Usage, Window, usage_from_headers};
 pub(crate) enum Provider {
     Anthropic,
     OpenAi,
+    Devin,
     Zai,
     Moonshot,
     Custom,
@@ -35,6 +37,7 @@ pub(crate) enum Provider {
 pub(crate) enum Method {
     Oauth,
     SetupToken,
+    Token,
     Siwc,
     Codex,
     Plan,
@@ -65,9 +68,10 @@ pub(crate) enum KindError {
 }
 
 impl Provider {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::OpenAi,
         Self::Anthropic,
+        Self::Devin,
         Self::Zai,
         Self::Moonshot,
         Self::Custom,
@@ -77,6 +81,7 @@ impl Provider {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
+            Self::Devin => "devin",
             Self::Zai => "zai",
             Self::Moonshot => "moonshot",
             Self::Custom => "custom",
@@ -87,6 +92,7 @@ impl Provider {
         match self {
             Self::Anthropic => &[Method::Oauth, Method::SetupToken, Method::Key],
             Self::OpenAi => &[Method::Siwc, Method::Codex, Method::Key],
+            Self::Devin => &[Method::Oauth, Method::Token],
             Self::Zai | Self::Moonshot => &[Method::Plan, Method::Key],
             Self::Custom => &[Method::Custom],
         }
@@ -98,6 +104,7 @@ impl Method {
         match self {
             Self::Oauth => "oauth",
             Self::SetupToken => "setup-token",
+            Self::Token => "token",
             Self::Siwc => "siwc",
             Self::Codex => "codex",
             Self::Plan => "plan",
@@ -137,6 +144,7 @@ impl FromStr for Method {
         [
             Self::Oauth,
             Self::SetupToken,
+            Self::Token,
             Self::Siwc,
             Self::Codex,
             Self::Plan,
@@ -171,6 +179,7 @@ impl Kind {
             Method::Key => Billing::Api,
             Method::Oauth
             | Method::SetupToken
+            | Method::Token
             | Method::Siwc
             | Method::Codex
             | Method::Plan
@@ -180,6 +189,7 @@ impl Kind {
 
     pub(crate) fn refreshes(self) -> bool {
         matches!(self.method, Method::Oauth | Method::Siwc | Method::Codex)
+            || self.provider == Provider::Devin
     }
 
     pub(crate) fn apis(self) -> &'static [Api] {
@@ -190,7 +200,7 @@ impl Kind {
             (Provider::Zai, Method::Plan) => &[Api::Messages, Api::Responses, Api::Chat],
             (Provider::Zai, _) => &[Api::Chat],
             (Provider::Moonshot, _) => &[Api::Messages, Api::Chat],
-            (Provider::Custom, _) => &[],
+            (Provider::Devin | Provider::Custom, _) => &[],
         }
     }
 
@@ -199,6 +209,7 @@ impl Kind {
             (Provider::Anthropic, _) => "https://api.anthropic.com",
             (Provider::OpenAi, Method::Codex) => "https://chatgpt.com/backend-api/codex",
             (Provider::OpenAi, _) => "https://api.openai.com/v1",
+            (Provider::Devin, _) => devin::DEFAULT_API_URL,
             (Provider::Zai, _) => "https://api.z.ai/api",
             (Provider::Moonshot, Method::Plan) => "https://api.kimi.ai/coding",
             (Provider::Moonshot, _) => "https://api.moonshot.ai",
@@ -223,6 +234,7 @@ impl Kind {
         match (self.provider, self.method) {
             (Provider::Anthropic, _) => Some("/v1/models?limit=1000"),
             (Provider::OpenAi, _) => Some("/models"),
+            (Provider::Devin, _) => Some(devin::CLI_MODEL_CONFIGS_PATH),
             (Provider::Moonshot | Provider::Custom, _) => Some("/v1/models"),
             (Provider::Zai, _) => None,
         }
@@ -248,6 +260,7 @@ impl Kind {
                     insert(headers, CHATGPT_ACCOUNT_ID, id);
                 }
             }
+            (Provider::Devin, _) => {}
             (Provider::Custom, _) if secret.is_empty() => {}
             (Provider::OpenAi | Provider::Zai | Provider::Moonshot | Provider::Custom, _) => {
                 insert(headers, AUTHORIZATION, &format!("Bearer {secret}"));

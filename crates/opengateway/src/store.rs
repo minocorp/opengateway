@@ -509,6 +509,13 @@ enum StoredSecret {
     Key {
         key: String,
     },
+    Devin {
+        api_key: String,
+        user_jwt: String,
+        expires_at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_url: Option<String>,
+    },
     Custom {
         url: String,
         api: String,
@@ -533,6 +540,17 @@ fn encode_secret(secret: &Secret) -> Result<String> {
         },
         Secret::Token { token, expires_at } => StoredSecret::Token { token, expires_at },
         Secret::Key { key } => StoredSecret::Key { key },
+        Secret::Devin {
+            api_key,
+            user_jwt,
+            expires_at,
+            server_url,
+        } => StoredSecret::Devin {
+            api_key,
+            user_jwt,
+            expires_at,
+            server_url,
+        },
         Secret::Custom { url, api, key } => StoredSecret::Custom { url, api, key },
     };
     Ok(serde_json::to_string(&stored)?)
@@ -555,6 +573,17 @@ fn decode_secret(text: &str) -> Result<Secret> {
         },
         StoredSecret::Token { token, expires_at } => Secret::Token { token, expires_at },
         StoredSecret::Key { key } => Secret::Key { key },
+        StoredSecret::Devin {
+            api_key,
+            user_jwt,
+            expires_at,
+            server_url,
+        } => Secret::Devin {
+            api_key,
+            user_jwt,
+            expires_at,
+            server_url,
+        },
         StoredSecret::Custom { url, api, key } => Secret::Custom { url, api, key },
     })
 }
@@ -676,6 +705,29 @@ mod tests {
         let loaded = store.account("a").unwrap().unwrap();
         assert_eq!(loaded.state, blocked);
         assert_eq!(loaded.secret, account("a").secret);
+    }
+
+    #[test]
+    fn devin_secret_round_trips_through_store() {
+        let store = store();
+        let devin = Account {
+            name: "devin-1".to_owned(),
+            kind: Kind::new(Provider::Devin, Method::Oauth).unwrap(),
+            secret: Secret::Devin {
+                api_key: "devin-session-token$abc".to_owned(),
+                user_jwt: "eyJ.jwt".to_owned(),
+                expires_at: 1_700_000_000,
+                server_url: Some("https://enterprise.example.com".to_owned()),
+            },
+            state: State::Active,
+            usage: None,
+            usage_at: None,
+            created_at: 2,
+        };
+        store.insert_account(&devin).unwrap();
+        let loaded = store.account("devin-1").unwrap().unwrap();
+        assert_eq!(loaded.kind, devin.kind);
+        assert_eq!(loaded.secret, devin.secret);
     }
 
     #[test]
