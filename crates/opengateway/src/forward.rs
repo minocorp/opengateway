@@ -255,7 +255,10 @@ fn adapt_target(
         Feature::MaxOutputTokens,
         Feature::User,
     ] {
-        if caps.support(feature) == Support::No {
+        if caps.support(feature) == Support::No
+            || (account.kind.provider() == Provider::OpenAi
+                && account.kind.method() == Method::Codex)
+        {
             unsupported.insert(feature);
         }
     }
@@ -329,6 +332,7 @@ fn prepare_devin(
         cache_key: target.session.map(str::to_owned),
         default_max_output: target.caps.max_output,
         force_stream: true,
+        hoist_instructions: false,
         max_tokens_field: MaxTokensField::MaxCompletionTokens,
     };
     let metadata = devin::metadata(api_key, Some(user_jwt.as_str()));
@@ -385,7 +389,8 @@ fn prepare_api(
         .caps
         .unsupported_feature(&inbound.peek.features)
         .is_some();
-    let needs_stream = account.kind.method() == Method::Siwc && !inbound.peek.stream;
+    let force_stream = matches!(account.kind.method(), Method::Siwc | Method::Codex);
+    let needs_stream = force_stream && !inbound.peek.stream;
     let needs_effort = target.effort_override.is_some() && inbound.peek.features.effort().is_none();
     let relay = upstream == inbound.api
         && !needs_stream
@@ -410,7 +415,9 @@ fn prepare_api(
         let options = EncodeOptions {
             cache_key: target.session.map(str::to_owned),
             default_max_output: target.caps.max_output,
-            force_stream: account.kind.method() == Method::Siwc,
+            force_stream,
+            hoist_instructions: account.kind.provider() == Provider::OpenAi
+                && account.kind.method() == Method::Codex,
             max_tokens_field: if account.kind.provider() == Provider::Zai {
                 MaxTokensField::MaxTokens
             } else {
@@ -1513,5 +1520,64 @@ mod tests {
             prepared.headers["anthropic-beta"],
             "claude-code-20250219,oauth-2025-04-20"
         );
+        assert_eq!(prepared.headers["x-app"], "cli");
+    }
+
+    #[test]
+    fn prepare_api_claude_code_to_openai_codex_hoists_instructions_and_sets_headers() {
+        let account = Account {
+            name: "codex-1".to_owned(),
+            kind: Kind::new(Provider::OpenAi, Method::Codex).unwrap(),
+            secret: Secret::Oauth {
+                access: "tok".to_owned(),
+                refresh: "ref".to_owned(),
+                expires_at: 9_999_999_999,
+                account_id: Some("acct-1".to_owned()),
+                client_id: None,
+            },
+            state: State::Active,
+            usage: None,
+            usage_at: None,
+            created_at: 0,
+        };
+        let caps = Capabilities::default();
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "gpt-6.1-sol",
+                "max_tokens": 4096,
+                "temperature": 0.5,
+                "system": [{"type": "text", "text": "Be concise."}],
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        );
+        let peek = proto::passthrough::peek(Api::Messages, &body).unwrap();
+        let headers = HeaderMap::new();
+        let inbound = Inbound {
+            api: Api::Messages,
+            path: "/v1/messages",
+            headers: &headers,
+            body: &body,
+            peek: &peek,
+        };
+        let target = Target {
+            account: &account,
+            caps: &caps,
+            model: "gpt-6.1-sol",
+            effort_override: None,
+            session: None,
+        };
+
+        let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
+        assert!(!prepared.relay);
+        assert_eq!(prepared.headers["originator"], "codex_cli_rs");
+        assert_eq!(prepared.headers["openai-beta"], "responses=experimental");
+        assert_eq!(prepared.headers["chatgpt-account-id"], "acct-1");
+        let sent: Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(sent["instructions"], "Be concise.");
+        assert_eq!(sent["stream"], true);
+        assert_eq!(sent["store"], false);
+        assert!(sent.get("max_output_tokens").is_none());
+        assert!(sent.get("temperature").is_none());
     }
 }
