@@ -200,6 +200,19 @@ pub(super) struct FormatIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ContextManagementIn {
+    #[serde(default)]
+    pub(super) edits: Vec<ContextEditIn>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ContextEditIn {
+    #[serde(rename = "type")]
+    pub(super) kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OutputConfigIn {
     pub(super) effort: Option<String>,
     pub(super) format: Option<FormatIn>,
