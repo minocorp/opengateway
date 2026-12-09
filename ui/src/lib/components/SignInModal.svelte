@@ -3,12 +3,12 @@
   import { api, ApiError } from "../api";
   import { copyText } from "../format";
   import { toast } from "../toast.svelte";
-  import type { LoginState } from "../types";
+  import type { LoginState, RetryLoginResponse } from "../types";
 
   interface Props {
     loginId: string | null;
     onClose: () => void;
-    onFinished: (name: string) => void;
+    onFinished: (result: { name: string; message: string | null; warn: boolean }) => void;
     onSwitchId: (nextId: string) => void;
   }
 
@@ -41,7 +41,7 @@
         if (res.phase === "done" && !notifiedDone) {
           notifiedDone = true;
           if (timer) clearInterval(timer);
-          onFinished(res.name);
+          onFinished({ name: res.name, message: res.message, warn: res.warn });
         } else if (res.phase === "failed") {
           if (timer) clearInterval(timer);
         }
@@ -66,12 +66,11 @@
     busy = true;
     error = null;
     try {
-      await api(`/logins/${encodeURIComponent(loginId)}/paste`, {
+      const next = await api<LoginState>(`/logins/${encodeURIComponent(loginId)}/paste`, {
         method: "POST",
         body: { value: paste.trim() },
       });
       paste = "";
-      const next = await api<LoginState>(`/logins/${encodeURIComponent(loginId)}`);
       flow = next;
     } catch (err) {
       error = err instanceof ApiError ? err.message : "Failed to submit code";
@@ -99,7 +98,7 @@
     busy = true;
     error = null;
     try {
-      const res = await api<{ login_id: string }>(`/logins/${encodeURIComponent(loginId)}/retry`, {
+      const res = await api<RetryLoginResponse>(`/logins/${encodeURIComponent(loginId)}/retry`, {
         method: "POST",
       });
       onSwitchId(res.login_id);
@@ -144,11 +143,8 @@
         {#if flow.phase === "done"}
           <div class="callout callout-ok">
             <strong>Signed in.</strong>
-            <span>{flow.message ?? "Credentials saved."}</span>
+            <span class:tone-warn={flow.warn}>{flow.message ?? "Credentials saved."}</span>
           </div>
-          {#if flow.warn}
-            <p class="field-hint tone-warn">{flow.message}</p>
-          {/if}
           <div class="modal-actions">
             <button type="button" class="btn btn-primary" onclick={onClose}>Done</button>
           </div>

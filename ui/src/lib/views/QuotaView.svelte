@@ -21,7 +21,7 @@
 
   const selectedProvider = $derived(router.route.params.get("provider") ?? "");
   const selectedWindow = $derived(router.route.params.get("window") ?? "");
-  const selectedRange = $derived(router.route.params.get("range") ?? "24h");
+  const selectedRange = $derived(router.route.params.get("range") ?? "");
 
   async function load() {
     const sp = new URLSearchParams();

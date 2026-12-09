@@ -93,6 +93,12 @@
     return list;
   });
 
+  function billingLabel(billing: string): string {
+    if (billing === "subscription") return "sub";
+    if (billing === "pay_as_you_go") return "API";
+    return billing;
+  }
+
   const readyCount = $derived(
     (data?.accounts ?? []).filter((a) => a.state.tone === "ok").length,
   );
@@ -191,7 +197,7 @@
               </td>
               <td class="truncate" title={`${acct.provider_title} — ${acct.kind}`}>
                 <span>{acct.provider_title}</span>
-                <span class="muted"> {acct.billing}</span>
+                <span class="muted"> {billingLabel(acct.billing)}</span>
               </td>
               <td class="truncate" title={acct.state.text}>
                 <span class="status-inline">
@@ -213,7 +219,7 @@
                       </span>
                     {/if}
                   </div>
-                {:else if acct.billing === "sub"}
+                {:else if acct.billing === "subscription"}
                   <span class="muted">Unread</span>
                 {:else}
                   <span class="muted">—</span>

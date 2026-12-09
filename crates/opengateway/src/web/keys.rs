@@ -46,6 +46,7 @@ struct KeySummary {
 #[derive(Deserialize)]
 pub(super) struct CreateRequest {
     name: String,
+    #[serde(default)]
     url: String,
 }
 
@@ -137,10 +138,18 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx, headers: HeaderMap) -
 pub(super) async fn create(
     State(web): State<Web>,
     ctx: Ctx,
+    headers: HeaderMap,
     Json(body): Json<CreateRequest>,
 ) -> Response {
     let name = body.name.trim().to_owned();
-    let url = body.url.trim().trim_end_matches('/').to_owned();
+    let raw_url = body.url.trim();
+    let url = if raw_url.is_empty() {
+        origin(&headers).unwrap_or_default()
+    } else {
+        raw_url.to_owned()
+    }
+    .trim_end_matches('/')
+    .to_owned();
     let taken: Vec<String> = match ops::with_store(&web.0.home, |store| store.keys()).await {
         Ok(keys) => keys.into_iter().map(|key| key.name).collect(),
         Err(error) => return failure(&error),

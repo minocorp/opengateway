@@ -2,10 +2,11 @@
   import { api, ApiError } from "../api";
 
   interface Props {
+    hasToken: boolean;
     onSignedIn: () => void;
   }
 
-  let { onSignedIn }: Props = $props();
+  let { hasToken, onSignedIn }: Props = $props();
 
   let token = $state("");
   let busy = $state(false);
@@ -33,7 +34,12 @@
     <div class="login-brand">OpenGateway</div>
     <h1 class="login-title">Sign in</h1>
     <p class="login-hint">
-      Paste the admin token printed by <code class="mono">opengateway admin token</code>.
+      {#if hasToken}
+        Paste the admin token printed by <code class="mono">opengateway admin token</code>.
+      {:else}
+        No admin token is configured yet. Create one on the server with
+        <code class="mono">opengateway admin token</code>, then paste it below.
+      {/if}
     </p>
 
     <label class="field">

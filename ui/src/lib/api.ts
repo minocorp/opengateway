@@ -57,9 +57,10 @@ export async function api<T>(
   }
   if (!response.ok) {
     const record = parsed as { error?: string; field?: string } | null;
+    const fallback = text.trim() || `request failed (${response.status})`;
     throw new ApiError(
       response.status,
-      record?.error ?? `request failed (${response.status})`,
+      record?.error ?? fallback,
       record?.field,
     );
   }

@@ -41,9 +41,21 @@
     return padT + plotH - (v / maxY) * plotH;
   }
 
-  function colorFor(index: number, isOther: boolean): string {
+  const accountPalette = $derived.by(() => {
+    const map = new Map<string, number>();
+    let next = 0;
+    for (const b of chart.bands) {
+      if (!b.is_other && !map.has(b.account)) {
+        map.set(b.account, next++);
+      }
+    }
+    return map;
+  });
+
+  function colorFor(account: string, isOther: boolean): string {
     if (isOther) return "var(--d-other)";
-    return PALETTE[index % PALETTE.length];
+    const idx = accountPalette.get(account) ?? 0;
+    return PALETTE[idx % PALETTE.length];
   }
 
   function bandPath(steps: [number, number, number, number][]): string {
@@ -98,7 +110,7 @@
     const ts = hoverTs;
     const rows: { account: string; value: number; color: string; hatched: boolean }[] = [];
     let total = 0;
-    chart.bands.forEach((b, idx) => {
+    chart.bands.forEach((b) => {
       const hit = b.steps.find(([x0, x1]) => ts >= x0 && ts <= x1);
       if (hit) {
         const val = Math.max(0, hit[3] - hit[2]);
@@ -106,7 +118,7 @@
         rows.push({
           account: b.account,
           value: val,
-          color: colorFor(idx, b.is_other),
+          color: colorFor(b.account, b.is_other),
           hatched: b.hatched,
         });
       }
@@ -137,13 +149,13 @@
           patternTransform="rotate(45 0 0)"
           patternUnits="userSpaceOnUse"
         >
-          <rect width="6" height="6" fill={colorFor(idx, b.is_other)} fill-opacity="0.10" />
+          <rect width="6" height="6" fill={colorFor(b.account, b.is_other)} fill-opacity="0.10" />
           <line
             x1="0"
             y1="0"
             x2="0"
             y2="6"
-            stroke={colorFor(idx, b.is_other)}
+            stroke={colorFor(b.account, b.is_other)}
             stroke-opacity="0.55"
             stroke-width="1.5"
           />
@@ -175,9 +187,9 @@
       {#if d}
         <path
           {d}
-          fill={b.hatched ? `url(#hatch-${idx})` : colorFor(idx, b.is_other)}
+          fill={b.hatched ? `url(#hatch-${idx})` : colorFor(b.account, b.is_other)}
           fill-opacity={b.hatched ? 1 : 0.24}
-          stroke={colorFor(idx, b.is_other)}
+          stroke={colorFor(b.account, b.is_other)}
           stroke-width="1"
           stroke-opacity="0.7"
         />
@@ -237,9 +249,9 @@
 </div>
 
 <div class="chart-legend">
-  {#each chart.bands as b, idx}
+  {#each chart.bands as b}
     <span class="legend-item">
-      <i style="background: {colorFor(idx, b.is_other)}"></i>
+      <i style="background: {colorFor(b.account, b.is_other)}"></i>
       {b.account}{b.hatched ? " (stale)" : ""}
     </span>
   {/each}

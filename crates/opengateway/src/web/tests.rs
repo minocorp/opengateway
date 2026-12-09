@@ -354,3 +354,146 @@ async fn keys_create_done_and_revoke_flow() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn keys_create_without_url_uses_request_origin() {
+    let home = temp_home();
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/admin/api/keys",
+        Some(&cookie),
+        Some(json!({ "name": "workstation" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let issued: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(issued["name"], "workstation");
+    assert!(body.contains("http://127.0.0.1:8787"));
+}
+
+#[tokio::test]
+async fn logs_filter_by_structured_params_and_outcome() {
+    let home = temp_home();
+    seed(&home);
+    let now = clock::now();
+    {
+        let store = Store::open(&crate::home::database(&home).unwrap()).unwrap();
+        store
+            .insert_log(&LogRow {
+                ts: now - 30,
+                key: Some("mobile".to_owned()),
+                session: None,
+                api: "responses".to_owned(),
+                model: "claude-opus-4-6:sub".to_owned(),
+                account: Some("claude-max-10".to_owned()),
+                reason: "limit".to_owned(),
+                status: 429,
+                error: None,
+                note: None,
+                input: None,
+                cache_read: None,
+                cache_write: None,
+                output: None,
+                duration_ms: 40,
+                ..LogRow::default()
+            })
+            .unwrap();
+        store
+            .insert_log(&LogRow {
+                ts: now - 10,
+                key: Some("laptop".to_owned()),
+                session: None,
+                api: "chat".to_owned(),
+                model: "gpt-5".to_owned(),
+                account: Some("claude-max-1".to_owned()),
+                reason: "upstream".to_owned(),
+                status: 502,
+                error: Some("bad gateway".to_owned()),
+                note: None,
+                input: None,
+                cache_read: None,
+                cache_write: None,
+                output: None,
+                duration_ms: 50,
+                ..LogRow::default()
+            })
+            .unwrap();
+    }
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/logs?account=claude-max-1",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let logs: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(logs["rows"].as_array().unwrap().len(), 2);
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/logs?model=claude-opus-4-6",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let logs: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(logs["rows"].as_array().unwrap().len(), 2);
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/logs?key=mobile&outcome=limit",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let logs: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(logs["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(logs["rows"][0]["account"], "claude-max-10");
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/logs?api=chat&outcome=error",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let logs: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(logs["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(logs["rows"][0]["model"], "gpt-5");
+}
+
+#[tokio::test]
+async fn account_rename_updates_name() {
+    let home = temp_home();
+    seed(&home);
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/admin/api/accounts/claude-max-1/rename",
+        Some(&cookie),
+        Some(json!({ "new_name": "work-claude" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let res: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(res["name"], "work-claude");
+    assert_eq!(res["warn"], false);
+}
