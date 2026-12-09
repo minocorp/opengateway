@@ -10,14 +10,15 @@ expression: harness.render()
    anthropic-api  pay as you go    │ r          refresh usage (asks the provider)   │
                                    │ l          sign in again                       │sets 15:12
  OpenAI  1/1 ready  0.8× left      │ e          rename                              │sets Wed 14:00
-   chatgpt-pro-1  ━━────────   18% │ d          remove                              │
-                                   │ ↑ k        move up                             │
- Custom  1/1 ready                 │ ↓ j        move down                           │
-   ollama         ready            │ pgup       page up                             │
+   chatgpt-pro-1  ━━────────   18% │ u          clear limits                        │
+                                   │ d          remove                              │
+ Custom  1/1 ready                 │ ↑ k        move up                             │
+   ollama         ready            │ ↓ j        move down                           │
+                                   │ pgup       page up                             │
                                    │ pgdn       page down                           │
                                    │ home g     first                               │
-                                   │ end G      last                                │
-                                   │ enter      actions for the selection           │s ago
+                                   │ end G      last                                │s ago
+                                   │ enter      actions for the selection           │
                                    │ →          open details                        │
                                    │ ←          close details                       │
                                    │ esc        clear the filter, close details     │
@@ -28,7 +29,6 @@ expression: harness.render()
                                    │ q ctrl-c   quit                                │
                                    │ 1 2 3 4    go to a screen                      │
                                    └────────────────────────────────────────────────┘
-                                                   │
                                                    │
                                                    │
  esc close

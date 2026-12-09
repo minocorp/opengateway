@@ -17,6 +17,7 @@ use crate::account::Secret;
 use crate::clock;
 use crate::display::{PROVIDERS, method_text, provider_title};
 use crate::format;
+use crate::id::{AccountId, Name};
 use crate::ops;
 use crate::provider::{Billing, Kind, Method, Provider, can_query_usage};
 
@@ -32,6 +33,7 @@ struct AccountsBody {
 
 #[derive(Serialize)]
 struct AccountSummary {
+    id: AccountId,
     name: String,
     provider: String,
     provider_title: &'static str,
@@ -98,6 +100,7 @@ pub(super) struct CreateRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum CreateResponse {
     Added {
+        id: AccountId,
         name: String,
         message: String,
         warn: bool,
@@ -123,12 +126,15 @@ struct ActionResult {
     message: String,
     warn: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<AccountId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
 }
 
 #[derive(Serialize)]
 struct AccountDetailBody {
     now: i64,
+    id: AccountId,
     name: String,
     provider: String,
     provider_title: &'static str,
@@ -198,10 +204,10 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx) -> Response {
         Err(error) => return failure(&error),
     };
 
-    let mut reqs_by_account: HashMap<String, i64> = HashMap::new();
+    let mut reqs_by_account: HashMap<AccountId, i64> = HashMap::new();
     for point in &points {
-        if let Some(name) = &point.account {
-            *reqs_by_account.entry(name.clone()).or_default() += 1;
+        if let Some(id) = &point.account_id {
+            *reqs_by_account.entry(id.clone()).or_default() += 1;
         }
     }
 
@@ -210,10 +216,11 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx) -> Response {
         for account in view::sorted(&accounts, provider, ctx.now) {
             let models_count = catalog
                 .models()
-                .filter(|(owner, _, _)| *owner == account.name)
+                .filter(|(owner, _, _)| *owner == &account.id)
                 .count();
             let (sign_in_mode, secret_lbl) = sign_in_info(account.kind);
             out.push(AccountSummary {
+                id: account.id.clone(),
                 name: account.name.clone(),
                 provider: provider.to_string(),
                 provider_title: provider_title(provider),
@@ -227,7 +234,7 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx) -> Response {
                     .usage_at
                     .is_some_and(|at| ctx.now - at > view::STALE_SECS),
                 requests_24h: reqs_by_account
-                    .get(&account.name)
+                    .get(&account.id)
                     .copied()
                     .unwrap_or_default(),
                 models_count,
@@ -305,18 +312,20 @@ pub(super) async fn create(State(web): State<Web>, Json(body): Json<CreateReques
     let Some(kind) = parse_kind(&body.provider, &body.method) else {
         return error_json(StatusCode::BAD_REQUEST, "unknown provider or method");
     };
-    let name = body.name.trim().to_owned();
     let taken: Vec<String> = match ops::account::list(&web.0.home).await {
         Ok(accounts) => accounts.into_iter().map(|account| account.name).collect(),
         Err(error) => return failure(&error),
     };
-    if let Err(error) = ops::name::check(&name, &taken) {
-        return field_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "name",
-            format!("Name: {error}"),
-        );
-    }
+    let name = match Name::parse_unique(body.name.trim(), &taken) {
+        Ok(name) => name,
+        Err(error) => {
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "name",
+                format!("Name: {error}"),
+            );
+        }
+    };
     let secret = if kind.provider() == Provider::Custom {
         let url = body.url.trim();
         if !Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
@@ -358,24 +367,28 @@ pub(super) async fn create(State(web): State<Web>, Json(body): Json<CreateReques
             ),
         };
     };
-    if let Err(error) = ops::account::add(&web.0.home, name.clone(), kind, secret).await {
-        return field_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "name",
-            format!("{error:#}"),
-        );
-    }
-    let (message, warn) = added_summary(&web, &name).await;
+    let account = match ops::account::add(&web.0.home, name, kind, secret).await {
+        Ok(account) => account,
+        Err(error) => {
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "name",
+                format!("{error:#}"),
+            );
+        }
+    };
+    let (message, warn) = added_summary(&web, &account.id, &account.name).await;
     Json(CreateResponse::Added {
-        name,
+        id: account.id,
+        name: account.name,
         message,
         warn,
     })
     .into_response()
 }
 
-pub(super) async fn added_summary(web: &Web, name: &str) -> (String, bool) {
-    match ops::model::refresh(&web.0.home, &web.0.http, Some(name)).await {
+pub(super) async fn added_summary(web: &Web, id: &AccountId, name: &str) -> (String, bool) {
+    match ops::model::refresh(&web.0.home, &web.0.http, Some(id)).await {
         Ok(report) => match report.into_iter().next().map(|refreshed| refreshed.result) {
             Some(Ok(count)) => (
                 format!(
@@ -397,22 +410,23 @@ pub(super) async fn added_summary(web: &Web, name: &str) -> (String, bool) {
     }
 }
 
-pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<String>) -> Response {
-    let Ok(account) = ops::account::find(&web.0.home, &name).await else {
+pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(id): Path<String>) -> Response {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
         return error_json(StatusCode::NOT_FOUND, "account not found");
     };
-    let wanted = name.clone();
-    let wanted_rows = name.clone();
+    let wanted_points = account.id.clone();
+    let wanted_rows = account.id.clone();
     let since = ctx.now - DAY;
     let loaded = ops::with_store(&web.0.home, move |store| {
         Ok((
             store.catalog()?,
-            store.log_points(since)?,
+            store.log_points_for_account(&wanted_points, since)?,
             store.log_for_account(&wanted_rows, RECENT_ROWS)?,
         ))
     })
     .await;
-    let (catalog, points, recent) = match loaded {
+    let (catalog, mine, recent) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => return failure(&error),
     };
@@ -423,10 +437,6 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<St
             .collect(),
         Err(error) => return failure(&error),
     };
-    let mine: Vec<_> = points
-        .into_iter()
-        .filter(|point| point.account.as_deref() == Some(wanted.as_str()))
-        .collect();
     let mut day = stats::total(&mine);
     let five_points: Vec<_> = mine
         .iter()
@@ -437,10 +447,7 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<St
 
     let mut sessions: Vec<SessionSummary> = Vec::new();
     let mut errors: Vec<ErrorSummary> = Vec::new();
-    for row in recent
-        .iter()
-        .filter(|row| row.account.as_deref() == Some(wanted.as_str()))
-    {
+    for row in &recent {
         if let Some(session) = &row.session
             && sessions.len() < 8
             && row.ts >= ctx.now - DAY
@@ -466,7 +473,7 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<St
     }
     let mut models: Vec<String> = catalog
         .models()
-        .filter(|(owner, _, _)| *owner == wanted)
+        .filter(|(owner, _, _)| *owner == &account.id)
         .map(|(_, model, _)| model.to_owned())
         .collect();
     models.sort();
@@ -502,6 +509,7 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<St
         sessions,
         errors,
         models,
+        id: account.id,
         name: account.name,
     })
     .into_response()
@@ -509,15 +517,25 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<St
 
 pub(super) async fn sign_in_again(
     State(web): State<Web>,
-    Path(name): Path<String>,
+    Path(id): Path<String>,
     Json(body): Json<SecretRequest>,
 ) -> Response {
-    let Ok(account) = ops::account::find(&web.0.home, &name).await else {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
         return error_json(StatusCode::NOT_FOUND, "account not found");
     };
     let (mode, label) = sign_in_info(account.kind);
     match mode {
-        "flow" => match login::start(&web, account.kind, Target::Again(name)).await {
+        "flow" => match login::start(
+            &web,
+            account.kind,
+            Target::Again {
+                id: account.id,
+                name: account.name,
+            },
+        )
+        .await
+        {
             Ok(login_id) => Json(CreateResponse::Login { login_id }).into_response(),
             Err(error) => error_json(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -534,11 +552,12 @@ pub(super) async fn sign_in_again(
                 );
             }
             let secret = ops::account::pasted_secret(account.kind, value.to_owned(), clock::now());
-            match ops::account::relogin(&web.0.home, &name, secret).await {
+            match ops::account::relogin(&web.0.home, &account.id, secret).await {
                 Ok(()) => Json(ActionResult {
-                    message: format!("Updated credentials for {name}."),
+                    message: format!("Updated credentials for {}.", account.name),
                     warn: false,
-                    name: Some(name),
+                    id: Some(account.id),
+                    name: Some(account.name),
                 })
                 .into_response(),
                 Err(error) => error_json(StatusCode::UNPROCESSABLE_ENTITY, format!("{error:#}")),
@@ -551,12 +570,17 @@ pub(super) async fn sign_in_again(
     }
 }
 
-pub(super) async fn refresh_usage(State(web): State<Web>, Path(name): Path<String>) -> Response {
-    match ops::account::refresh_usage(&web.0.home, &web.0.http, &name).await {
+pub(super) async fn refresh_usage(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    match ops::account::refresh_usage(&web.0.home, &web.0.http, &account.id).await {
         Ok(()) => Json(ActionResult {
             message: "Usage refreshed.".to_owned(),
             warn: false,
-            name: Some(name),
+            id: Some(account.id),
+            name: Some(account.name),
         })
         .into_response(),
         Err(error) => error_json(
@@ -568,9 +592,13 @@ pub(super) async fn refresh_usage(State(web): State<Web>, Path(name): Path<Strin
 
 pub(super) async fn refresh_account_models(
     State(web): State<Web>,
-    Path(name): Path<String>,
+    Path(id): Path<String>,
 ) -> Response {
-    match ops::model::refresh(&web.0.home, &web.0.http, Some(&name)).await {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    match ops::model::refresh(&web.0.home, &web.0.http, Some(&account.id)).await {
         Ok(report) => match report.into_iter().next().map(|refreshed| refreshed.result) {
             Some(Ok(count)) => Json(ActionResult {
                 message: format!(
@@ -578,14 +606,15 @@ pub(super) async fn refresh_account_models(
                     format::noun(i64::try_from(count).unwrap_or(i64::MAX), "model", "models")
                 ),
                 warn: false,
-                name: Some(name),
+                id: Some(account.id),
+                name: Some(account.name),
             })
             .into_response(),
             Some(Err(error)) => error_json(
                 StatusCode::BAD_GATEWAY,
                 format!("Model list failed: {error}"),
             ),
-            None => error_json(StatusCode::NOT_FOUND, format!("No account named {name}.")),
+            None => error_json(StatusCode::NOT_FOUND, "account not found"),
         },
         Err(error) => error_json(
             StatusCode::BAD_GATEWAY,
@@ -596,23 +625,47 @@ pub(super) async fn refresh_account_models(
 
 pub(super) async fn rename(
     State(web): State<Web>,
-    Path(name): Path<String>,
+    Path(id): Path<String>,
     Json(body): Json<RenameRequest>,
 ) -> Response {
-    let new_name = body.new_name.trim();
-    if new_name == name {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    let raw = body.new_name.trim();
+    if raw == account.name {
         return Json(ActionResult {
             message: "Name unchanged.".to_owned(),
             warn: false,
-            name: Some(name),
+            id: Some(account.id),
+            name: Some(account.name),
         })
         .into_response();
     }
-    match ops::account::rename(&web.0.home, &name, new_name).await {
+    let taken: Vec<String> = match ops::account::list(&web.0.home).await {
+        Ok(accounts) => accounts
+            .into_iter()
+            .filter(|other| other.id != account.id)
+            .map(|other| other.name)
+            .collect(),
+        Err(error) => return failure(&error),
+    };
+    let parsed = match Name::parse_unique(raw, &taken) {
+        Ok(name) => name,
+        Err(error) => {
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "new_name",
+                format!("{error}"),
+            );
+        }
+    };
+    match ops::account::rename(&web.0.home, &account.id, &parsed).await {
         Ok(()) => Json(ActionResult {
-            message: format!("Renamed {name} to {new_name}."),
+            message: format!("Renamed {} to {parsed}.", account.name),
             warn: false,
-            name: Some(new_name.to_owned()),
+            id: Some(account.id),
+            name: Some(parsed.into_inner()),
         })
         .into_response(),
         Err(error) => field_error(
@@ -623,11 +676,40 @@ pub(super) async fn rename(
     }
 }
 
-pub(super) async fn remove(State(web): State<Web>, Path(name): Path<String>) -> Response {
-    match ops::account::remove(&web.0.home, &name).await {
-        Ok(()) => Json(ActionResult {
-            message: format!("Removed {name}."),
+pub(super) async fn unblock(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    match ops::account::unblock(&web.0.home, &account.id).await {
+        Ok(true) => Json(ActionResult {
+            message: format!("Cleared limits for {}.", account.name),
             warn: false,
+            id: Some(account.id),
+            name: Some(account.name),
+        })
+        .into_response(),
+        Ok(false) => Json(ActionResult {
+            message: format!("{} has no active limits.", account.name),
+            warn: false,
+            id: Some(account.id),
+            name: Some(account.name),
+        })
+        .into_response(),
+        Err(error) => failure(&error),
+    }
+}
+
+pub(super) async fn remove(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    match ops::account::remove(&web.0.home, &account.id).await {
+        Ok(()) => Json(ActionResult {
+            message: format!("Removed {}.", account.name),
+            warn: false,
+            id: None,
             name: None,
         })
         .into_response(),

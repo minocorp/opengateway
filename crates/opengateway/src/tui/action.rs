@@ -4,6 +4,7 @@ use super::keymap::Context;
 use super::modal::{Help, Modal};
 use super::view::View;
 use crate::account::Secret;
+use crate::id::{AccountId, KeyId, Name};
 use crate::ops::snapshot::Snapshot;
 use crate::provider::Kind;
 
@@ -30,6 +31,7 @@ pub(crate) enum Command {
     RefreshModels,
     Relogin,
     Rename,
+    Unblock,
     Remove,
     Copy,
     CopySettings,
@@ -39,15 +41,44 @@ pub(crate) enum Command {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Effect {
-    StartLogin { kind: Kind },
-    AddAccount { kind: Kind, secret: Secret },
-    Relogin { name: String, secret: Secret },
-    Rename { old: String, new: String },
-    Remove(String),
-    RefreshUsage(String),
+    StartLogin {
+        kind: Kind,
+    },
+    AddAccount {
+        kind: Kind,
+        secret: Secret,
+    },
+    Relogin {
+        id: AccountId,
+        name: String,
+        secret: Secret,
+    },
+    Rename {
+        id: AccountId,
+        old: String,
+        new: Name,
+    },
+    Unblock {
+        id: AccountId,
+        name: String,
+    },
+    Remove {
+        id: AccountId,
+        name: String,
+    },
+    RefreshUsage {
+        id: AccountId,
+        name: String,
+    },
     RefreshModels,
-    CreateKey { name: String, base_url: String },
-    Revoke(String),
+    CreateKey {
+        name: Name,
+        base_url: String,
+    },
+    Revoke {
+        id: KeyId,
+        name: String,
+    },
     Copy(String),
 }
 
@@ -57,7 +88,7 @@ pub(crate) enum Action {
     LoadFailed(String),
     Job(Box<JobDone>),
     Paste(String),
-    Reply(Reply),
+    Reply(Box<Reply>),
     Tick,
 }
 
@@ -85,7 +116,7 @@ pub(crate) fn update(app: &mut App, action: Action) {
         Action::Paste(text) => app.paste(&text),
         Action::Job(done) => finish(app, *done),
         Action::Command(command) => command_of(app, command),
-        Action::Reply(reply) => apply(app, reply),
+        Action::Reply(reply) => apply(app, *reply),
     }
     app.sync_views();
 }
@@ -130,6 +161,7 @@ fn command_of(app: &mut App, command: Command) {
             | Command::RefreshModels
             | Command::Relogin
             | Command::Rename
+            | Command::Unblock
             | Command::Remove
             | Command::Copy
             | Command::CopySettings
@@ -176,7 +208,7 @@ fn run(app: &mut App, effect: Effect) {
             app.copy(text);
             return;
         }
-        Effect::RefreshUsage(name) => {
+        Effect::RefreshUsage { name, .. } => {
             app.set_status(Tone::Info, format!("Refreshing usage for {name}…"));
         }
         Effect::RefreshModels => app.set_status(Tone::Info, "Refreshing model lists…"),
@@ -184,9 +216,10 @@ fn run(app: &mut App, effect: Effect) {
         | Effect::AddAccount { .. }
         | Effect::Relogin { .. }
         | Effect::Rename { .. }
-        | Effect::Remove(_)
+        | Effect::Unblock { .. }
+        | Effect::Remove { .. }
         | Effect::CreateKey { .. }
-        | Effect::Revoke(_) => {}
+        | Effect::Revoke { .. } => {}
     }
     if let Started::Login(handle) = app.jobs.start(effect)
         && let Some(Modal::AddAccount(wizard)) = app.modals.last_mut()
@@ -222,6 +255,9 @@ fn generic(done: JobDone) -> Reply {
         Ok(Output::Renamed { old, new }) => {
             Reply::Toast(Tone::Info, format!("Renamed {old} to {new}"))
         }
+        Ok(Output::Unblocked(name)) => {
+            Reply::Toast(Tone::Info, format!("Cleared limits for {name}"))
+        }
         Ok(Output::Removed(name)) => Reply::Toast(Tone::Info, format!("Removed {name}")),
         Ok(Output::UsageRefreshed(name)) => {
             Reply::Toast(Tone::Info, format!("Updated usage for {name}"))
@@ -234,7 +270,7 @@ fn generic(done: JobDone) -> Reply {
             ),
         },
         Ok(Output::Revoked(name)) => Reply::Toast(Tone::Info, format!("Revoked {name}")),
-        Ok(Output::Saved { name, models }) => match models {
+        Ok(Output::Saved { name, models, .. }) => match models {
             Models::Count(count) => {
                 Reply::Toast(Tone::Info, format!("Added {name}, {count} models"))
             }

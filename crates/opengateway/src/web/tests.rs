@@ -11,8 +11,9 @@ use super::router;
 use crate::account::{Account, Secret, State as AccountState};
 use crate::catalog::Capabilities;
 use crate::clock;
+use crate::id::{AccountId, KeyId, Name};
 use crate::ops;
-use crate::provider::{Kind, Method as AuthMethod, Provider, Usage, Window};
+use crate::provider::{Kind, Method as AuthMethod, Provider, Scope, Usage, Window};
 use crate::store::{LogRow, Store};
 
 fn temp_home() -> PathBuf {
@@ -82,10 +83,13 @@ async fn sign_in(app: &Router, home: &Path) -> String {
     set_cookie.split(';').next().unwrap().to_owned()
 }
 
-fn seed(home: &Path) {
+fn seed(home: &Path) -> (AccountId, KeyId) {
     let mut store = Store::open(&crate::home::database(home).unwrap()).unwrap();
     let now = clock::now();
+    let account_id = AccountId::generate().unwrap();
+    let key_id = KeyId::generate().unwrap();
     let account = Account {
+        id: account_id.clone(),
         name: "claude-max-1".to_owned(),
         kind: Kind::new(Provider::Anthropic, AuthMethod::Oauth).unwrap(),
         secret: Secret::Oauth {
@@ -96,14 +100,23 @@ fn seed(home: &Path) {
             client_id: None,
         },
         state: AccountState::Active,
+        blocks: Vec::new(),
         usage: None,
         usage_at: None,
         created_at: now - 7200,
     };
     store.insert_account(&account).unwrap();
     store
+        .insert_key(
+            &key_id,
+            &Name::parse("macbook").unwrap(),
+            "hash-mac",
+            now - 3600,
+        )
+        .unwrap();
+    store
         .set_usage(
-            "claude-max-1",
+            &account_id,
             &Usage {
                 windows: vec![
                     Window {
@@ -123,7 +136,7 @@ fn seed(home: &Path) {
         .unwrap();
     store
         .replace_catalog(
-            "claude-max-1",
+            &account_id,
             &[("claude-opus-4-6".to_owned(), Capabilities::default())],
             now,
         )
@@ -131,10 +144,12 @@ fn seed(home: &Path) {
     store
         .insert_log(&LogRow {
             ts: now - 120,
+            key_id: Some(key_id.clone()),
             key: Some("macbook".to_owned()),
             session: Some("sess-abc12345".to_owned()),
             api: "messages".to_owned(),
             model: "claude-opus-4-6".to_owned(),
+            account_id: Some(account_id.clone()),
             account: Some("claude-max-1".to_owned()),
             reason: "new".to_owned(),
             status: 200,
@@ -148,6 +163,7 @@ fn seed(home: &Path) {
             ..LogRow::default()
         })
         .unwrap();
+    (account_id, key_id)
 }
 
 #[tokio::test]
@@ -208,7 +224,7 @@ async fn cross_origin_mutations_are_refused() {
 #[tokio::test]
 async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
     let home = temp_home();
-    seed(&home);
+    let (account_id, _) = seed(&home);
     let router = app(&home);
     let cookie = sign_in(&router, &home).await;
 
@@ -238,6 +254,7 @@ async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
     let quota: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(quota["selected_provider"], "anthropic");
     assert_eq!(quota["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(quota["accounts"][0]["id"], account_id.as_str());
 
     let (status, _, body) = send(
         &router,
@@ -264,6 +281,7 @@ async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
     let logs: Value = serde_json::from_str(&body).unwrap();
     let row_id = logs["rows"][0]["id"].as_i64().unwrap();
     assert_eq!(logs["rows"][0]["model"], "claude-opus-4-6");
+    assert_eq!(logs["rows"][0]["account_id"], account_id.as_str());
 
     let (status, _, body) = send(
         &router,
@@ -300,11 +318,15 @@ async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
     assert_eq!(status, StatusCode::OK);
     let models: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(models["rows"][0]["next_auto"]["target"], "claude-max-1");
+    assert_eq!(
+        models["rows"][0]["next_auto"]["target_id"],
+        account_id.as_str()
+    );
 
     let (status, _, body) = send(
         &router,
         Method::GET,
-        "/admin/api/accounts/claude-max-1",
+        &format!("/admin/api/accounts/{account_id}"),
         Some(&cookie),
         None,
     )
@@ -331,7 +353,9 @@ async fn keys_create_done_and_revoke_flow() {
     assert_eq!(status, StatusCode::OK);
     let issued: Value = serde_json::from_str(&body).unwrap();
     let id = issued["id"].as_str().unwrap();
+    let key_id = issued["key_id"].as_str().unwrap();
     assert!(issued["key"].as_str().unwrap().starts_with("og_"));
+    assert!(key_id.starts_with("key_"));
     assert_ne!(issued["snippets"].as_array().unwrap().len(), 0);
 
     let (status, _, _) = send(
@@ -347,7 +371,7 @@ async fn keys_create_done_and_revoke_flow() {
     let (status, _, _) = send(
         &router,
         Method::DELETE,
-        "/admin/api/keys/laptop",
+        &format!("/admin/api/keys/{key_id}"),
         Some(&cookie),
         None,
     )
@@ -378,7 +402,7 @@ async fn keys_create_without_url_uses_request_origin() {
 #[tokio::test]
 async fn logs_filter_by_structured_params_and_outcome() {
     let home = temp_home();
-    seed(&home);
+    let (account_id, _) = seed(&home);
     let now = clock::now();
     {
         let store = Store::open(&crate::home::database(&home).unwrap()).unwrap();
@@ -409,6 +433,7 @@ async fn logs_filter_by_structured_params_and_outcome() {
                 session: None,
                 api: "chat".to_owned(),
                 model: "gpt-5".to_owned(),
+                account_id: Some(account_id.clone()),
                 account: Some("claude-max-1".to_owned()),
                 reason: "upstream".to_owned(),
                 status: 502,
@@ -429,7 +454,7 @@ async fn logs_filter_by_structured_params_and_outcome() {
     let (status, _, body) = send(
         &router,
         Method::GET,
-        "/admin/api/logs?account=claude-max-1",
+        &format!("/admin/api/logs?account_id={account_id}"),
         Some(&cookie),
         None,
     )
@@ -478,22 +503,101 @@ async fn logs_filter_by_structured_params_and_outcome() {
 }
 
 #[tokio::test]
-async fn account_rename_updates_name() {
+async fn account_rename_preserves_id_and_historical_stats() {
     let home = temp_home();
-    seed(&home);
+    let (account_id, _) = seed(&home);
     let router = app(&home);
     let cookie = sign_in(&router, &home).await;
 
     let (status, _, body) = send(
         &router,
         Method::POST,
-        "/admin/api/accounts/claude-max-1/rename",
+        &format!("/admin/api/accounts/{account_id}/rename"),
         Some(&cookie),
-        Some(json!({ "new_name": "work-claude" })),
+        Some(json!({ "new_name": "methods" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let res: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(res["name"], "work-claude");
+    assert_eq!(res["id"], account_id.as_str());
+    assert_eq!(res["name"], "methods");
     assert_eq!(res["warn"], false);
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        &format!("/admin/api/accounts/{account_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["name"], "methods");
+    assert_eq!(detail["stats"]["requests_24h"], 1);
+
+    let (status, _, _) = send(
+        &router,
+        Method::GET,
+        "/admin/api/accounts/methods",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn account_unblock_clears_untimed_limit() {
+    let home = temp_home();
+    let (account_id, _) = seed(&home);
+    {
+        let store = Store::open(&crate::home::database(&home).unwrap()).unwrap();
+        store
+            .set_block(
+                &account_id,
+                &Scope::Account,
+                None,
+                Some("quota exhausted"),
+                clock::now(),
+            )
+            .unwrap();
+    }
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        &format!("/admin/api/accounts/{account_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["state"]["can_unblock"], true);
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        &format!("/admin/api/accounts/{account_id}/unblock"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        &format!("/admin/api/accounts/{account_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["state"]["can_unblock"], false);
+    assert_eq!(detail["state"]["tone"], "ok");
 }
