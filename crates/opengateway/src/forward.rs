@@ -147,7 +147,7 @@ pub(crate) async fn forward(
         return Outcome::Done(response);
     }
     if let Some(usage) = usage_from_headers(kind, &headers) {
-        app.record_usage(&target.account.name, usage);
+        app.record_usage(&target.account.id, usage);
     }
     trace.row.status = status.as_u16();
     let client_stream = inbound.peek.stream;
@@ -209,7 +209,7 @@ fn prepare(
     rewrites: &Rewrites,
 ) -> Result<Prepared, Rejection> {
     let account = target.account;
-    let rule = rewrites.resolve(account.kind.provider(), &account.name);
+    let rule = rewrites.resolve(account.kind.provider(), &account.id, &account.name);
     let upstream = upstream_for(account, inbound.api);
     match upstream {
         Upstream::Devin => prepare_devin(inbound, target, &rule),
@@ -781,7 +781,9 @@ impl Finisher {
             if let Some(limit) =
                 limit_signal(self.account.kind, 200, &HeaderMap::new(), Some(error))
             {
-                self.app.record_limit(&self.account.name, &limit);
+                let reason = describe_limit(&self.account.name, &limit);
+                self.app
+                    .record_limit_async(self.account.id.clone(), limit, Some(reason));
                 row.reason = format!("{} (limit mid-stream)", row.reason);
             }
         }
@@ -1309,17 +1311,18 @@ pub(crate) fn describe_limit(account: &str, limit: &Limit) -> String {
     }
 }
 
-pub(crate) fn describe_state(account: &Account) -> Option<String> {
+pub(crate) fn describe_state(account: &Account, now: i64) -> Option<String> {
     match &account.state {
-        State::Active => None,
-        State::Blocked { scope, reset_at } => Some(describe_limit(
-            &account.name,
-            &Limit {
-                scope: scope.clone(),
-                reset_at: Some(*reset_at),
-            },
-        )),
         State::Inactive { reason } => Some(format!("{} inactive: {reason}", account.name)),
+        State::Active => account.primary_block(now).map(|block| {
+            describe_limit(
+                &account.name,
+                &Limit {
+                    scope: block.scope.clone(),
+                    reset_at: block.reset_at,
+                },
+            )
+        }),
     }
 }
 
@@ -1327,11 +1330,13 @@ pub(crate) fn describe_state(account: &Account) -> Option<String> {
 mod tests {
     use super::*;
     use crate::catalog::{Lane, Route};
+    use crate::id::AccountId;
     use crate::provider::Kind;
 
     #[test]
     fn prepare_devin_strips_claude_code_identity_and_adapts_features() {
         let account = Account {
+            id: AccountId::from_stored("acc_devin".to_owned()),
             name: "devin-1".to_owned(),
             kind: Kind::new(Provider::Devin, Method::Token).unwrap(),
             secret: Secret::Devin {
@@ -1341,6 +1346,7 @@ mod tests {
                 server_url: Some("http://127.0.0.1:9999".to_owned()),
             },
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at: 0,
@@ -1413,12 +1419,14 @@ mod tests {
     #[test]
     fn prepare_api_sanitizes_headers_on_cross_provider_same_api_relay() {
         let account = Account {
+            id: AccountId::from_stored("acc_zai".to_owned()),
             name: "zai-1".to_owned(),
             kind: Kind::new(Provider::Zai, Method::Plan).unwrap(),
             secret: Secret::Key {
                 key: "sk-zai".to_owned(),
             },
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at: 0,
@@ -1465,6 +1473,7 @@ mod tests {
     #[test]
     fn prepare_api_codex_to_anthropic_oauth_wraps_custom_tools_and_adds_identity() {
         let account = Account {
+            id: AccountId::from_stored("acc_claude".to_owned()),
             name: "claude-sub".to_owned(),
             kind: Kind::new(Provider::Anthropic, Method::Oauth).unwrap(),
             secret: Secret::Token {
@@ -1472,6 +1481,7 @@ mod tests {
                 expires_at: None,
             },
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at: 0,
@@ -1526,6 +1536,7 @@ mod tests {
     #[test]
     fn prepare_api_claude_code_to_openai_codex_hoists_instructions_and_sets_headers() {
         let account = Account {
+            id: AccountId::from_stored("acc_codex".to_owned()),
             name: "codex-1".to_owned(),
             kind: Kind::new(Provider::OpenAi, Method::Codex).unwrap(),
             secret: Secret::Oauth {
@@ -1536,6 +1547,7 @@ mod tests {
                 client_id: None,
             },
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at: 0,

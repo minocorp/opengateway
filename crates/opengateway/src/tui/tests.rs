@@ -11,9 +11,10 @@ use unicode_width::UnicodeWidthStr as _;
 use super::action::{Action, Command, Effect};
 use super::flow::add_account::AddAccount;
 use super::*;
-use crate::account::{Account, Secret, State};
+use crate::account::{Account, Block, Secret, State};
 use crate::catalog::view::ModelView;
 use crate::catalog::{Capabilities, Catalog};
+use crate::id::{AccountId, KeyId};
 use crate::ops::key;
 use crate::ops::snapshot::{KeyInfo, ModelInfo, Snapshot};
 use crate::provider::{Kind, Method, Prompt, Provider, Scope, Usage, Window};
@@ -22,12 +23,22 @@ use view::View;
 
 const NOW: i64 = 1_763_301_600;
 
+fn acct_id(name: &str) -> AccountId {
+    AccountId::from_stored(format!("acc_{name}"))
+}
+
+fn key_id(name: &str) -> KeyId {
+    KeyId::from_stored(format!("key_{name}"))
+}
+
 fn account(name: &str, provider: Provider, method: Method, created: i64) -> Account {
     Account {
+        id: acct_id(name),
         name: name.to_owned(),
         kind: Kind::new(provider, method).unwrap(),
         secret: Secret::Key { key: String::new() },
         state: State::Active,
+        blocks: Vec::new(),
         usage: None,
         usage_at: None,
         created_at: created,
@@ -73,10 +84,12 @@ fn healthy_accounts() -> Vec<Account> {
 
 fn problem_accounts() -> Vec<Account> {
     let mut accounts = healthy_accounts();
-    accounts[1].state = State::Blocked {
+    accounts[1].blocks.push(Block {
         scope: Scope::Account,
-        reset_at: NOW + 2460,
-    };
+        reset_at: Some(NOW + 2460),
+        reason: None,
+        created_at: NOW,
+    });
     accounts.push(account("chatgpt-pro-2", Provider::OpenAi, Method::Codex, 6));
     accounts[5].state = State::Inactive {
         reason: "refresh failed 2025-11-16 14:02 UTC".to_owned(),
@@ -104,7 +117,7 @@ fn catalog(accounts: &[Account]) -> Catalog {
                 fast: (account.name == "anthropic-api").then_some(false),
                 ..Capabilities::default()
             };
-            catalog.insert(&account.name, model, caps);
+            catalog.insert(&account.id, model, caps);
         }
     }
     catalog
@@ -114,10 +127,12 @@ fn log_row(id: i64, ago: i64, account: &str, status: u16, reason: &str) -> LogRo
     LogRow {
         id,
         ts: NOW - ago,
+        key_id: Some(key_id("macbook")),
         key: Some("macbook".to_owned()),
         session: Some("3f2a91c0aa".to_owned()),
         api: "messages".to_owned(),
         model: "claude-opus-5-5".to_owned(),
+        account_id: Some(acct_id(account)),
         account: Some(account.to_owned()),
         reason: reason.to_owned(),
         status,
@@ -163,16 +178,19 @@ fn snapshot(accounts: Vec<Account>) -> Snapshot {
         catalog,
         keys: vec![
             KeyInfo {
+                id: key_id("macbook"),
                 name: "macbook".to_owned(),
                 created_at: NOW - 5 * 86_400,
                 last_used: Some(NOW - 12),
             },
             KeyInfo {
+                id: key_id("desktop"),
                 name: "desktop".to_owned(),
                 created_at: NOW - 9 * 86_400,
                 last_used: Some(NOW - 2 * 86_400),
             },
             KeyInfo {
+                id: key_id("t3code"),
                 name: "t3code".to_owned(),
                 created_at: NOW - 86_400,
                 last_used: None,
@@ -185,7 +203,7 @@ fn snapshot(accounts: Vec<Account>) -> Snapshot {
             errors: 1,
         },
         five_hours: vec![AccountUse {
-            account: "claude-max-1".to_owned(),
+            account_id: acct_id("claude-max-1"),
             requests: 1204,
             input: 4_200_000,
             cached: 3_906_000,
@@ -436,10 +454,12 @@ fn models_narrow_detail() {
 fn models_every_account_limited() {
     let mut accounts = healthy_accounts();
     for (index, delay) in [(0, 3000), (1, 3600), (2, 4200)] {
-        accounts[index].state = State::Blocked {
+        accounts[index].blocks.push(Block {
             scope: Scope::Account,
-            reset_at: NOW + delay,
-        };
+            reset_at: Some(NOW + delay),
+            reason: None,
+            created_at: NOW,
+        });
     }
     insta::assert_snapshot!(accounts_view(accounts).view(View::Models).render());
 }
@@ -682,6 +702,7 @@ async fn wizard_done_step_offers_rename_with_the_default_filled_in() {
         &mut harness,
         jobs::Work::AddAccount,
         Ok(jobs::Output::Saved {
+            id: acct_id("anthropic-key-2"),
             name: "anthropic-key-2".to_owned(),
             models: jobs::Models::Count(12),
         }),
@@ -706,6 +727,7 @@ async fn wizard_done_rename_validates_then_emits_a_rename() {
         &mut harness,
         jobs::Work::AddAccount,
         Ok(jobs::Output::Saved {
+            id: acct_id("anthropic-key-2"),
             name: "anthropic-key-2".to_owned(),
             models: jobs::Models::Failed("offline".to_owned()),
         }),
@@ -752,6 +774,7 @@ async fn one_time_key_screen() {
         Some(Context::Busy)
     );
     let issued = key::Issued {
+        id: key_id("laptop"),
         key: "og_k3Zr9QeVJ1uH0w5LpA2xYdT8mNcB7fSgR4iOa6EbU".to_owned(),
         snippets: key::snippets(
             "http://100.64.0.2:8787",
@@ -1020,14 +1043,19 @@ async fn key_flow_creates_through_the_store() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut jobs = Jobs::new(dir.clone(), tx);
     jobs.start(Effect::CreateKey {
-        name: "laptop".to_owned(),
+        name: crate::id::Name::parse("laptop").unwrap(),
         base_url: "http://x".to_owned(),
     });
     let Some(Action::Job(done)) = rx.recv().await else {
         panic!("expected a finished job");
     };
-    assert!(matches!(done.result, Ok(jobs::Output::KeyCreated { .. })));
-    jobs.start(Effect::Revoke("laptop".to_owned()));
+    let Ok(jobs::Output::KeyCreated { issued, .. }) = done.result else {
+        panic!("expected KeyCreated");
+    };
+    jobs.start(Effect::Revoke {
+        id: issued.id,
+        name: "laptop".to_owned(),
+    });
     let Some(Action::Job(done)) = rx.recv().await else {
         panic!("expected a finished job");
     };
@@ -1038,9 +1066,9 @@ async fn key_flow_creates_through_the_store() {
 #[tokio::test]
 async fn account_jobs_rename_and_remove_through_the_store() {
     let dir = std::env::temp_dir().join(format!("opengateway-tui-accounts-{}", std::process::id()));
-    crate::ops::account::add(
+    let added = crate::ops::account::add(
         &dir,
-        "old".to_owned(),
+        crate::id::Name::parse("old").unwrap(),
         Kind::new(Provider::Custom, Method::Custom).unwrap(),
         Secret::Custom {
             url: "http://127.0.0.1:1".to_owned(),
@@ -1053,8 +1081,9 @@ async fn account_jobs_rename_and_remove_through_the_store() {
     let (tx, mut rx) = mpsc::channel(8);
     let mut jobs = Jobs::new(dir.clone(), tx);
     jobs.start(Effect::Rename {
+        id: added.id.clone(),
         old: "old".to_owned(),
-        new: "new".to_owned(),
+        new: crate::id::Name::parse("new").unwrap(),
     });
     let Some(Action::Job(done)) = rx.recv().await else {
         panic!("expected a finished job");
@@ -1062,7 +1091,10 @@ async fn account_jobs_rename_and_remove_through_the_store() {
     assert!(matches!(done.result, Ok(jobs::Output::Renamed { .. })));
     let snapshot = crate::ops::snapshot::load(&dir).await.unwrap();
     assert_eq!(snapshot.account_names(), vec!["new".to_owned()]);
-    jobs.start(Effect::Remove("new".to_owned()));
+    jobs.start(Effect::Remove {
+        id: added.id,
+        name: "new".to_owned(),
+    });
     let Some(Action::Job(done)) = rx.recv().await else {
         panic!("expected a finished job");
     };

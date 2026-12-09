@@ -11,6 +11,7 @@ use super::zone::Ctx;
 use super::{Web, error_json, failure};
 use crate::catalog::view as catalog_view;
 use crate::format;
+use crate::id::AccountId;
 use crate::ops::{self, model};
 
 const WEEK: i64 = 7 * 86_400;
@@ -38,6 +39,7 @@ struct ModelRow {
 
 #[derive(Serialize)]
 struct ModelAccount {
+    id: AccountId,
     name: String,
     tone: &'static str,
 }
@@ -86,9 +88,18 @@ pub(super) async fn list(
             let sub_query = format!("{}:sub", view.id);
             let api_query = format!("{}:api", view.id);
             ModelRow {
-                next_auto: view::route(model::next_in(&accounts, &catalog, &view.id, ctx.now)),
-                next_sub: view::route(model::next_in(&accounts, &catalog, &sub_query, ctx.now)),
-                next_api: view::route(model::next_in(&accounts, &catalog, &api_query, ctx.now)),
+                next_auto: view::route(
+                    model::next_in(&accounts, &catalog, &view.id, ctx.now),
+                    &accounts,
+                ),
+                next_sub: view::route(
+                    model::next_in(&accounts, &catalog, &sub_query, ctx.now),
+                    &accounts,
+                ),
+                next_api: view::route(
+                    model::next_in(&accounts, &catalog, &api_query, ctx.now),
+                    &accounts,
+                ),
                 context: view.context,
                 max_output: view.max_output,
                 efforts: view.efforts.unwrap_or_default(),
@@ -96,14 +107,16 @@ pub(super) async fn list(
                 fast: view.fast,
                 requests_7d: used.get(&view.id).copied().unwrap_or_default(),
                 accounts: view
-                    .accounts
+                    .account_ids
                     .iter()
-                    .map(|name| {
+                    .zip(&view.accounts)
+                    .map(|(id, name)| {
                         let tone = accounts
                             .iter()
-                            .find(|account| account.name == *name)
+                            .find(|account| &account.id == id)
                             .map_or("idle", |account| view::state(account, true, ctx.now).tone);
                         ModelAccount {
+                            id: id.clone(),
                             name: name.clone(),
                             tone,
                         }

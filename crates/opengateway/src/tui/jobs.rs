@@ -8,6 +8,7 @@ use super::action::{Action, Effect};
 use super::data;
 use crate::account::Secret;
 use crate::clock;
+use crate::id::{AccountId, Name};
 use crate::ops::{self, key::Issued};
 use crate::provider::{Kind, Prompt};
 
@@ -27,6 +28,7 @@ pub(crate) enum Work {
     AddAccount,
     Relogin,
     Rename,
+    Unblock,
     Remove,
     RefreshUsage,
     RefreshModels,
@@ -41,6 +43,7 @@ impl Work {
             Self::AddAccount => "Couldn't add the account",
             Self::Relogin => "Couldn't save the new login",
             Self::Rename => "Couldn't rename",
+            Self::Unblock => "Couldn't clear limits",
             Self::Remove => "Couldn't remove",
             Self::RefreshUsage => "Couldn't refresh usage",
             Self::RefreshModels => "Couldn't refresh the model lists",
@@ -63,6 +66,7 @@ pub(crate) enum Output {
     },
     Secret(Secret),
     Saved {
+        id: AccountId,
         name: String,
         models: Models,
     },
@@ -71,6 +75,7 @@ pub(crate) enum Output {
         old: String,
         new: String,
     },
+    Unblocked(String),
     Removed(String),
     UsageRefreshed(String),
     ModelsRefreshed {
@@ -220,27 +225,36 @@ impl Jobs {
             Effect::AddAccount { kind, secret } => {
                 self.spawn(Work::AddAccount, add_account(home, http, kind, secret));
             }
-            Effect::Relogin { name, secret } => {
+            Effect::Relogin { id, name, secret } => {
                 self.spawn(Work::Relogin, async move {
-                    ops::account::relogin(&home, &name, secret).await?;
+                    ops::account::relogin(&home, &id, secret).await?;
                     Ok(Output::Relogged(name))
                 });
             }
-            Effect::Rename { old, new } => {
+            Effect::Rename { id, old, new } => {
                 self.spawn(Work::Rename, async move {
-                    ops::account::rename(&home, &old, &new).await?;
-                    Ok(Output::Renamed { old, new })
+                    ops::account::rename(&home, &id, &new).await?;
+                    Ok(Output::Renamed {
+                        old,
+                        new: new.into_inner(),
+                    })
                 });
             }
-            Effect::Remove(name) => {
+            Effect::Unblock { id, name } => {
+                self.spawn(Work::Unblock, async move {
+                    ops::account::unblock(&home, &id).await?;
+                    Ok(Output::Unblocked(name))
+                });
+            }
+            Effect::Remove { id, name } => {
                 self.spawn(Work::Remove, async move {
-                    ops::account::remove(&home, &name).await?;
+                    ops::account::remove(&home, &id).await?;
                     Ok(Output::Removed(name))
                 });
             }
-            Effect::RefreshUsage(name) => {
+            Effect::RefreshUsage { id, name } => {
                 self.spawn(Work::RefreshUsage, async move {
-                    ops::account::refresh_usage(&home, &http, &name).await?;
+                    ops::account::refresh_usage(&home, &http, &id).await?;
                     Ok(Output::UsageRefreshed(name))
                 });
             }
@@ -267,13 +281,16 @@ impl Jobs {
                             .map_err(|error| crate::store::Error::Invalid(error.to_string()))
                     })
                     .await?;
-                    Ok(Output::KeyCreated { name, issued })
+                    Ok(Output::KeyCreated {
+                        name: name.into_inner(),
+                        issued,
+                    })
                 });
             }
-            Effect::Revoke(name) => {
+            Effect::Revoke { id, name } => {
                 self.spawn(Work::Revoke, async move {
-                    let wanted = name.clone();
-                    if !ops::with_store(&home, move |store| store.revoke_key(&wanted)).await? {
+                    let now = clock::now();
+                    if !ops::with_store(&home, move |store| store.revoke_key(&id, now)).await? {
                         anyhow::bail!("no key named {name}");
                     }
                     Ok(Output::Revoked(name))
@@ -316,9 +333,9 @@ async fn add_account(
     secret: Secret,
 ) -> anyhow::Result<Output> {
     let existing = ops::account::list(&home).await?;
-    let name = ops::account::default_name(&existing, kind);
+    let name = Name::parse(&ops::account::default_name(&existing, kind))?;
     let account = ops::account::add(&home, name, kind, secret).await?;
-    let report = ops::model::refresh(&home, &http, Some(&account.name)).await;
+    let report = ops::model::refresh(&home, &http, Some(&account.id)).await;
     let models = match report.map(|mut all| all.pop()) {
         Ok(Some(refreshed)) => match refreshed.result {
             Ok(count) => Models::Count(count),
@@ -328,6 +345,7 @@ async fn add_account(
         Err(error) => Models::Failed(format!("{error:#}")),
     };
     Ok(Output::Saved {
+        id: account.id,
         name: account.name,
         models,
     })

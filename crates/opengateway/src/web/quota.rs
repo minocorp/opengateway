@@ -13,6 +13,7 @@ use super::{Web, failure};
 use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::display::{Health, PROVIDERS, health, provider_title, window_label};
+use crate::id::AccountId;
 use crate::ops;
 use crate::provider::Provider;
 use crate::store::{Point, Sample};
@@ -102,6 +103,7 @@ struct PooledBand {
 
 #[derive(Serialize)]
 pub(super) struct AccountBurn {
+    pub(super) id: AccountId,
     pub(super) name: String,
     pub(super) state: AccountState,
     pub(super) read_at: Option<i64>,
@@ -154,6 +156,7 @@ struct Ledger {
 
 #[derive(Serialize)]
 struct LedgerRow {
+    id: AccountId,
     name: String,
     cells: Vec<Option<LedgerCell>>,
     average: f64,
@@ -226,7 +229,7 @@ pub(super) async fn get(
                             .usage
                             .as_ref()
                             .is_some_and(|usage| !usage.windows.is_empty())
-                            || data.history.iter().any(|s| s.account == account.name))
+                            || data.history.iter().any(|s| s.account_id == account.id))
                 })
                 .count();
             Some((provider, count))
@@ -299,7 +302,7 @@ pub(super) async fn get(
                 || data
                     .history
                     .iter()
-                    .any(|s| s.account == account.name && span_of(&s.label) == window)
+                    .any(|s| s.account_id == account.id && span_of(&s.label) == window)
         })
         .collect();
 
@@ -394,7 +397,7 @@ fn reported_labels(accounts: &[Account], history: &[Sample], provider: Provider)
                 .chain(
                     history
                         .iter()
-                        .filter(|sample| sample.account == account.name)
+                        .filter(|sample| sample.account_id == account.id)
                         .map(|sample| sample.label.clone()),
                 )
                 .collect::<Vec<_>>()
@@ -405,10 +408,10 @@ fn reported_labels(accounts: &[Account], history: &[Sample], provider: Provider)
     labels
 }
 
-fn samples<'a>(data: &'a Data, account: &str, label: &str) -> Vec<&'a Sample> {
+fn samples<'a>(data: &'a Data, account_id: &AccountId, label: &str) -> Vec<&'a Sample> {
     data.history
         .iter()
-        .filter(|sample| sample.account == account && sample.label == label)
+        .filter(|sample| &sample.account_id == account_id && sample.label == label)
         .collect()
 }
 
@@ -577,7 +580,7 @@ fn burn_for(
     let signed_out = matches!(health(account, now), Health::SignedOut(_));
     let mine: Vec<(String, Vec<&Sample>)> = labels
         .iter()
-        .map(|label| ((*label).clone(), samples(data, &account.name, label)))
+        .map(|label| ((*label).clone(), samples(data, &account.id, label)))
         .collect();
     let mut series = Vec::new();
     let mut primary_pace = None;
@@ -616,7 +619,7 @@ fn burn_for(
     let marks = data
         .limits
         .iter()
-        .filter(|point| point.account.as_deref() == Some(account.name.as_str()) && point.ts >= from)
+        .filter(|point| point.account_id.as_ref() == Some(&account.id) && point.ts >= from)
         .map(|point| LimitMark {
             at: point.ts,
             model: point.model.clone(),
@@ -624,6 +627,7 @@ fn burn_for(
         .collect();
 
     AccountBurn {
+        id: account.id.clone(),
         name: account.name.clone(),
         state: view::state(account, view::serves(&data.catalog, account), now),
         read_at: account.usage_at,
@@ -649,7 +653,7 @@ fn pooled_chart(
 ) -> Option<PooledChart> {
     let series: Vec<(&Account, Vec<&Sample>)> = accounts
         .iter()
-        .map(|account| (*account, samples(data, &account.name, window)))
+        .map(|account| (*account, samples(data, &account.id, window)))
         .filter(|(_, sample_list)| !sample_list.is_empty())
         .collect();
     if series.len() < 2 {
@@ -798,7 +802,7 @@ fn ledger_table(accounts: &[&Account], window: &str, data: &Data, now: i64) -> O
     let mut rows = Vec::new();
     let mut widest = 0;
     for account in accounts {
-        let sample_list = samples(data, &account.name, window);
+        let sample_list = samples(data, &account.id, window);
         let mut ended: Vec<(i64, f64)> = Vec::new();
         for pair in sample_list.windows(2) {
             let (Some(before), Some(after)) = (pair.first(), pair.get(1)) else {
@@ -831,6 +835,7 @@ fn ledger_table(accounts: &[&Account], window: &str, data: &Data, now: i64) -> O
         let average = recent.iter().map(|(_, left)| left).sum::<f64>()
             / float(i64::try_from(recent.len()).unwrap_or(1));
         rows.push(LedgerRow {
+            id: account.id.clone(),
             name: account.name.clone(),
             cells: recent
                 .iter()
@@ -868,7 +873,7 @@ mod tests {
 
     fn sample(at: i64, used: f64, reset_at: i64) -> Sample {
         Sample {
-            account: "a".to_owned(),
+            account_id: AccountId::from_stored("acc_a".to_owned()),
             label: "7d".to_owned(),
             at,
             used,

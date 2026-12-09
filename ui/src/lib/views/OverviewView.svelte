@@ -289,8 +289,8 @@
               <tr
                 class="clickable"
                 onclick={() => {
-                  if (r.route.target) {
-                    onInspectAccount(r.route.target);
+                  if (r.route.target_id) {
+                    onInspectAccount(r.route.target_id);
                   } else {
                     router.go("/models", { q: r.model });
                   }

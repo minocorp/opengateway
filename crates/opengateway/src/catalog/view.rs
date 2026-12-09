@@ -5,10 +5,12 @@ use serde_json::{Value, json};
 
 use super::{Capabilities, Catalog};
 use crate::account::Account;
+use crate::id::AccountId;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ModelView {
     pub(crate) id: String,
+    pub(crate) account_ids: Vec<AccountId>,
     pub(crate) accounts: Vec<String>,
     pub(crate) context: Option<u64>,
     pub(crate) max_output: Option<u32>,
@@ -21,8 +23,8 @@ pub(crate) struct ModelView {
 
 pub(crate) fn models(catalog: &Catalog, accounts: &[Account]) -> Vec<ModelView> {
     let mut grouped: BTreeMap<&str, Vec<(&Account, &Capabilities)>> = BTreeMap::new();
-    for (account_name, model, caps) in catalog.models() {
-        if let Some(account) = accounts.iter().find(|a| a.name == account_name) {
+    for (account_id, model, caps) in catalog.models() {
+        if let Some(account) = accounts.iter().find(|a| &a.id == account_id) {
             grouped.entry(model).or_default().push((account, caps));
         }
     }
@@ -30,6 +32,7 @@ pub(crate) fn models(catalog: &Catalog, accounts: &[Account]) -> Vec<ModelView> 
         .into_iter()
         .map(|(id, serving)| ModelView {
             id: id.to_owned(),
+            account_ids: serving.iter().map(|(a, _)| a.id.clone()).collect(),
             accounts: serving.iter().map(|(a, _)| a.name.clone()).collect(),
             context: common(&serving, |c| c.context).and_then(|v| v.into_iter().min()),
             max_output: common(&serving, |c| c.max_output).and_then(|v| v.into_iter().min()),
@@ -175,12 +178,14 @@ mod tests {
     use crate::account::{Secret, State};
     use crate::provider::{Kind, Method, Provider};
 
-    fn account(name: &str, provider: Provider, method: Method) -> Account {
+    fn account(id: &str, name: &str, provider: Provider, method: Method) -> Account {
         Account {
+            id: AccountId::from_stored(id.to_owned()),
             name: name.to_owned(),
             kind: Kind::new(provider, method).unwrap(),
             secret: Secret::Key { key: String::new() },
             state: State::Active,
+            blocks: Vec::new(),
             usage: None,
             usage_at: None,
             created_at: 0,
@@ -190,12 +195,12 @@ mod tests {
     #[test]
     fn shows_only_capabilities_known_for_every_account() {
         let accounts = vec![
-            account("codex", Provider::OpenAi, Method::Codex),
-            account("key", Provider::OpenAi, Method::Key),
+            account("acc_1", "codex", Provider::OpenAi, Method::Codex),
+            account("acc_2", "key", Provider::OpenAi, Method::Key),
         ];
         let mut catalog = Catalog::default();
         catalog.insert(
-            "codex",
+            &accounts[0].id,
             "gpt",
             Capabilities {
                 context: Some(400_000),
@@ -203,7 +208,7 @@ mod tests {
                 ..Capabilities::default()
             },
         );
-        catalog.insert("key", "gpt", Capabilities::default());
+        catalog.insert(&accounts[1].id, "gpt", Capabilities::default());
         let views = models(&catalog, &accounts);
         let gpt = views.first().unwrap();
         assert_eq!(gpt.context, None);
@@ -214,12 +219,12 @@ mod tests {
     #[test]
     fn unions_efforts_in_canonical_order() {
         let accounts = vec![
-            account("codex", Provider::OpenAi, Method::Codex),
-            account("devin", Provider::Devin, Method::Oauth),
+            account("acc_1", "codex", Provider::OpenAi, Method::Codex),
+            account("acc_2", "devin", Provider::Devin, Method::Oauth),
         ];
         let mut catalog = Catalog::default();
         catalog.insert(
-            "codex",
+            &accounts[0].id,
             "gpt-6.1-sol",
             Capabilities {
                 efforts: Some(vec!["medium".to_owned(), "max".to_owned()]),
@@ -227,7 +232,7 @@ mod tests {
             },
         );
         catalog.insert(
-            "devin",
+            &accounts[1].id,
             "gpt-6.1-sol",
             Capabilities {
                 efforts: Some(vec!["low".to_owned(), "high".to_owned()]),

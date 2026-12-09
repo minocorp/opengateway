@@ -10,6 +10,8 @@ use proto::ir::Effort;
 use proto::reject::Rejection;
 use serde::{Deserialize, Serialize};
 
+use crate::id::AccountId;
+
 pub(crate) use overrides::Overrides;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,23 +411,28 @@ fn flag(value: Option<bool>) -> Support {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Catalog {
-    entries: BTreeMap<(String, String), Capabilities>,
+    entries: BTreeMap<(AccountId, String), Capabilities>,
 }
 
 impl Catalog {
-    pub(crate) fn insert(&mut self, account: &str, model: &str, capabilities: Capabilities) {
+    pub(crate) fn insert(
+        &mut self,
+        account_id: &AccountId,
+        model: &str,
+        capabilities: Capabilities,
+    ) {
         self.entries
-            .insert((account.to_owned(), model.to_owned()), capabilities);
+            .insert((account_id.clone(), model.to_owned()), capabilities);
     }
 
-    pub(crate) fn get(&self, account: &str, model: &str) -> Option<&Capabilities> {
-        self.entries.get(&(account.to_owned(), model.to_owned()))
+    pub(crate) fn get(&self, account_id: &AccountId, model: &str) -> Option<&Capabilities> {
+        self.entries.get(&(account_id.clone(), model.to_owned()))
     }
 
-    pub(crate) fn models(&self) -> impl Iterator<Item = (&str, &str, &Capabilities)> {
+    pub(crate) fn models(&self) -> impl Iterator<Item = (&AccountId, &str, &Capabilities)> {
         self.entries
             .iter()
-            .map(|((account, model), caps)| (account.as_str(), model.as_str(), caps))
+            .map(|((account_id, model), caps)| (account_id, model.as_str(), caps))
     }
 }
 

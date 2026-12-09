@@ -3,7 +3,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::ops::name;
+use crate::id::Name;
 use crate::ops::snapshot::Snapshot;
 use crate::tui::action::{Command, Effect, Reply};
 use crate::tui::jobs::{JobDone, Output, Work};
@@ -63,12 +63,12 @@ impl NewKey {
             (Step::Name, Command::Select) => {
                 let taken: Vec<String> = snapshot.keys.iter().map(|k| k.name.clone()).collect();
                 let value = self.name.value().trim().to_owned();
-                match name::check(&value, &taken) {
-                    Ok(()) => {
+                match Name::parse_unique(&value, &taken) {
+                    Ok(parsed) => {
                         self.step = Step::Creating;
                         self.created.clone_from(&value);
                         Reply::Do(Effect::CreateKey {
-                            name: value,
+                            name: parsed,
                             base_url: self.base_url.clone(),
                         })
                     }
@@ -122,6 +122,7 @@ impl NewKey {
                 | Output::Saved { .. }
                 | Output::Relogged(_)
                 | Output::Renamed { .. }
+                | Output::Unblocked(_)
                 | Output::Removed(_)
                 | Output::UsageRefreshed(_)
                 | Output::ModelsRefreshed { .. }

@@ -2,6 +2,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
+use crate::id::{KeyId, Name, NameError};
 use crate::store::{self, Store};
 
 const PREFIX: &str = "og_";
@@ -10,6 +11,8 @@ const PREFIX: &str = "og_";
 pub(crate) enum Error {
     #[error("random source unavailable")]
     Random,
+    #[error("{0}")]
+    Name(#[from] NameError),
     #[error("key {0} already exists")]
     Exists(String),
     #[error(transparent)]
@@ -17,6 +20,7 @@ pub(crate) enum Error {
 }
 
 pub(crate) struct Issued {
+    pub(crate) id: KeyId,
     pub(crate) key: String,
     pub(crate) snippets: Vec<Snippet>,
 }
@@ -34,16 +38,22 @@ pub(crate) struct Part {
     pub(crate) body: String,
 }
 
-pub(crate) fn create(store: &Store, name: &str, base_url: &str, now: i64) -> Result<Issued, Error> {
-    if store.keys()?.iter().any(|k| k.name == name) {
-        return Err(Error::Exists(name.to_owned()));
+pub(crate) fn create(
+    store: &Store,
+    name: &Name,
+    base_url: &str,
+    now: i64,
+) -> Result<Issued, Error> {
+    if store.keys()?.iter().any(|k| k.name == name.as_str()) {
+        return Err(Error::Exists(name.as_str().to_owned()));
     }
+    let id = KeyId::generate().map_err(|_| Error::Random)?;
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| Error::Random)?;
     let key = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
-    store.insert_key(name, &hash(&key), now)?;
+    store.insert_key(&id, name, &hash(&key), now)?;
     let snippets = snippets(base_url, &key);
-    Ok(Issued { key, snippets })
+    Ok(Issued { id, key, snippets })
 }
 
 pub(crate) fn hash(key: &str) -> String {
