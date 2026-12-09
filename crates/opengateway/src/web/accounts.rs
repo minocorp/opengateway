@@ -455,6 +455,8 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(name): Path<St
             });
         }
         if let Some(message) = &row.error
+            && row.reason != "limit"
+            && !row.is_capability_negotiation()
             && errors.len() < 8
         {
             errors.push(ErrorSummary {

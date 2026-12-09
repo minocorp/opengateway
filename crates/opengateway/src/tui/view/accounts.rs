@@ -566,7 +566,9 @@ fn recent_errors(account: &Account, env: &Env<'_>, width: usize) -> Vec<Line<'st
         .iter()
         .rev()
         .filter(|row| row.account.as_deref() == Some(account.name.as_str()))
-        .filter(|row| row.status >= 400 && row.reason != "limit")
+        .filter(|row| {
+            row.status >= 400 && row.reason != "limit" && !row.is_capability_negotiation()
+        })
         .take(3)
         .map(|row| {
             let when = env.clock.when(row.ts);

@@ -55,8 +55,12 @@ fn is_limit(row: &LogRow) -> bool {
     row.reason == "limit"
 }
 
+fn is_capability(row: &LogRow) -> bool {
+    row.is_capability_negotiation()
+}
+
 fn is_error(row: &LogRow) -> bool {
-    row.status >= 400 && !is_limit(row)
+    row.status >= 400 && !is_limit(row) && !is_capability(row)
 }
 
 impl State {
@@ -345,6 +349,15 @@ fn outcome(row: &LogRow, theme: Theme, cells: usize) -> Vec<Span<'static>> {
     if is_limit(row) {
         return vec![Span::styled("limit", theme.warn())];
     }
+    if is_capability(row) {
+        let head = row.status.to_string();
+        let room = cells.saturating_sub(format::width(&head) + 2);
+        let why = format::truncate(row.error.as_deref().unwrap_or_default(), room);
+        return vec![
+            Span::styled(head, Theme::dim()),
+            Span::styled(format!("  {why}"), Theme::dim()),
+        ];
+    }
     if is_error(row) {
         let head = row.status.to_string();
         let room = cells.saturating_sub(format::width(&head) + 2);
@@ -377,6 +390,12 @@ fn sentence(row: &LogRow) -> String {
             .error
             .clone()
             .unwrap_or_else(|| format!("{account} reached its usage limit."));
+    }
+    if is_capability(row) {
+        return row
+            .error
+            .clone()
+            .unwrap_or_else(|| "Client negotiated an unsupported capability.".to_owned());
     }
     if is_error(row) {
         return row

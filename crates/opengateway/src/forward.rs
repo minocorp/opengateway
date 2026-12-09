@@ -82,6 +82,9 @@ pub(crate) async fn forward(
     let prepared = match prepare(inbound, target, app.rewrites()) {
         Ok(prepared) => prepared,
         Err(rejection) => {
+            if rejection.class().is_some() {
+                "capability".clone_into(&mut trace.row.reason);
+            }
             let body = ErrorBody::rejected(&rejection, inbound.api);
             return Outcome::Done(finish_error(app, inbound.api, &body, trace));
         }

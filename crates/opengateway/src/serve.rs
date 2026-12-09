@@ -609,9 +609,14 @@ fn no_candidate(api: Api, model: &str, failure: Option<&NoCandidate>) -> ErrorBo
 }
 
 fn reject(app: &App, api: Api, body: &ErrorBody, base: LogRow, started: Instant) -> Response<Body> {
+    let reason = if body.message.starts_with("capability_rejected:") {
+        "capability"
+    } else {
+        "rejected"
+    };
     let trace = Trace {
         row: LogRow {
-            reason: "rejected".to_owned(),
+            reason: reason.to_owned(),
             status: body.status,
             error: Some(body.message.clone()),
             ..base
