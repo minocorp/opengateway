@@ -2,6 +2,7 @@ pub mod api;
 pub mod chat;
 pub mod codec;
 pub mod collect;
+pub mod devin;
 pub mod envelope;
 pub mod error;
 pub mod features;
