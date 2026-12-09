@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, bail};
 
-use super::{name, with_store};
+use super::{is_unauthorized, name, refreshed, with_store};
 use crate::account::{Account, Secret, State};
 use crate::clock;
 use crate::provider::{Kind, LoginSession, Method, Provider, query_usage, start_login};
@@ -164,9 +164,20 @@ pub(crate) async fn refresh_usage(
     name: &str,
 ) -> anyhow::Result<()> {
     let account = find(home, name).await?;
-    let usage = query_usage(http, &account)
+    let account = refreshed(home, http, account, false).await?;
+    let usage = match query_usage(http, &account)
         .await
-        .context("this account has no usage API")??;
+        .context("this account has no usage API")?
+    {
+        Ok(usage) => usage,
+        Err(ref error) if is_unauthorized(error) && account.kind.refreshes() => {
+            let fresh = refreshed(home, http, account, true).await?;
+            query_usage(http, &fresh)
+                .await
+                .context("this account has no usage API")??
+        }
+        Err(error) => return Err(error.into()),
+    };
     let wanted = name.to_owned();
     let now = clock::now();
     with_store(home, move |store| store.set_usage(&wanted, &usage, now)).await
