@@ -14,29 +14,31 @@ use tokio::task::AbortHandle;
 use super::{Web, accounts, error_json};
 use crate::account::Secret;
 use crate::clock;
+use crate::id::{AccountId, Name};
 use crate::ops;
 use crate::provider::{Kind, Prompt};
 
 const KEEP_SECS: i64 = 20 * 60;
 
+#[derive(Clone)]
 pub(super) enum Target {
-    New(String),
-    Again(String),
+    New(Name),
+    Again { id: AccountId, name: String },
 }
 
 impl Target {
     fn name(&self) -> &str {
         match self {
-            Self::New(name) | Self::Again(name) => name,
+            Self::New(name) => name.as_str(),
+            Self::Again { name, .. } => name,
         }
     }
 }
 
 pub(super) struct Login {
     created_at: i64,
-    name: String,
+    target: Target,
     kind: Kind,
-    again: bool,
     prompt: Prompt,
     paste: Option<oneshot::Sender<String>>,
     outcome: Outcome,
@@ -110,9 +112,8 @@ pub(super) async fn start(web: &Web, kind: Kind, target: Target) -> anyhow::Resu
             id.clone(),
             Login {
                 created_at: now,
-                name: target.name().to_owned(),
+                target: target.clone(),
                 kind,
-                again: matches!(target, Target::Again(_)),
                 prompt: session.prompt().clone(),
                 paste: Some(sender),
                 outcome: Outcome::Waiting,
@@ -148,12 +149,15 @@ async fn finish(
 ) -> anyhow::Result<(String, bool)> {
     match target {
         Target::New(name) => {
-            ops::account::add(&web.0.home, name.clone(), kind, secret).await?;
-            Ok(accounts::added_summary(web, &name).await)
+            let account = ops::account::add(&web.0.home, name, kind, secret).await?;
+            Ok(accounts::added_summary(web, &account.id, &account.name).await)
         }
-        Target::Again(name) => {
-            ops::account::relogin(&web.0.home, &name, secret).await?;
-            Ok((format!("{name} is signed in again."), false))
+        Target::Again { id, name } => {
+            ops::account::relogin(&web.0.home, &id, secret).await?;
+            let current_name = ops::account::find(&web.0.home, &id)
+                .await
+                .map_or(name, |account| account.name);
+            Ok((format!("{current_name} is signed in again."), false))
         }
     }
 }
@@ -167,7 +171,7 @@ pub(super) async fn list(State(web): State<Web>) -> Response {
         .filter(|(_, login)| matches!(login.outcome, Outcome::Waiting))
         .map(|(id, login)| ActiveLoginSummary {
             id: id.clone(),
-            name: login.name.clone(),
+            name: login.target.name().to_owned(),
             started_at: login.created_at,
         })
         .collect();
@@ -217,8 +221,8 @@ fn snapshot(id: &str, login: &Login) -> LoginState {
     };
     LoginState {
         id: id.to_owned(),
-        name: login.name.clone(),
-        again: login.again,
+        name: login.target.name().to_owned(),
+        again: matches!(login.target, Target::Again { .. }),
         started_at: login.created_at,
         link,
         instruction,
@@ -261,14 +265,9 @@ pub(super) async fn retry(State(web): State<Web>, Path(id): Path<String>) -> Res
     let found = web
         .logins()
         .remove(&id)
-        .map(|login| (login.kind, login.again, login.name.clone()));
-    let Some((kind, again, name)) = found else {
+        .map(|login| (login.kind, login.target.clone()));
+    let Some((kind, target)) = found else {
         return error_json(StatusCode::NOT_FOUND, "sign-in session not found");
-    };
-    let target = if again {
-        Target::Again(name)
-    } else {
-        Target::New(name)
     };
     match start(&web, kind, target).await {
         Ok(login_id) => Json(RetryResponse { login_id }).into_response(),

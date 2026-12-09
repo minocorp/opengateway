@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::zone::{Zone, float};
-use crate::store::Point;
+use crate::store::{Point, PointOutcome};
 
 const HOUR: i64 = 3600;
 const DAY: i64 = 86_400;
@@ -62,6 +62,13 @@ pub(super) enum By {
 
 pub(super) const BYS: [By; 4] = [By::Model, By::Account, By::Key, By::Outcome];
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct GroupKey {
+    pub(super) id: Option<String>,
+    pub(super) label: String,
+    pub(super) deleted: bool,
+}
+
 impl By {
     pub(super) fn parse(text: Option<&str>) -> Self {
         BYS.into_iter()
@@ -80,24 +87,59 @@ impl By {
 
     pub(super) fn group(self, point: &Point) -> String {
         match self {
-            Self::Key => point.key.clone().unwrap_or_else(|| "(no key)".to_owned()),
+            Self::Key => display_name(point.key.as_deref(), point.key_deleted, "(no key)"),
             Self::Model => point.model.clone(),
-            Self::Account => point
-                .account
-                .clone()
-                .unwrap_or_else(|| "(not sent)".to_owned()),
+            Self::Account => display_name(
+                point.account.as_deref(),
+                point.account_deleted,
+                "(not sent)",
+            ),
             Self::Outcome => outcome(point).to_owned(),
+        }
+    }
+
+    pub(super) fn group_key(self, point: &Point) -> GroupKey {
+        match self {
+            Self::Key => GroupKey {
+                id: point.key_id.as_ref().map(|id| id.as_str().to_owned()),
+                label: point.key.clone().unwrap_or_else(|| "(no key)".to_owned()),
+                deleted: point.key_deleted,
+            },
+            Self::Model => GroupKey {
+                id: None,
+                label: point.model.clone(),
+                deleted: false,
+            },
+            Self::Account => GroupKey {
+                id: point.account_id.as_ref().map(|id| id.as_str().to_owned()),
+                label: point
+                    .account
+                    .clone()
+                    .unwrap_or_else(|| "(not sent)".to_owned()),
+                deleted: point.account_deleted,
+            },
+            Self::Outcome => GroupKey {
+                id: None,
+                label: outcome(point).to_owned(),
+                deleted: false,
+            },
         }
     }
 }
 
+fn display_name(name: Option<&str>, deleted: bool, fallback: &str) -> String {
+    match name {
+        Some(name) if deleted => format!("{name} (removed)"),
+        Some(name) => name.to_owned(),
+        None => fallback.to_owned(),
+    }
+}
+
 pub(super) fn outcome(point: &Point) -> &'static str {
-    if point.limit {
-        "limit"
-    } else if point.failed {
-        "error"
-    } else {
-        "ok"
+    match point.outcome {
+        PointOutcome::Limit => "limit",
+        PointOutcome::Error => "error",
+        PointOutcome::Ok | PointOutcome::Capability => "ok",
     }
 }
 
@@ -116,11 +158,11 @@ pub(super) struct Totals {
 impl Totals {
     pub(super) fn add(&mut self, point: &Point) {
         self.requests += 1;
-        match outcome(point) {
-            "limit" => self.limits += 1,
-            "error" => self.errors += 1,
-            _ if point.capability => {}
-            _ => self.durations.push(point.duration_ms),
+        match point.outcome {
+            PointOutcome::Limit => self.limits += 1,
+            PointOutcome::Error => self.errors += 1,
+            PointOutcome::Capability => {}
+            PointOutcome::Ok => self.durations.push(point.duration_ms),
         }
         self.uncached += point.input;
         self.cache_read += point.cache_read;
@@ -285,17 +327,18 @@ impl Grid {
     }
 }
 
-pub(super) fn by_group(points: &[Point], by: By) -> Vec<(String, Totals)> {
-    let mut groups: HashMap<String, Totals> = HashMap::new();
+pub(super) fn by_group(points: &[Point], by: By) -> Vec<(GroupKey, Totals)> {
+    let mut groups: HashMap<GroupKey, Totals> = HashMap::new();
     for point in points {
-        groups.entry(by.group(point)).or_default().add(point);
+        groups.entry(by.group_key(point)).or_default().add(point);
     }
-    let mut groups: Vec<(String, Totals)> = groups.into_iter().collect();
+    let mut groups: Vec<(GroupKey, Totals)> = groups.into_iter().collect();
     groups.sort_by(|a, b| {
         b.1.tokens()
             .cmp(&a.1.tokens())
             .then_with(|| b.1.requests.cmp(&a.1.requests))
-            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.0.label.cmp(&b.0.label))
+            .then_with(|| a.0.id.cmp(&b.0.id))
     });
     groups
 }
@@ -330,14 +373,23 @@ mod tests {
     use super::*;
 
     fn point(ts: i64, key: &str, tokens: i64, status: (bool, bool)) -> Point {
+        let outcome = if status.0 {
+            PointOutcome::Limit
+        } else if status.1 {
+            PointOutcome::Error
+        } else {
+            PointOutcome::Ok
+        };
         Point {
             ts,
+            key_id: None,
             key: Some(key.to_owned()),
+            key_deleted: false,
             model: "m".to_owned(),
+            account_id: None,
             account: Some("a".to_owned()),
-            limit: status.0,
-            failed: status.1,
-            capability: false,
+            account_deleted: false,
+            outcome,
             input: tokens,
             cache_read: tokens,
             cache_write: 0,

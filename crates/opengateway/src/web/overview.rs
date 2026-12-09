@@ -11,7 +11,7 @@ use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::display::{Health, PROVIDERS, health, provider_title};
 use crate::ops::{self, model};
-use crate::store::Point;
+use crate::store::{Point, PointOutcome};
 
 const HOUR: i64 = 3600;
 const DAY: i64 = 86_400;
@@ -261,7 +261,7 @@ fn attention(data: &Data, routes: &[RouteRow], now: i64) -> Vec<Attention> {
                 title: account.name.clone(),
                 detail: st.text,
                 kind: "account",
-                target: account.name.clone(),
+                target: account.id.as_str().to_owned(),
                 action_label: if st.can_sign_in {
                     "Sign in again"
                 } else {
@@ -273,7 +273,7 @@ fn attention(data: &Data, routes: &[RouteRow], now: i64) -> Vec<Attention> {
                 title: account.name.clone(),
                 detail: st.text,
                 kind: "account",
-                target: account.name.clone(),
+                target: account.id.as_str().to_owned(),
                 action_label: "Inspect",
             }),
             Health::Ready if !view::serves(&data.catalog, account) => items.push(Attention {
@@ -281,7 +281,7 @@ fn attention(data: &Data, routes: &[RouteRow], now: i64) -> Vec<Attention> {
                 title: account.name.clone(),
                 detail: "Serves no models until its catalog is refreshed".to_owned(),
                 kind: "account",
-                target: account.name.clone(),
+                target: account.id.as_str().to_owned(),
                 action_label: "Inspect",
             }),
             Health::Ready => {}
@@ -290,7 +290,7 @@ fn attention(data: &Data, routes: &[RouteRow], now: i64) -> Vec<Attention> {
     let failed = data
         .points
         .iter()
-        .filter(|point| point.ts >= now - HOUR && point.failed && !point.limit)
+        .filter(|point| point.ts >= now - HOUR && point.outcome == PointOutcome::Error)
         .count();
     if failed > 0 {
         items.push(Attention {
@@ -329,7 +329,10 @@ fn routes(data: &Data, now: i64) -> Vec<RouteRow> {
     used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     used.into_iter()
         .map(|(id, count)| RouteRow {
-            route: view::route(model::next_in(&data.accounts, &data.catalog, &id, now)),
+            route: view::route(
+                model::next_in(&data.accounts, &data.catalog, &id, now),
+                &data.accounts,
+            ),
             model: id,
             requests: count,
         })

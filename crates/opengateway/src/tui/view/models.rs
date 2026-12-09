@@ -103,6 +103,7 @@ impl State {
             | Command::Add
             | Command::Relogin
             | Command::Rename
+            | Command::Unblock
             | Command::Remove
             | Command::RefreshUsage
             | Command::CopySettings
@@ -207,10 +208,14 @@ fn health_text(account: &Account, env: &Env<'_>) -> (String, ratatui::style::Sty
     let theme = env.theme;
     match health(account, env.clock.now) {
         Health::Ready => ("ready".to_owned(), Theme::dim()),
-        Health::Limited { reset_at, .. } => (
+        Health::Limited {
+            reset_at: Some(reset_at),
+            ..
+        } => (
             format!("limited, {}", env.clock.until(reset_at)),
             theme.warn(),
         ),
+        Health::Limited { reset_at: None, .. } => ("limited".to_owned(), theme.warn()),
         Health::SignedOut(_) => ("sign in needed".to_owned(), theme.error()),
     }
 }
@@ -225,9 +230,9 @@ fn billing_word(billing: Billing) -> &'static str {
 fn why(info: &ModelInfo, env: &Env<'_>, chosen: &Account) -> &'static str {
     let serving: Vec<&Account> = info
         .view
-        .accounts
+        .account_ids
         .iter()
-        .filter_map(|name| env.snapshot.account(name))
+        .filter_map(|id| env.snapshot.account(id))
         .collect();
     let peers = serving
         .iter()
@@ -260,6 +265,7 @@ pub(crate) fn detail_lines(info: &ModelInfo, env: &Env<'_>, width: usize) -> Vec
     ];
     match &info.next {
         Ok(choice) => {
+            let name = env.snapshot.account_name(&choice.account);
             let detail = env
                 .snapshot
                 .account(&choice.account)
@@ -270,7 +276,7 @@ pub(crate) fn detail_lines(info: &ModelInfo, env: &Env<'_>, width: usize) -> Vec
                         why(info, env, a)
                     )
                 });
-            lines.push(Line::raw(format!("  {}{detail}", choice.account)));
+            lines.push(Line::raw(format!("  {name}{detail}")));
         }
         Err(NoCandidate::Limited { reset_at }) => {
             let when = reset_at.map_or_else(String::new, |at| {
@@ -293,9 +299,9 @@ pub(crate) fn detail_lines(info: &ModelInfo, env: &Env<'_>, width: usize) -> Vec
     lines.push(heading("Names"));
     let mut serving: Vec<&Account> = info
         .view
-        .accounts
+        .account_ids
         .iter()
-        .filter_map(|name| env.snapshot.account(name))
+        .filter_map(|id| env.snapshot.account(id))
         .collect();
     serving.sort_by(|a, b| crate::select::order(a, b));
     let name_cells = format::width(id) + 4;
@@ -306,7 +312,7 @@ pub(crate) fn detail_lines(info: &ModelInfo, env: &Env<'_>, width: usize) -> Vec
             model_name,
             clock.now,
         ) {
-            Ok(choice) => format!("→ {}", choice.account),
+            Ok(choice) => format!("→ {}", env.snapshot.account_name(&choice.account)),
             Err(NoCandidate::Limited { reset_at: Some(at) }) => {
                 format!("limited, {}", clock.until(at))
             }
@@ -377,7 +383,7 @@ fn limit_lines(serving: &[&Account], model: &str, env: &Env<'_>) -> Vec<Line<'st
         .filter_map(|account| {
             env.snapshot
                 .catalog
-                .get(&account.name, model)
+                .get(&account.id, model)
                 .map(|caps| (account.name.as_str(), missing(caps)))
         })
         .collect();

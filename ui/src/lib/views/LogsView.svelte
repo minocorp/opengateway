@@ -23,7 +23,9 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
 
   const q = $derived(router.route.params.get("q") ?? "");
+  const accountId = $derived(router.route.params.get("account_id") ?? "");
   const account = $derived(router.route.params.get("account") ?? "");
+  const keyId = $derived(router.route.params.get("key_id") ?? "");
   const key = $derived(router.route.params.get("key") ?? "");
   const model = $derived(router.route.params.get("model") ?? "");
   const apiFilter = $derived(router.route.params.get("api") ?? "");
@@ -39,7 +41,9 @@
   function buildQuery(before?: number | null): string {
     const sp = new URLSearchParams();
     if (q) sp.set("q", q);
+    if (accountId) sp.set("account_id", accountId);
     if (account) sp.set("account", account);
+    if (keyId) sp.set("key_id", keyId);
     if (key) sp.set("key", key);
     if (model) sp.set("model", model);
     if (apiFilter) sp.set("api", apiFilter);
@@ -100,7 +104,9 @@
 
   $effect(() => {
     void q;
+    void accountId;
     void account;
+    void keyId;
     void key;
     void model;
     void apiFilter;
@@ -110,7 +116,9 @@
 
   $effect(() => {
     void q;
+    void accountId;
     void account;
+    void keyId;
     void key;
     void model;
     void apiFilter;
@@ -214,7 +222,9 @@
 
   const activeFilters = $derived(
     [
+      accountId ? { k: "account_id", label: `account: ${rows.find((r) => r.account_id === accountId)?.account ?? accountId}` } : null,
       account ? { k: "account", label: `account: ${account}` } : null,
+      keyId ? { k: "key_id", label: `key: ${rows.find((r) => r.key_id === keyId)?.key ?? keyId}` } : null,
       key ? { k: "key", label: `key: ${key}` } : null,
       model ? { k: "model", label: `model: ${model}` } : null,
       apiFilter ? { k: "api", label: `api: ${apiFilter}` } : null,

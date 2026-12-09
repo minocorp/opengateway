@@ -180,7 +180,7 @@
 
         {#if effectiveMode === "curves"}
           <div class="burn-grid">
-            {#each data.accounts as acct}
+            {#each data.accounts as acct (acct.id)}
               {@const pace = paceText(acct.pace, data.now)}
               <div class="burn-item">
                 <div class="burn-head">
@@ -188,7 +188,7 @@
                     type="button"
                     class="burn-name mono truncate"
                     title={acct.name}
-                    onclick={() => onInspectAccount(acct.name)}
+                    onclick={() => onInspectAccount(acct.id)}
                   >
                     <span class="dot dot-{acct.state.tone}"></span>
                     {acct.name}
@@ -228,9 +228,9 @@
               </tr>
             </thead>
             <tbody>
-              {#each data.accounts as acct}
+              {#each data.accounts as acct (acct.id)}
                 {@const pace = paceText(acct.pace, data.now)}
-                <tr class="clickable" onclick={() => onInspectAccount(acct.name)}>
+                <tr class="clickable" onclick={() => onInspectAccount(acct.id)}>
                   <td class="mono truncate" title={acct.name}>{acct.name}</td>
                   <td class="truncate">
                     <span class="status-inline">
@@ -283,8 +283,8 @@
               </tr>
             </thead>
             <tbody>
-              {#each data.ledger.rows as row}
-                <tr class="clickable" onclick={() => onInspectAccount(row.name)}>
+              {#each data.ledger.rows as row (row.id)}
+                <tr class="clickable" onclick={() => onInspectAccount(row.id)}>
                   <td class="mono truncate" title={row.name}>{row.name}</td>
                   {#each row.cells as cell}
                     <td class="num mono">

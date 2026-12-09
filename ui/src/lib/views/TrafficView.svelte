@@ -74,13 +74,17 @@
     return rows;
   });
 
-  function drillDown(name: string) {
+  function drillDown(row: BreakdownRow) {
     if (!data) return;
-    if (data.by === "model") router.go("/logs", { model: name });
-    else if (data.by === "account" && name !== "(not sent)") router.go("/logs", { account: name });
-    else if (data.by === "key" && name !== "(no key)") router.go("/logs", { key: name });
-    else if (data.by === "outcome") {
-      if (name === "limit" || name === "error") router.go("/logs", { outcome: name });
+    if (data.by === "model") router.go("/logs", { model: row.name });
+    else if (data.by === "account" && row.name !== "(not sent)") {
+      if (row.id) router.go("/logs", { account_id: row.id });
+      else router.go("/logs", { account: row.name });
+    } else if (data.by === "key" && row.name !== "(no key)") {
+      if (row.id) router.go("/logs", { key_id: row.id });
+      else router.go("/logs", { key: row.name });
+    } else if (data.by === "outcome") {
+      if (row.name === "limit" || row.name === "error") router.go("/logs", { outcome: row.name });
       else router.go("/logs");
     }
   }
@@ -234,10 +238,12 @@
         <tbody>
           {#each sortedBreakdown as row}
             {@const toks = row.input + row.output}
-            <tr class="clickable" onclick={() => drillDown(row.name)}>
-              <td class="mono truncate" title={row.name}>
+            <tr class="clickable" onclick={() => drillDown(row)}>
+              <td class="mono truncate" title={row.deleted ? `${row.name} (removed)` : row.name}>
                 <div class="share-cell">
-                  <span class="truncate">{row.name}</span>
+                  <span class="truncate" class:muted={row.deleted}>
+                    {row.name}{#if row.deleted} (removed){/if}
+                  </span>
                   <span class="share-bar" style="width: {Math.max(2, Math.round(row.share * 100))}%"></span>
                 </div>
               </td>

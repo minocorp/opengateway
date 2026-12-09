@@ -54,9 +54,9 @@
     router.go(`/sessions/${encodeURIComponent(id)}`);
   }
 
-  function goAccount(name: string) {
+  function goAccount(id: string) {
     onClose();
-    router.go(`/accounts/${encodeURIComponent(name)}`);
+    router.go(`/accounts/${encodeURIComponent(id)}`);
   }
 </script>
 
@@ -82,21 +82,27 @@
       </div>
       <div class="kv">
         <span class="kv-k">Account</span>
-        {#if req.account}
+        {#if req.account && req.account_id && !req.account_deleted}
           <button
             type="button"
             class="kv-v mono btn-link align-left"
-            onclick={() => req.account && goAccount(req.account)}
+            onclick={() => req.account_id && goAccount(req.account_id)}
           >
             {req.account}
           </button>
+        {:else if req.account}
+          <span class="kv-v mono muted">{req.account} (removed)</span>
         {:else}
           <span class="kv-v muted">—</span>
         {/if}
       </div>
       <div class="kv">
         <span class="kv-k">Key</span>
-        <span class="kv-v mono">{req.key ?? "—"}</span>
+        {#if req.key && req.key_deleted}
+          <span class="kv-v mono muted">{req.key} (removed)</span>
+        {:else}
+          <span class="kv-v mono">{req.key ?? "—"}</span>
+        {/if}
       </div>
       <div class="kv">
         <span class="kv-k">API</span>

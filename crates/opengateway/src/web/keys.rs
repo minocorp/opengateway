@@ -12,6 +12,8 @@ use url::Url;
 
 use super::zone::Ctx;
 use super::{Web, error_json, failure, field_error, origin};
+use crate::clock;
+use crate::id::{KeyId, Name};
 use crate::ops;
 use crate::store::Point;
 
@@ -33,6 +35,7 @@ struct KeysBody {
 
 #[derive(Serialize)]
 struct KeySummary {
+    id: KeyId,
     name: String,
     created_at: i64,
     last_used_at: Option<i64>,
@@ -53,6 +56,7 @@ pub(super) struct CreateRequest {
 #[derive(Serialize)]
 struct IssuedBody {
     id: String,
+    key_id: KeyId,
     name: String,
     key: String,
     snippets: Vec<SnippetDto>,
@@ -95,11 +99,11 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx, headers: HeaderMap) -
         .map(|key| {
             let last = last_used
                 .iter()
-                .find(|(name, _)| *name == key.name)
+                .find(|(id, _)| *id == key.id)
                 .map(|(_, at)| *at);
             let mine: Vec<&Point> = points
                 .iter()
-                .filter(|point| point.key.as_deref() == Some(key.name.as_str()))
+                .filter(|point| point.key_id.as_ref() == Some(&key.id))
                 .collect();
             let mut days = vec![0_i64; usize::try_from(UNUSED_DAYS).unwrap_or(30)];
             for point in &mine {
@@ -116,6 +120,7 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx, headers: HeaderMap) -
             let idle_days =
                 (ctx.now - idle_since > UNUSED_DAYS * DAY).then(|| (ctx.now - idle_since) / DAY);
             KeySummary {
+                id: key.id,
                 name: key.name,
                 created_at: key.created_at,
                 last_used_at: last,
@@ -141,7 +146,6 @@ pub(super) async fn create(
     headers: HeaderMap,
     Json(body): Json<CreateRequest>,
 ) -> Response {
-    let name = body.name.trim().to_owned();
     let raw_url = body.url.trim();
     let url = if raw_url.is_empty() {
         origin(&headers).unwrap_or_default()
@@ -154,13 +158,16 @@ pub(super) async fn create(
         Ok(keys) => keys.into_iter().map(|key| key.name).collect(),
         Err(error) => return failure(&error),
     };
-    if let Err(error) = ops::name::check(&name, &taken) {
-        return field_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "name",
-            format!("Name: {error}"),
-        );
-    }
+    let name = match Name::parse_unique(body.name.trim(), &taken) {
+        Ok(name) => name,
+        Err(error) => {
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "name",
+                format!("Name: {error}"),
+            );
+        }
+    };
     if !Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
         return field_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -170,17 +177,12 @@ pub(super) async fn create(
     }
     let (key_name, base) = (name.clone(), url.clone());
     let issued = ops::with_store(&web.0.home, move |store| {
-        Ok(ops::key::create(
-            store,
-            &key_name,
-            &base,
-            crate::clock::now(),
-        ))
+        Ok(ops::key::create(store, &key_name, &base, clock::now()))
     })
     .await;
     let issued = match issued {
         Ok(Ok(issued)) => issued,
-        Ok(Err(error @ ops::key::Error::Exists(_))) => {
+        Ok(Err(error @ (ops::key::Error::Exists(_) | ops::key::Error::Name(_)))) => {
             return field_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "name",
@@ -197,11 +199,12 @@ pub(super) async fn create(
         return failure(&error);
     }
     let id = URL_SAFE_NO_PAD.encode(bytes);
+    let display_name = name.into_inner();
     web.issued().insert(
         id.clone(),
         Issued {
             created_at: ctx.now,
-            name: name.clone(),
+            name: display_name.clone(),
         },
     );
     let snippets = issued
@@ -221,7 +224,8 @@ pub(super) async fn create(
         .collect();
     Json(IssuedBody {
         id,
-        name,
+        key_id: issued.id,
+        name: display_name,
         key: issued.key,
         snippets,
         expires_in_secs: ISSUED_SECS,
@@ -238,11 +242,18 @@ pub(super) async fn done(State(web): State<Web>, Path(id): Path<String>) -> Resp
     Json(ActionResult { message }).into_response()
 }
 
-pub(super) async fn revoke(State(web): State<Web>, Path(name): Path<String>) -> Response {
-    let wanted = name.clone();
-    match ops::with_store(&web.0.home, move |store| store.revoke_key(&wanted)).await {
+pub(super) async fn revoke(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let key_id = KeyId::from_stored(id);
+    let lookup_id = key_id.clone();
+    let existing = match ops::with_store(&web.0.home, move |store| store.key(&lookup_id)).await {
+        Ok(Some(key)) => key,
+        Ok(None) => return error_json(StatusCode::NOT_FOUND, "key not found"),
+        Err(error) => return failure(&error),
+    };
+    let now = clock::now();
+    match ops::with_store(&web.0.home, move |store| store.revoke_key(&key_id, now)).await {
         Ok(true) => Json(ActionResult {
-            message: format!("Revoked {name}."),
+            message: format!("Revoked {}.", existing.name),
         })
         .into_response(),
         Ok(false) => error_json(StatusCode::NOT_FOUND, "key not found"),
@@ -253,7 +264,7 @@ pub(super) async fn revoke(State(web): State<Web>, Path(name): Path<String>) -> 
 impl Web {
     fn issued(&self) -> MutexGuard<'_, HashMap<String, Issued>> {
         let mut issued = super::lock(&self.0.issued);
-        let now = crate::clock::now();
+        let now = clock::now();
         issued.retain(|_, shown| now - shown.created_at < ISSUED_SECS);
         issued
     }
