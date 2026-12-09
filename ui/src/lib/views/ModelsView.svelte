@@ -3,7 +3,7 @@
   import { compact, count } from "../format";
   import { router } from "../router.svelte";
   import { toast } from "../toast.svelte";
-  import type { ModelRow, ModelsBody, RouteInfo } from "../types";
+  import type { ModelRow, ModelsBody, ModelsRefreshBody, RouteInfo } from "../types";
 
   interface Props {
     refreshNonce: number;
@@ -44,16 +44,13 @@
   async function refreshCatalog() {
     refreshing = true;
     try {
-      const res = await api<{ updated: number; failed: number }>("/models/refresh", {
+      const res = await api<ModelsRefreshBody>("/models/refresh", {
         method: "POST",
       });
-      if (res.failed > 0) {
-        toast.push(
-          `Refreshed ${res.updated} accounts, ${res.failed} failed`,
-          "warn",
-        );
+      if (res.warn && res.failed.length > 0) {
+        toast.push(`${res.message} Failed: ${res.failed.join(", ")}`, "warn", 6000);
       } else {
-        toast.push(`Refreshed catalog from ${res.updated} accounts`, "ok");
+        toast.push(res.message, res.warn ? "warn" : "ok");
       }
       await load();
       onMutated();
