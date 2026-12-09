@@ -78,16 +78,17 @@ pub(crate) fn router_with_events(
         .route("/accounts", get(accounts::list).post(accounts::create))
         .route("/accounts/methods", get(accounts::methods))
         .route(
-            "/accounts/{name}",
+            "/accounts/{id}",
             get(accounts::detail).delete(accounts::remove),
         )
-        .route("/accounts/{name}/login", post(accounts::sign_in_again))
-        .route("/accounts/{name}/usage", post(accounts::refresh_usage))
+        .route("/accounts/{id}/login", post(accounts::sign_in_again))
+        .route("/accounts/{id}/usage", post(accounts::refresh_usage))
         .route(
-            "/accounts/{name}/models",
+            "/accounts/{id}/models",
             post(accounts::refresh_account_models),
         )
-        .route("/accounts/{name}/rename", post(accounts::rename))
+        .route("/accounts/{id}/rename", post(accounts::rename))
+        .route("/accounts/{id}/unblock", post(accounts::unblock))
         .route("/logins", get(login::list))
         .route("/logins/{id}", get(login::get))
         .route("/logins/{id}/paste", post(login::paste))
@@ -97,7 +98,7 @@ pub(crate) fn router_with_events(
         .route("/models/refresh", post(models::refresh))
         .route("/keys", get(keys::list).post(keys::create))
         .route("/keys/issued/{id}/done", post(keys::done))
-        .route("/keys/{name}", delete(keys::revoke))
+        .route("/keys/{id}", delete(keys::revoke))
         .route_layer(middleware::from_fn_with_state(web.clone(), auth::require));
 
     let api = Router::new()

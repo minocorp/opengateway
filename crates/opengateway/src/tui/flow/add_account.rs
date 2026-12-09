@@ -8,8 +8,9 @@ use crate::account::{Account, Secret};
 use crate::clock;
 use crate::display::{method_text, provider_title};
 use crate::format::{self, Clock};
+use crate::id::{AccountId, Name};
+use crate::ops;
 use crate::ops::snapshot::Snapshot;
-use crate::ops::{self, name};
 use crate::provider::{Billing, Kind, Method, Prompt, Provider};
 use crate::tui::action::{Command, Effect, Reply, Tone};
 use crate::tui::jobs::{JobDone, LoginHandle, Models, Output, Work};
@@ -52,6 +53,7 @@ enum Focus {
 enum Mode {
     New,
     Again {
+        id: AccountId,
         name: String,
         kind: Kind,
         endpoint: Option<(String, String)>,
@@ -78,7 +80,7 @@ pub(crate) struct AddAccount {
     name: TextField,
     session: Option<Session>,
     login_error: Option<String>,
-    saved: Option<String>,
+    saved: Option<(AccountId, String)>,
     summary: String,
 }
 
@@ -117,6 +119,7 @@ impl AddAccount {
         };
         Self {
             mode: Mode::Again {
+                id: account.id.clone(),
                 name: account.name.clone(),
                 kind: account.kind,
                 endpoint,
@@ -273,6 +276,7 @@ impl AddAccount {
             | Command::RefreshModels
             | Command::Relogin
             | Command::Rename
+            | Command::Unblock
             | Command::Remove
             | Command::CopySettings
             | Command::FilterAccount
@@ -386,7 +390,8 @@ impl AddAccount {
     fn save(&self, kind: Kind, secret: Secret) -> Effect {
         match &self.mode {
             Mode::New => Effect::AddAccount { kind, secret },
-            Mode::Again { name, .. } => Effect::Relogin {
+            Mode::Again { id, name, .. } => Effect::Relogin {
+                id: id.clone(),
                 name: name.clone(),
                 secret,
             },
@@ -423,22 +428,23 @@ impl AddAccount {
     }
 
     fn finish(&mut self, snapshot: &Snapshot) -> Reply {
-        let (Mode::New, Some(saved)) = (&self.mode, &self.saved) else {
+        let (Mode::New, Some((saved_id, saved_name))) = (&self.mode, &self.saved) else {
             return Reply::Close;
         };
         let new = self.name.value().trim().to_owned();
-        if &new == saved {
+        if &new == saved_name {
             return Reply::Close;
         }
         let taken: Vec<String> = snapshot
             .account_names()
             .into_iter()
-            .filter(|existing| existing != saved)
+            .filter(|existing| existing != saved_name)
             .collect();
-        match name::check(&new, &taken) {
-            Ok(()) => Reply::CloseDo(Effect::Rename {
-                old: saved.clone(),
-                new,
+        match Name::parse_unique(&new, &taken) {
+            Ok(parsed) => Reply::CloseDo(Effect::Rename {
+                id: saved_id.clone(),
+                old: saved_name.clone(),
+                new: parsed,
             }),
             Err(error) => {
                 self.name.set_error(format::capitalize(&error.to_string()));
@@ -455,6 +461,7 @@ impl AddAccount {
                 .is_some_and(|s| s.handle.id == done.id),
             Work::AddAccount | Work::Relogin => self.step == Step::Saving,
             Work::Rename
+            | Work::Unblock
             | Work::Remove
             | Work::RefreshUsage
             | Work::RefreshModels
@@ -485,7 +492,7 @@ impl AddAccount {
                 }
                 None => Reply::None,
             },
-            Ok(Output::Saved { name, models }) => {
+            Ok(Output::Saved { id, name, models }) => {
                 self.summary = match models {
                     Models::Count(count) => format!(
                         "Added {name}. {} available.",
@@ -494,7 +501,7 @@ impl AddAccount {
                     Models::Failed(why) => format!("Added {name}. The model list failed: {why}"),
                 };
                 self.name.set_value(&name);
-                self.saved = Some(name);
+                self.saved = Some((id, name));
                 self.step = Step::Done;
                 Reply::None
             }
@@ -505,6 +512,7 @@ impl AddAccount {
             }
             Ok(
                 Output::Renamed { .. }
+                | Output::Unblocked(_)
                 | Output::Removed(_)
                 | Output::UsageRefreshed(_)
                 | Output::ModelsRefreshed { .. }
@@ -529,6 +537,7 @@ impl AddAccount {
                 Reply::Toast(Tone::Error, work.failure().to_owned())
             }
             Work::Rename
+            | Work::Unblock
             | Work::Remove
             | Work::RefreshUsage
             | Work::RefreshModels

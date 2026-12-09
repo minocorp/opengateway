@@ -9,15 +9,14 @@
   import Drawer from "./Drawer.svelte";
 
   interface Props {
-    accountName: string | null;
+    accountId: string | null;
     onClose: () => void;
     onMutated: () => void;
-    onRenamed: (nextName: string) => void;
     onStartLogin: (loginId: string) => void;
     onInspectRequest: (id: number) => void;
   }
 
-  let { accountName, onClose, onMutated, onRenamed, onStartLogin, onInspectRequest }: Props = $props();
+  let { accountId, onClose, onMutated, onStartLogin, onInspectRequest }: Props = $props();
 
   let detail = $state<AccountDetailBody | null>(null);
   let loading = $state(false);
@@ -30,11 +29,11 @@
   let pastedSecret = $state("");
   let confirmRemove = $state(false);
 
-  async function load(name: string) {
+  async function load(id: string) {
     loading = true;
     error = null;
     try {
-      detail = await api<AccountDetailBody>(`/accounts/${encodeURIComponent(name)}`);
+      detail = await api<AccountDetailBody>(`/accounts/${encodeURIComponent(id)}`);
     } catch (err) {
       error = err instanceof ApiError ? err.message : "Failed to load account";
     } finally {
@@ -43,16 +42,16 @@
   }
 
   $effect(() => {
-    const name = accountName;
+    const id = accountId;
     renaming = false;
     pastingSecret = false;
     pastedSecret = "";
     confirmRemove = false;
-    if (!name) {
+    if (!id) {
       detail = null;
       return;
     }
-    void load(name);
+    void load(id);
   });
 
   async function refreshUsage() {
@@ -60,11 +59,11 @@
     busyAction = "usage";
     try {
       const res = await api<ActionResult>(
-        `/accounts/${encodeURIComponent(detail.name)}/usage`,
+        `/accounts/${encodeURIComponent(detail.id)}/usage`,
         { method: "POST" },
       );
       toast.push(res.message, res.warn ? "warn" : "ok");
-      await load(detail.name);
+      await load(detail.id);
       onMutated();
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : "Quota refresh failed", "bad");
@@ -78,14 +77,32 @@
     busyAction = "models";
     try {
       const res = await api<ActionResult>(
-        `/accounts/${encodeURIComponent(detail.name)}/models`,
+        `/accounts/${encodeURIComponent(detail.id)}/models`,
         { method: "POST" },
       );
       toast.push(res.message, res.warn ? "warn" : "ok");
-      await load(detail.name);
+      await load(detail.id);
       onMutated();
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : "Model refresh failed", "bad");
+    } finally {
+      busyAction = null;
+    }
+  }
+
+  async function clearLimits() {
+    if (!detail) return;
+    busyAction = "unblock";
+    try {
+      const res = await api<ActionResult>(
+        `/accounts/${encodeURIComponent(detail.id)}/unblock`,
+        { method: "POST" },
+      );
+      toast.push(res.message, res.warn ? "warn" : "ok");
+      await load(detail.id);
+      onMutated();
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Failed to clear limits", "bad");
     } finally {
       busyAction = null;
     }
@@ -101,7 +118,7 @@
     busyAction = "login";
     try {
       const res = await api<CreateAccountResponse>(
-        `/accounts/${encodeURIComponent(detail.name)}/login`,
+        `/accounts/${encodeURIComponent(detail.id)}/login`,
         { method: "POST", body: {} },
       );
       if (res.status === "login") {
@@ -119,14 +136,14 @@
     if (!detail || !pastedSecret.trim()) return;
     busyAction = "secret";
     try {
-      const res = await api<ActionResult>(`/accounts/${encodeURIComponent(detail.name)}/login`, {
+      const res = await api<ActionResult>(`/accounts/${encodeURIComponent(detail.id)}/login`, {
         method: "POST",
         body: { secret: pastedSecret.trim() },
       });
       pastingSecret = false;
       pastedSecret = "";
       toast.push(res.message, res.warn ? "warn" : "ok");
-      await load(detail.name);
+      await load(detail.id);
       onMutated();
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : "Failed to update credential", "bad");
@@ -145,14 +162,13 @@
     busyAction = "rename";
     try {
       const res = await api<ActionResult>(
-        `/accounts/${encodeURIComponent(detail.name)}/rename`,
+        `/accounts/${encodeURIComponent(detail.id)}/rename`,
         { method: "POST", body: { new_name: target } },
       );
-      const next = res.name ?? target;
       renaming = false;
       toast.push(res.message, res.warn ? "warn" : "ok");
+      await load(detail.id);
       onMutated();
-      onRenamed(next);
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : "Rename failed", "bad");
     } finally {
@@ -164,7 +180,7 @@
     if (!detail) return;
     busyAction = "remove";
     try {
-      const res = await api<ActionResult>(`/accounts/${encodeURIComponent(detail.name)}`, {
+      const res = await api<ActionResult>(`/accounts/${encodeURIComponent(detail.id)}`, {
         method: "DELETE",
       });
       confirmRemove = false;
@@ -180,8 +196,8 @@
 </script>
 
 <Drawer
-  open={accountName !== null}
-  title={detail ? detail.name : accountName ?? "Account"}
+  open={accountId !== null}
+  title={detail ? detail.name : "Account"}
   subtitle={detail ? `${detail.provider_title} — ${detail.kind}` : undefined}
   {onClose}
 >
@@ -209,6 +225,16 @@
             onclick={startSignIn}
           >
             {detail.sign_in_mode === "paste" ? "Update key" : "Sign in"}
+          </button>
+        {/if}
+        {#if detail.state.can_unblock}
+          <button
+            type="button"
+            class="btn"
+            disabled={busyAction !== null}
+            onclick={clearLimits}
+          >
+            {busyAction === "unblock" ? "Clearing..." : "Clear limits"}
           </button>
         {/if}
         {#if detail.can_refresh_usage}
@@ -389,7 +415,7 @@
               class="model-line"
               onclick={() => {
                 onClose();
-                router.go("/logs", { model: m, account: detail?.name });
+                router.go("/logs", { model: m, account_id: detail?.id });
               }}
             >
               {m}

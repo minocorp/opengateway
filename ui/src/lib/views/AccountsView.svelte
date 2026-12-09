@@ -7,12 +7,12 @@
 
   interface Props {
     refreshNonce: number;
-    selectedName: string | null;
+    selectedId: string | null;
     onOpenAddAccount: () => void;
-    onInspectAccount: (name: string) => void;
+    onInspectAccount: (id: string) => void;
   }
 
-  let { refreshNonce, selectedName, onOpenAddAccount, onInspectAccount }: Props = $props();
+  let { refreshNonce, selectedId, onOpenAddAccount, onInspectAccount }: Props = $props();
 
   let data = $state<AccountsBody | null>(null);
   let loading = $state(true);
@@ -181,7 +181,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each filtered as acct (acct.name)}
+          {#each filtered as acct (acct.id)}
             {@const tightest = acct.windows.reduce(
               (best, w) =>
                 best === null || (w.used ?? -1) > (best.used ?? -1) ? w : best,
@@ -189,8 +189,8 @@
             )}
             <tr
               class="clickable"
-              class:selected={selectedName === acct.name}
-              onclick={() => onInspectAccount(acct.name)}
+              class:selected={selectedId === acct.id}
+              onclick={() => onInspectAccount(acct.id)}
             >
               <td class="mono truncate" title={acct.name}>
                 <span class="cell-primary">{acct.name}</span>

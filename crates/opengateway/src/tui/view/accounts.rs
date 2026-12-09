@@ -9,6 +9,7 @@ use crate::display::{
     Health, PROVIDERS, health, kind_label, provider_title, rank, tightest, window_label,
 };
 use crate::format;
+use crate::id::AccountId;
 use crate::provider::{Billing, Provider, Scope, can_query_usage};
 use crate::select;
 use crate::tui::action::{Command, Effect, Reply, Tone};
@@ -80,7 +81,7 @@ fn rows(entries: &[Entry<'_>]) -> Vec<Row> {
     entries
         .iter()
         .map(|entry| match entry {
-            Entry::Account(account) => Some(account.name.clone()),
+            Entry::Account(account) => Some(account.id.as_str().to_owned()),
             Entry::Header(_) | Entry::Spacer => None,
         })
         .collect()
@@ -96,8 +97,8 @@ impl State {
     }
 
     pub(crate) fn selected<'a>(&self, env: &Env<'a>) -> Option<&'a Account> {
-        let name = self.list.selected()?;
-        env.snapshot.account(name)
+        let id = AccountId::from_stored(self.list.selected()?.to_owned());
+        env.snapshot.account(&id)
     }
 
     pub(crate) fn sync(&mut self, env: &Env<'_>) {
@@ -133,6 +134,7 @@ impl State {
             Command::Select => return self.menu(env),
             Command::Relogin => return self.with_selected(env, relogin),
             Command::Rename => return self.with_selected(env, rename(env)),
+            Command::Unblock => return self.with_selected(env, unblock(env)),
             Command::Remove => return self.with_selected(env, remove),
             Command::RefreshUsage => return self.with_selected(env, refresh_usage),
             Command::Quit
@@ -177,31 +179,35 @@ impl State {
                 ..item("Refresh usage", Command::RefreshUsage)
             }
         };
-        Reply::Push(Modal::Menu(Menu::new(
-            account.name.clone(),
-            if matches!(health(account, env.clock.now), Health::SignedOut(_)) {
-                vec![
-                    item("Sign in again", Command::Relogin),
-                    refresh,
-                    item("Rename", Command::Rename),
-                    item("Remove", Command::Remove),
-                ]
-            } else if refresh.unavailable.is_none() {
-                vec![
-                    refresh,
-                    item("Rename", Command::Rename),
-                    item("Sign in again", Command::Relogin),
-                    item("Remove", Command::Remove),
-                ]
-            } else {
-                vec![
-                    item("Rename", Command::Rename),
-                    item("Sign in again", Command::Relogin),
-                    refresh,
-                    item("Remove", Command::Remove),
-                ]
-            },
-        )))
+        let clear_limits = item("Clear limits", Command::Unblock);
+        let items = match health(account, env.clock.now) {
+            Health::SignedOut(_) => vec![
+                item("Sign in again", Command::Relogin),
+                refresh,
+                item("Rename", Command::Rename),
+                item("Remove", Command::Remove),
+            ],
+            Health::Limited { .. } => vec![
+                clear_limits,
+                refresh,
+                item("Rename", Command::Rename),
+                item("Sign in again", Command::Relogin),
+                item("Remove", Command::Remove),
+            ],
+            Health::Ready if refresh.unavailable.is_none() => vec![
+                refresh,
+                item("Rename", Command::Rename),
+                item("Sign in again", Command::Relogin),
+                item("Remove", Command::Remove),
+            ],
+            Health::Ready => vec![
+                item("Rename", Command::Rename),
+                item("Sign in again", Command::Relogin),
+                refresh,
+                item("Remove", Command::Remove),
+            ],
+        };
+        Reply::Push(Modal::Menu(Menu::new(account.name.clone(), items)))
     }
 
     pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, env: &Env<'_>) {
@@ -319,10 +325,25 @@ fn rename(env: &Env<'_>) -> impl FnOnce(&Account) -> Reply {
     move |account| {
         Reply::Push(Modal::Rename(Rename::new(
             "Rename account",
+            account.id.clone(),
             &account.name,
             taken,
-            |old, new| Effect::Rename { old, new },
+            |id, old, new| Effect::Rename { id, old, new },
         )))
+    }
+}
+
+fn unblock(env: &Env<'_>) -> impl FnOnce(&Account) -> Reply {
+    let now = env.clock.now;
+    move |account| {
+        if matches!(health(account, now), Health::Limited { .. }) {
+            Reply::Do(Effect::Unblock {
+                id: account.id.clone(),
+                name: account.name.clone(),
+            })
+        } else {
+            Reply::Toast(Tone::Info, format!("{} has no active limits", account.name))
+        }
     }
 }
 
@@ -331,13 +352,19 @@ fn remove(account: &Account) -> Reply {
         format!("Remove {}?", account.name),
         "OpenGateway forgets its login. You can add it again later.",
         "Remove",
-        Effect::Remove(account.name.clone()),
+        Effect::Remove {
+            id: account.id.clone(),
+            name: account.name.clone(),
+        },
     )))
 }
 
 fn refresh_usage(account: &Account) -> Reply {
     if can_query_usage(account.kind) {
-        Reply::Do(Effect::RefreshUsage(account.name.clone()))
+        Reply::Do(Effect::RefreshUsage {
+            id: account.id.clone(),
+            name: account.name.clone(),
+        })
     } else {
         Reply::Toast(
             Tone::Error,
@@ -371,7 +398,7 @@ fn status_spans(account: &Account, env: &Env<'_>, theme: Theme) -> Vec<Span<'sta
         Health::Limited { reset_at, .. } => vec![
             Span::styled(format::fit("limited", BAR_CELLS + 2 + 4), theme.warn()),
             Span::raw("  "),
-            Span::raw(clock.until(reset_at)),
+            Span::raw(reset_at.map_or_else(String::new, |at| clock.until(at))),
         ],
         Health::Ready => match account.usage.as_ref().and_then(tightest) {
             Some(window) => {
@@ -416,15 +443,11 @@ pub(crate) fn detail_lines(account: &Account, env: &Env<'_>, width: usize) -> Ve
                 Scope::Account => "Limited".to_owned(),
                 Scope::Family(family) => format!("Limited for {family} models"),
             };
-            lines.extend(problem(
-                &format!(
-                    "{what} until {}, in {}",
-                    clock.when(reset_at),
-                    clock.until(reset_at)
-                ),
-                width,
-                theme.warn(),
-            ));
+            let message = match reset_at {
+                Some(at) => format!("{what} until {}, in {}", clock.when(at), clock.until(at)),
+                None => format!("{what}. Press u to clear when ready."),
+            };
+            lines.extend(problem(&message, width, theme.warn()));
             lines.push(Line::raw(""));
         }
         Health::Ready => {}
@@ -481,7 +504,7 @@ pub(crate) fn detail_lines(account: &Account, env: &Env<'_>, width: usize) -> Ve
         .snapshot
         .five_hours
         .iter()
-        .find(|used| used.account == account.name && used.requests > 0)
+        .find(|used| used.account_id == account.id && used.requests > 0)
     {
         lines.push(Line::raw(""));
         lines.push(heading("Last 5 hours"));
@@ -546,7 +569,7 @@ fn recent_sessions(account: &Account, env: &Env<'_>) -> Vec<Line<'static>> {
         let Some(session) = row.session.as_deref() else {
             continue;
         };
-        if row.account.as_deref() != Some(account.name.as_str()) || seen.contains(&session) {
+        if row.account_id.as_ref() != Some(&account.id) || seen.contains(&session) {
             continue;
         }
         seen.push(session);
@@ -565,7 +588,7 @@ fn recent_errors(account: &Account, env: &Env<'_>, width: usize) -> Vec<Line<'st
         .log
         .iter()
         .rev()
-        .filter(|row| row.account.as_deref() == Some(account.name.as_str()))
+        .filter(|row| row.account_id.as_ref() == Some(&account.id))
         .filter(|row| {
             row.status >= 400 && row.reason != "limit" && !row.is_capability_negotiation()
         })

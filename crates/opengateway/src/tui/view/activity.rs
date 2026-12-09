@@ -151,6 +151,7 @@ impl State {
             | Command::Add
             | Command::Relogin
             | Command::Rename
+            | Command::Unblock
             | Command::Remove
             | Command::RefreshUsage
             | Command::RefreshModels

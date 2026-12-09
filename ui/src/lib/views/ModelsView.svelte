@@ -172,13 +172,13 @@
                 <span class="cell-primary">{row.id}</span>
               </td>
               <td class="truncate" title={route.target ?? route.message}>
-                {#if route.target}
+                {#if route.target && route.target_id}
                   <button
                     type="button"
                     class="btn-link mono"
                     onclick={(e) => {
                       e.stopPropagation();
-                      if (route.target) onInspectAccount(route.target);
+                      if (route.target_id) onInspectAccount(route.target_id);
                     }}
                   >
                     {route.target}

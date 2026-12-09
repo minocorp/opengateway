@@ -12,6 +12,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::{Web, auth, error_json, failure};
+use crate::id::{AccountId, KeyId};
 use crate::ops;
 use crate::ops::log::Filter;
 use crate::store::LogRow;
@@ -90,11 +91,15 @@ fn tone_of(row: &LogRow) -> &'static str {
 pub(super) struct LogItem {
     pub(super) id: i64,
     pub(super) ts: i64,
+    pub(super) key_id: Option<KeyId>,
     pub(super) key: Option<String>,
+    pub(super) key_deleted: bool,
     pub(super) session: Option<String>,
     pub(super) api: String,
     pub(super) model: String,
+    pub(super) account_id: Option<AccountId>,
     pub(super) account: Option<String>,
+    pub(super) account_deleted: bool,
     pub(super) reason: String,
     pub(super) status: u16,
     pub(super) tone: &'static str,
@@ -112,11 +117,15 @@ impl From<&LogRow> for LogItem {
         Self {
             id: row.id,
             ts: row.ts,
+            key_id: row.key_id.clone(),
             key: row.key.clone(),
+            key_deleted: row.key_deleted,
             session: row.session.clone(),
             api: row.api.clone(),
             model: row.model.clone(),
+            account_id: row.account_id.clone(),
             account: row.account.clone(),
+            account_deleted: row.account_deleted,
             reason: row.reason.clone(),
             status: row.status,
             tone: tone_of(row),
@@ -148,7 +157,9 @@ struct Scan {
 struct LogQuery {
     filter: Filter,
     outcome: Outcome,
+    account_id: Option<AccountId>,
     account: Option<String>,
+    key_id: Option<KeyId>,
     key: Option<String>,
     model: Option<String>,
     api: Option<String>,
@@ -167,7 +178,9 @@ impl LogQuery {
         Self {
             filter: Filter::parse_loose(q),
             outcome: Outcome::parse(query.get("outcome").map(String::as_str)),
+            account_id: param("account_id").map(AccountId::from_stored),
             account: param("account"),
+            key_id: param("key_id").map(KeyId::from_stored),
             key: param("key"),
             model: param("model"),
             api: param("api"),
@@ -177,7 +190,9 @@ impl LogQuery {
     fn is_filtered(&self) -> bool {
         !self.filter.is_empty()
             || self.outcome != Outcome::All
+            || self.account_id.is_some()
             || self.account.is_some()
+            || self.key_id.is_some()
             || self.key.is_some()
             || self.model.is_some()
             || self.api.is_some()
@@ -187,8 +202,18 @@ impl LogQuery {
         if !self.filter.matches(row) || !self.outcome.matches(row) {
             return false;
         }
+        if let Some(account_id) = &self.account_id
+            && row.account_id.as_ref() != Some(account_id)
+        {
+            return false;
+        }
         if let Some(account) = &self.account
             && row.account.as_deref() != Some(account.as_str())
+        {
+            return false;
+        }
+        if let Some(key_id) = &self.key_id
+            && row.key_id.as_ref() != Some(key_id)
         {
             return false;
         }
@@ -523,22 +548,33 @@ pub(super) async fn session(State(web): State<Web>, Path(id): Path<String>) -> R
 fn build_turns(rows: &[LogRow]) -> (Vec<SessionTurn>, Vec<String>, usize) {
     let mut accounts: Vec<String> = Vec::new();
     let mut moves = 0;
-    let mut previous: Option<&str> = None;
+    let mut previous: Option<(Option<&AccountId>, &str)> = None;
     let mut turns = Vec::with_capacity(rows.len());
     for row in rows {
-        let account = row.account.as_deref();
-        let moved_from = match (previous, account) {
-            (Some(before), Some(now)) if before != now => {
-                moves += 1;
-                Some(before.to_owned())
+        let current = row
+            .account
+            .as_deref()
+            .map(|name| (row.account_id.as_ref(), name));
+        let moved_from = match (previous, current) {
+            (Some((prev_id, prev_name)), Some((cur_id, cur_name))) => {
+                let same = match (prev_id, cur_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => prev_name == cur_name,
+                };
+                if same {
+                    None
+                } else {
+                    moves += 1;
+                    Some(prev_name.to_owned())
+                }
             }
             _ => None,
         };
-        if let Some(account) = account {
-            if !accounts.iter().any(|known| known == account) {
-                accounts.push(account.to_owned());
+        if let Some((cur_id, cur_name)) = current {
+            if !accounts.iter().any(|known| known == cur_name) {
+                accounts.push(cur_name.to_owned());
             }
-            previous = Some(account);
+            previous = Some((cur_id, cur_name));
         }
         let tone = tone_of(row);
         turns.push(SessionTurn {
