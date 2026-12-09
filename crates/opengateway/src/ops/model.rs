@@ -6,7 +6,7 @@ use crate::catalog::{Catalog, Overrides, view};
 use crate::clock;
 use crate::provider::{Balance, list_models, query_balance, query_usage};
 use crate::select::{self, Choice, NoCandidate, Query};
-use proto::features::Features;
+use proto::features::{Feature, Features};
 
 #[derive(Debug)]
 pub(crate) struct Refreshed {
@@ -86,11 +86,14 @@ pub(crate) fn next_in(
     model: &str,
     now: i64,
 ) -> Result<Choice, NoCandidate> {
-    let features = Features::default();
-    let (model, suffix) = select::parse_model(model);
+    let mut features = Features::default();
+    let spec = select::parse_model(model);
+    if let Some(effort) = spec.effort {
+        features.insert(Feature::Effort(effort));
+    }
     let query = Query {
-        model,
-        suffix,
+        model: spec.id,
+        billing: spec.billing,
         features: &features,
         pinned: None,
         skip: &[],

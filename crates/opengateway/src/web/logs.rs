@@ -192,7 +192,7 @@ impl LogQuery {
         }
         if let Some(model) = &self.model
             && row.model != *model
-            && crate::select::parse_model(&row.model).0 != model.as_str()
+            && crate::select::parse_model(&row.model).id != model.as_str()
         {
             return false;
         }

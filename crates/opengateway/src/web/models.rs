@@ -70,7 +70,7 @@ pub(super) async fn list(
     };
     let mut used: HashMap<String, i64> = HashMap::new();
     for point in &points {
-        let (model_id, _) = crate::select::parse_model(&point.model);
+        let model_id = crate::select::parse_model(&point.model).id;
         *used.entry(model_id.to_owned()).or_default() += 1;
     }
     let words: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
