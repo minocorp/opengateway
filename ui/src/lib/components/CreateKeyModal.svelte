@@ -14,6 +14,7 @@
   let { open, onClose, onCreated }: Props = $props();
 
   let name = $state("");
+  let url = $state("");
   let busy = $state(false);
   let error = $state<string | null>(null);
   let issued = $state<IssuedKeyBody | null>(null);
@@ -22,6 +23,7 @@
   $effect(() => {
     if (open && !issued) {
       name = "";
+      url = window.location.origin;
       error = null;
       activeSnippet = 0;
     }
@@ -29,13 +31,13 @@
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || !url.trim()) return;
     busy = true;
     error = null;
     try {
       const res = await api<IssuedKeyBody>("/keys", {
         method: "POST",
-        body: { name: name.trim() },
+        body: { name: name.trim(), url: url.trim() },
       });
       issued = res;
       activeSnippet = 0;
@@ -108,8 +110,19 @@
               required
             />
           </label>
+          <label class="field">
+            <span class="field-label">Gateway URL</span>
+            <input
+              type="url"
+              class="input mono"
+              bind:value={url}
+              placeholder="http://localhost:8787"
+              disabled={busy}
+              required
+            />
+          </label>
           <p class="field-hint">
-            Use a name that identifies the client or machine. The secret value is shown once.
+            Address clients use to reach OpenGateway for setup snippets. The secret is shown once.
           </p>
           {#if error}
             <p class="form-error">{error}</p>
@@ -118,7 +131,7 @@
             <button type="button" class="btn" disabled={busy} onclick={onClose}>
               Cancel
             </button>
-            <button type="submit" class="btn btn-primary" disabled={busy || !name.trim()}>
+            <button type="submit" class="btn btn-primary" disabled={busy || !name.trim() || !url.trim()}>
               {busy ? "Creating..." : "Create key"}
             </button>
           </div>
