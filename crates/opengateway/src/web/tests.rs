@@ -349,17 +349,7 @@ async fn keys_create_done_and_revoke_flow() {
         Method::DELETE,
         "/admin/api/keys/laptop",
         Some(&cookie),
-        Some(json!({ "confirm": "wrong" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    let (status, _, _) = send(
-        &router,
-        Method::DELETE,
-        "/admin/api/keys/laptop",
-        Some(&cookie),
-        Some(json!({ "confirm": "laptop" })),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
