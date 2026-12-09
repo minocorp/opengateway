@@ -70,11 +70,6 @@ struct SnippetPartDto {
     body: String,
 }
 
-#[derive(Deserialize)]
-pub(super) struct RevokeRequest {
-    confirm: String,
-}
-
 #[derive(Serialize)]
 struct ActionResult {
     message: String,
@@ -234,18 +229,7 @@ pub(super) async fn done(State(web): State<Web>, Path(id): Path<String>) -> Resp
     Json(ActionResult { message }).into_response()
 }
 
-pub(super) async fn revoke(
-    State(web): State<Web>,
-    Path(name): Path<String>,
-    Json(body): Json<RevokeRequest>,
-) -> Response {
-    if body.confirm.trim() != name {
-        return field_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "confirm",
-            format!("Type {name} to revoke this key."),
-        );
-    }
+pub(super) async fn revoke(State(web): State<Web>, Path(name): Path<String>) -> Response {
     let wanted = name.clone();
     match ops::with_store(&web.0.home, move |store| store.revoke_key(&wanted)).await {
         Ok(true) => Json(ActionResult {

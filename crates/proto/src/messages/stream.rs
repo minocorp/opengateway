@@ -460,6 +460,7 @@ impl StreamEncoder {
                 Origin::Anthropic { signature } => signature,
                 other @ (Origin::AnthropicRedacted { .. }
                 | Origin::OpenAi { .. }
+                | Origin::Devin { .. }
                 | Origin::Plain) => envelope::seal(&other),
             };
             emit(

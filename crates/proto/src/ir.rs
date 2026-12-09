@@ -82,6 +82,10 @@ pub enum Origin {
         id: Option<String>,
         encrypted: Option<String>,
     },
+    Devin {
+        signature: String,
+        signature_type: Option<String>,
+    },
     Plain,
 }
 
