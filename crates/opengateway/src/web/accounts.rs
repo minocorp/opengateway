@@ -118,11 +118,6 @@ pub(super) struct RenameRequest {
     new_name: String,
 }
 
-#[derive(Deserialize)]
-pub(super) struct RemoveRequest {
-    confirm: String,
-}
-
 #[derive(Serialize)]
 struct ActionResult {
     message: String,
@@ -628,18 +623,7 @@ pub(super) async fn rename(
     }
 }
 
-pub(super) async fn remove(
-    State(web): State<Web>,
-    Path(name): Path<String>,
-    Json(body): Json<RemoveRequest>,
-) -> Response {
-    if body.confirm.trim() != name {
-        return field_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "confirm",
-            format!("Type {name} to confirm removal."),
-        );
-    }
+pub(super) async fn remove(State(web): State<Web>, Path(name): Path<String>) -> Response {
     match ops::account::remove(&web.0.home, &name).await {
         Ok(()) => Json(ActionResult {
             message: format!("Removed {name}."),
