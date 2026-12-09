@@ -18,7 +18,7 @@
   let data = $state<KeysBody | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
-  let revoking = $state<string | null>(null);
+  let revoking = $state<{ id: string; name: string } | null>(null);
   let busy = $state(false);
 
   async function load() {
@@ -41,8 +41,8 @@
     if (!revoking) return;
     busy = true;
     try {
-      await api(`/keys/${encodeURIComponent(revoking)}`, { method: "DELETE" });
-      toast.push(`Revoked ${revoking}`);
+      await api(`/keys/${encodeURIComponent(revoking.id)}`, { method: "DELETE" });
+      toast.push(`Revoked ${revoking.name}`);
       revoking = null;
       await load();
       onMutated();
@@ -100,8 +100,8 @@
         </tr>
       </thead>
       <tbody>
-        {#each data.rows as row (row.name)}
-          <tr class="clickable" onclick={() => router.go("/logs", { key: row.name })}>
+        {#each data.rows as row (row.id)}
+          <tr class="clickable" onclick={() => router.go("/logs", { key_id: row.id })}>
             <td class="mono truncate" title={row.name}>
               <span class="cell-primary">{row.name}</span>
             </td>
@@ -128,7 +128,7 @@
                 class="btn-link tone-bad"
                 onclick={(e) => {
                   e.stopPropagation();
-                  revoking = row.name;
+                  revoking = { id: row.id, name: row.name };
                 }}
               >
                 Revoke
@@ -144,7 +144,7 @@
 <ConfirmModal
   open={revoking !== null}
   title="Revoke client key"
-  message={`Revoke ${revoking ?? ""}? Clients using this key will immediately stop authenticating.`}
+  message={`Revoke ${revoking?.name ?? ""}? Clients using this key will immediately stop authenticating.`}
   confirmLabel="Revoke key"
   danger
   {busy}
