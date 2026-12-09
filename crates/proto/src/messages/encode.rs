@@ -116,6 +116,7 @@ fn encode_tools(tools: &[Tool]) -> Result<Vec<ToolOut<'_>>, Rejection> {
                 cache_control: None,
             }),
             Tool::Custom { .. } => Err(Rejection::unsupported("custom tool")),
+            Tool::Hosted { kind } => Err(Rejection::unsupported(format!("hosted tool {kind}"))),
         })
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(last) = out.last_mut() {
