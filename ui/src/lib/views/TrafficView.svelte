@@ -27,7 +27,7 @@
     model: "Model",
     account: "Account",
     key: "Key",
-    api: "API",
+    outcome: "Outcome",
   };
 
   async function load() {
@@ -65,7 +65,7 @@
     const dir = sortDir === "desc" ? -1 : 1;
     const metric = (r: BreakdownRow): number => {
       if (sortKey === "requests") return r.requests;
-      if (sortKey === "tokens") return r.input + r.cache_read + r.cache_write + r.output;
+      if (sortKey === "tokens") return r.input + r.output;
       if (sortKey === "cache") return r.cache_ratio ?? -1;
       if (sortKey === "p50") return r.p50_ms ?? -1;
       return r.errors + r.limits;
@@ -77,9 +77,12 @@
   function drillDown(name: string) {
     if (!data) return;
     if (data.by === "model") router.go("/logs", { model: name });
-    else if (data.by === "account") router.go("/logs", { account: name });
-    else if (data.by === "key") router.go("/logs", { key: name });
-    else if (data.by === "api") router.go("/logs", { api: name });
+    else if (data.by === "account" && name !== "(not sent)") router.go("/logs", { account: name });
+    else if (data.by === "key" && name !== "(no key)") router.go("/logs", { key: name });
+    else if (data.by === "outcome") {
+      if (name === "limit" || name === "error") router.go("/logs", { outcome: name });
+      else router.go("/logs");
+    }
   }
 
   const totalTokens = $derived(
@@ -121,7 +124,7 @@
       <Select
         ariaLabel="Group by"
         value={by}
-        options={(data?.bys ?? ["model", "account", "key", "api"]).map((b) => ({
+        options={(data?.bys ?? ["model", "account", "key", "outcome"]).map((b) => ({
           value: b,
           label: `By ${BY_LABELS[b] ?? b}`,
         }))}
@@ -230,7 +233,7 @@
         </thead>
         <tbody>
           {#each sortedBreakdown as row}
-            {@const toks = row.input + row.cache_read + row.cache_write + row.output}
+            {@const toks = row.input + row.output}
             <tr class="clickable" onclick={() => drillDown(row.name)}>
               <td class="mono truncate" title={row.name}>
                 <div class="share-cell">

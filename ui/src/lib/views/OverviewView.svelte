@@ -40,9 +40,9 @@
     if (item.kind === "account") {
       onInspectAccount(item.target);
     } else if (item.kind === "logs_errors") {
-      router.go("/logs", { only: "errors" });
+      router.go("/logs", { outcome: "error" });
     } else if (item.kind === "models") {
-      router.go("/models");
+      router.go("/models", item.target ? { q: item.target } : undefined);
     }
   }
 

@@ -3,7 +3,7 @@
   import { ago, compact, count, duration, percent, resetText, shortDateTime } from "../format";
   import { router } from "../router.svelte";
   import { toast } from "../toast.svelte";
-  import type { AccountDetailBody } from "../types";
+  import type { AccountDetailBody, ActionResult, CreateAccountResponse } from "../types";
   import BurnLineChart from "../charts/BurnLineChart.svelte";
   import ConfirmModal from "./ConfirmModal.svelte";
   import Drawer from "./Drawer.svelte";
@@ -12,11 +12,12 @@
     accountName: string | null;
     onClose: () => void;
     onMutated: () => void;
+    onRenamed: (nextName: string) => void;
     onStartLogin: (loginId: string) => void;
     onInspectRequest: (id: number) => void;
   }
 
-  let { accountName, onClose, onMutated, onStartLogin, onInspectRequest }: Props = $props();
+  let { accountName, onClose, onMutated, onRenamed, onStartLogin, onInspectRequest }: Props = $props();
 
   let detail = $state<AccountDetailBody | null>(null);
   let loading = $state(false);
@@ -58,8 +59,11 @@
     if (!detail) return;
     busyAction = "usage";
     try {
-      await api(`/accounts/${encodeURIComponent(detail.name)}/usage`, { method: "POST" });
-      toast.push("Quota refreshed", "ok");
+      const res = await api<ActionResult>(
+        `/accounts/${encodeURIComponent(detail.name)}/usage`,
+        { method: "POST" },
+      );
+      toast.push(res.message, res.warn ? "warn" : "ok");
       await load(detail.name);
       onMutated();
     } catch (err) {
@@ -73,11 +77,11 @@
     if (!detail) return;
     busyAction = "models";
     try {
-      const res = await api<{ count: number }>(
+      const res = await api<ActionResult>(
         `/accounts/${encodeURIComponent(detail.name)}/models`,
         { method: "POST" },
       );
-      toast.push(`Loaded ${res.count} models`, "ok");
+      toast.push(res.message, res.warn ? "warn" : "ok");
       await load(detail.name);
       onMutated();
     } catch (err) {
@@ -96,11 +100,11 @@
     }
     busyAction = "login";
     try {
-      const res = await api<{ login_id: string | null }>(
+      const res = await api<CreateAccountResponse>(
         `/accounts/${encodeURIComponent(detail.name)}/login`,
         { method: "POST", body: {} },
       );
-      if (res.login_id) {
+      if (res.status === "login") {
         onStartLogin(res.login_id);
       }
     } catch (err) {
@@ -115,13 +119,13 @@
     if (!detail || !pastedSecret.trim()) return;
     busyAction = "secret";
     try {
-      await api(`/accounts/${encodeURIComponent(detail.name)}/login`, {
+      const res = await api<ActionResult>(`/accounts/${encodeURIComponent(detail.name)}/login`, {
         method: "POST",
         body: { secret: pastedSecret.trim() },
       });
       pastingSecret = false;
       pastedSecret = "";
-      toast.push("Credential updated", "ok");
+      toast.push(res.message, res.warn ? "warn" : "ok");
       await load(detail.name);
       onMutated();
     } catch (err) {
@@ -133,20 +137,22 @@
 
   async function submitRename(e: SubmitEvent) {
     e.preventDefault();
-    if (!detail || !newName.trim() || newName.trim() === detail.name) {
+    const target = newName.trim();
+    if (!detail || !target || target === detail.name) {
       renaming = false;
       return;
     }
     busyAction = "rename";
     try {
-      const res = await api<{ name: string }>(
+      const res = await api<ActionResult>(
         `/accounts/${encodeURIComponent(detail.name)}/rename`,
-        { method: "POST", body: { to: newName.trim() } },
+        { method: "POST", body: { new_name: target } },
       );
+      const next = res.name ?? target;
       renaming = false;
-      toast.push(`Renamed to ${res.name}`, "ok");
+      toast.push(res.message, res.warn ? "warn" : "ok");
       onMutated();
-      router.go(`/accounts/${encodeURIComponent(res.name)}`, undefined, true);
+      onRenamed(next);
     } catch (err) {
       toast.push(err instanceof ApiError ? err.message : "Rename failed", "bad");
     } finally {
@@ -158,9 +164,11 @@
     if (!detail) return;
     busyAction = "remove";
     try {
-      await api(`/accounts/${encodeURIComponent(detail.name)}`, { method: "DELETE" });
+      const res = await api<ActionResult>(`/accounts/${encodeURIComponent(detail.name)}`, {
+        method: "DELETE",
+      });
       confirmRemove = false;
-      toast.push(`Removed ${detail.name}`);
+      toast.push(res.message);
       onMutated();
       onClose();
     } catch (err) {

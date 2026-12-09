@@ -1,13 +1,13 @@
 <script lang="ts">
   import { Dialog } from "bits-ui";
   import { api, ApiError } from "../api";
-  import type { MethodOption, MethodsBody } from "../types";
+  import type { CreateAccountResponse, MethodOption, MethodsBody } from "../types";
   import Select from "./Select.svelte";
 
   interface Props {
     open: boolean;
     onClose: () => void;
-    onCreated: (result: { name: string; loginId: string | null }) => void;
+    onCreated: (result: CreateAccountResponse) => void;
   }
 
   let { open, onClose, onCreated }: Props = $props();
@@ -23,8 +23,6 @@
   let secret = $state("");
   let baseUrl = $state("");
   let customApi = $state("");
-  let customModels = $state("");
-  let customHeaders = $state("");
   let busy = $state(false);
   let formError = $state<string | null>(null);
 
@@ -40,39 +38,42 @@
 
   $effect(() => {
     if (!open) return;
+    let alive = true;
     formError = null;
     secret = "";
     baseUrl = "";
-    customModels = "";
-    customHeaders = "";
     nameTouched = false;
-    if (catalog) {
-      if (currentMethod) name = currentMethod.default_name;
-      return;
-    }
-    loading = true;
+    loading = catalog === null;
     loadError = null;
     api<MethodsBody>("/accounts/methods")
       .then((res) => {
+        if (!alive) return;
         catalog = res;
-        if (res.providers.length > 0) {
-          selectedProvider = res.providers[0].provider;
-          const first = res.providers[0].methods[0];
-          if (first) {
-            selectedMethodKey = first.method;
-            name = first.default_name;
+        const prov =
+          res.providers.find((p) => p.provider === selectedProvider) ?? res.providers[0];
+        if (prov) {
+          selectedProvider = prov.provider;
+          const method =
+            prov.methods.find((m) => m.method === selectedMethodKey) ?? prov.methods[0];
+          if (method) {
+            selectedMethodKey = method.method;
+            if (!nameTouched) name = method.default_name;
           }
         }
-        if (res.apis.length > 0) {
+        if (!customApi && res.apis.length > 0) {
           customApi = res.apis[0].id;
         }
       })
       .catch((err) => {
+        if (!alive) return;
         loadError = err instanceof Error ? err.message : "Failed to load providers";
       })
       .finally(() => {
-        loading = false;
+        if (alive) loading = false;
       });
+    return () => {
+      alive = false;
+    };
   });
 
   function onProviderChange(next: string) {
@@ -110,16 +111,14 @@
         payload.secret = secret;
       }
       if (currentMethod.custom) {
-        payload.base_url = baseUrl.trim();
+        payload.url = baseUrl.trim();
         payload.api = customApi;
-        payload.models = customModels;
-        payload.headers = customHeaders;
       }
-      const res = await api<{ name: string; login_id: string | null }>("/accounts", {
+      const res = await api<CreateAccountResponse>("/accounts", {
         method: "POST",
         body: payload,
       });
-      onCreated({ name: res.name, loginId: res.login_id });
+      onCreated(res);
     } catch (err) {
       formError = err instanceof ApiError ? err.message : "Could not add account";
     } finally {
@@ -233,26 +232,6 @@
                 />
               </label>
             </div>
-            <label class="field">
-              <span class="field-label">Models (optional, comma or newline separated)</span>
-              <textarea
-                class="input mono"
-                rows="2"
-                bind:value={customModels}
-                placeholder="Leave blank to query /models"
-                disabled={busy}
-              ></textarea>
-            </label>
-            <label class="field">
-              <span class="field-label">Extra headers (optional, Name: value per line)</span>
-              <textarea
-                class="input mono"
-                rows="2"
-                bind:value={customHeaders}
-                placeholder="X-Custom-Header: value"
-                disabled={busy}
-              ></textarea>
-            </label>
           {/if}
 
           {#if formError}

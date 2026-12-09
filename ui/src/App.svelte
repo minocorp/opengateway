@@ -6,6 +6,7 @@
     AccountsBody,
     ActiveLoginSummary,
     AuthStatus,
+    CreateAccountResponse,
     KeysBody,
     ModelsBody,
   } from "./lib/types";
@@ -92,9 +93,11 @@
   });
 
   $effect(() => {
-    if (router.route.page === "accounts" && router.route.param) {
-      inspectedAccountName = router.route.param;
-    } else if (router.route.page === "accounts" && !router.route.param) {
+    const page = router.route.page;
+    const param = router.route.param;
+    if (page === "accounts" && param) {
+      inspectedAccountName = param;
+    } else {
       inspectedAccountName = null;
     }
   });
@@ -142,13 +145,21 @@
     }
   }
 
-  function handleAccountCreated(res: { name: string; loginId: string | null }) {
+  function handleAccountRenamed(nextName: string) {
+    if (router.route.page === "accounts") {
+      router.go(`/accounts/${encodeURIComponent(nextName)}`, undefined, true);
+    } else {
+      inspectedAccountName = nextName;
+    }
+  }
+
+  function handleAccountCreated(res: CreateAccountResponse) {
     addAccountOpen = false;
     bump();
-    if (res.loginId) {
-      activeLoginId = res.loginId;
+    if (res.status === "login") {
+      activeLoginId = res.login_id;
     } else {
-      toast.push(`Added ${res.name}`, "ok");
+      toast.push(res.message, res.warn ? "warn" : "ok");
     }
   }
 </script>
@@ -156,7 +167,7 @@
 {#if auth === null}
   <div class="boot"></div>
 {:else if !auth.authenticated}
-  <LoginScreen onSignedIn={checkAuth} />
+  <LoginScreen hasToken={auth.has_token} onSignedIn={checkAuth} />
 {:else}
   <div class="shell">
     <Sidebar
@@ -266,8 +277,8 @@
       activeLoginId = null;
       void loadActiveLogins();
     }}
-    onFinished={(name) => {
-      toast.push(`Signed in ${name}`, "ok");
+    onFinished={(res) => {
+      toast.push(res.message ?? `Signed in ${res.name}`, res.warn ? "warn" : "ok");
       bump();
     }}
     onSwitchId={(next) => (activeLoginId = next)}
@@ -289,6 +300,7 @@
     accountName={inspectedAccountName}
     onClose={closeAccountDrawer}
     onMutated={bump}
+    onRenamed={handleAccountRenamed}
     onStartLogin={(id) => (activeLoginId = id)}
     onInspectRequest={(id) => {
       inspectedRequestId = id;

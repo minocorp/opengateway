@@ -138,18 +138,83 @@ struct Scan {
     gave_up: bool,
 }
 
+struct LogQuery {
+    filter: Filter,
+    outcome: Outcome,
+    account: Option<String>,
+    key: Option<String>,
+    model: Option<String>,
+    api: Option<String>,
+}
+
+impl LogQuery {
+    fn from_params(query: &HashMap<String, String>) -> Self {
+        let q = query.get("q").map_or_default(String::as_str);
+        let param = |name: &str| {
+            query
+                .get(name)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            filter: Filter::parse_loose(q),
+            outcome: Outcome::parse(query.get("outcome").map(String::as_str)),
+            account: param("account"),
+            key: param("key"),
+            model: param("model"),
+            api: param("api"),
+        }
+    }
+
+    fn is_filtered(&self) -> bool {
+        !self.filter.is_empty()
+            || self.outcome != Outcome::All
+            || self.account.is_some()
+            || self.key.is_some()
+            || self.model.is_some()
+            || self.api.is_some()
+    }
+
+    fn matches(&self, row: &LogRow) -> bool {
+        if !self.filter.matches(row) || !self.outcome.matches(row) {
+            return false;
+        }
+        if let Some(account) = &self.account
+            && row.account.as_deref() != Some(account.as_str())
+        {
+            return false;
+        }
+        if let Some(key) = &self.key
+            && row.key.as_deref() != Some(key.as_str())
+        {
+            return false;
+        }
+        if let Some(model) = &self.model
+            && row.model != *model
+            && crate::select::parse_model(&row.model).0 != model.as_str()
+        {
+            return false;
+        }
+        if let Some(api) = &self.api
+            && !row.api.eq_ignore_ascii_case(api)
+        {
+            return false;
+        }
+        true
+    }
+}
+
 pub(super) async fn list(
     State(web): State<Web>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let q = query.get("q").cloned().unwrap_or_default();
-    let outcome = Outcome::parse(query.get("outcome").map(String::as_str));
+    let log_query = LogQuery::from_params(&query);
     let before = query
         .get("before")
         .and_then(|text| text.parse::<i64>().ok());
     let after = query.get("after").and_then(|text| text.parse::<i64>().ok());
-    let filter = Filter::parse_loose(&q);
-    let filtered = !q.trim().is_empty() || outcome != Outcome::All;
+    let filtered = log_query.is_filtered();
 
     if let Some(after_id) = after {
         let loaded = ops::with_store(&web.0.home, move |store| {
@@ -165,7 +230,7 @@ pub(super) async fn list(
         let matched: Vec<LogItem> = rows
             .iter()
             .rev()
-            .filter(|row| filter.matches(row) && outcome.matches(row))
+            .filter(|row| log_query.matches(row))
             .take(PAGE_ROWS)
             .map(LogItem::from)
             .collect();
@@ -200,7 +265,7 @@ pub(super) async fn list(
             for row in chunk {
                 cursor = row.id;
                 scanned += 1;
-                if filter.matches(&row) && outcome.matches(&row) {
+                if log_query.matches(&row) {
                     if found.len() == PAGE_ROWS {
                         let next = found.last().map(|last| last.id);
                         return Ok(Scan {
@@ -239,8 +304,7 @@ pub(super) async fn list(
 struct StreamState {
     web: Web,
     headers: HeaderMap,
-    filter: Filter,
-    outcome: Outcome,
+    query: LogQuery,
     rx: tokio::sync::broadcast::Receiver<LogRow>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     tick: tokio::time::Interval,
@@ -252,10 +316,8 @@ pub(super) async fn stream(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let q = query.get("q").cloned().unwrap_or_default();
-    let outcome = Outcome::parse(query.get("outcome").map(String::as_str));
+    let log_query = LogQuery::from_params(&query);
     let after = query.get("after").and_then(|text| text.parse::<i64>().ok());
-    let filter = Filter::parse_loose(&q);
     let rx = web.0.log_events.subscribe();
     let shutdown = web.0.shutdown.clone();
     let backlog = if let Some(after_id) = after {
@@ -271,8 +333,7 @@ pub(super) async fn stream(
     let init = StreamState {
         web,
         headers,
-        filter,
-        outcome,
+        query: log_query,
         rx,
         shutdown,
         tick,
@@ -282,8 +343,7 @@ pub(super) async fn stream(
     let body = stream::unfold(init, |mut st| async move {
         loop {
             if let Some(row) = st.backlog.pop_front() {
-                if st.filter.matches(&row)
-                    && st.outcome.matches(&row)
+                if st.query.matches(&row)
                     && let Ok(json) = serde_json::to_string(&LogItem::from(&row))
                 {
                     return Some((
@@ -312,8 +372,7 @@ pub(super) async fn stream(
                 }
                 recv = st.rx.recv() => match recv {
                     Ok(row) => {
-                        if st.filter.matches(&row)
-                            && st.outcome.matches(&row)
+                        if st.query.matches(&row)
                             && let Ok(json) = serde_json::to_string(&LogItem::from(&row))
                         {
                             return Some((Ok(Event::default().event("log").data(json)), st));

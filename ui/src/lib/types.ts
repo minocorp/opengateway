@@ -426,3 +426,23 @@ export interface IssuedKeyBody {
   snippets: { client: string; parts: { place: string; body: string }[] }[];
   expires_in_secs: number;
 }
+
+export interface ActionResult {
+  message: string;
+  warn?: boolean;
+  name?: string;
+}
+
+export type CreateAccountResponse =
+  | { status: "added"; name: string; message: string; warn: boolean }
+  | { status: "login"; login_id: string };
+
+export interface ModelsRefreshBody {
+  message: string;
+  warn: boolean;
+  failed: string[];
+}
+
+export interface RetryLoginResponse {
+  login_id: string;
+}
