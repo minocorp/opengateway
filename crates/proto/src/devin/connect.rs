@@ -22,17 +22,25 @@ pub struct ConnectError {
 
 impl ConnectError {
     pub fn into_error_body(self) -> ErrorBody {
-        let (status, kind) = match self.code.as_str() {
-            "invalid_argument" | "failed_precondition" | "out_of_range" => {
-                (400, ErrorKind::InvalidRequest)
+        // Devin reports content-policy blocks as Connect permission_denied; mapping them to 403
+        // causes clients such as Claude Code to treat them as authentication failures.
+        let content_policy = self.code == "permission_denied"
+            && self.message.to_ascii_lowercase().contains("content policy");
+        let (status, kind) = if content_policy {
+            (400, ErrorKind::InvalidRequest)
+        } else {
+            match self.code.as_str() {
+                "invalid_argument" | "failed_precondition" | "out_of_range" => {
+                    (400, ErrorKind::InvalidRequest)
+                }
+                "unauthenticated" => (401, ErrorKind::Authentication),
+                "permission_denied" => (403, ErrorKind::Permission),
+                "not_found" => (404, ErrorKind::NotFound),
+                "resource_exhausted" => (429, ErrorKind::RateLimit),
+                "unavailable" => (503, ErrorKind::Overloaded),
+                "deadline_exceeded" => (504, ErrorKind::Server),
+                _ => (502, ErrorKind::Server),
             }
-            "unauthenticated" => (401, ErrorKind::Authentication),
-            "permission_denied" => (403, ErrorKind::Permission),
-            "not_found" => (404, ErrorKind::NotFound),
-            "resource_exhausted" => (429, ErrorKind::RateLimit),
-            "unavailable" => (503, ErrorKind::Overloaded),
-            "deadline_exceeded" => (504, ErrorKind::Server),
-            _ => (502, ErrorKind::Server),
         };
         let message = if self.message.is_empty() {
             self.code
