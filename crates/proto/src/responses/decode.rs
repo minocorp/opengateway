@@ -374,7 +374,9 @@ fn decode_tool(raw: &RawValue) -> Result<Tool, Rejection> {
                 format: tool.format.as_deref().map(raw_json).transpose()?,
             })
         }
-        Some(other) => Err(Rejection::unsupported(format!("tool type {other}"))),
+        Some(other) => Ok(Tool::Hosted {
+            kind: other.to_owned(),
+        }),
         None => Err(Rejection::unsupported("tool without type")),
     }
 }

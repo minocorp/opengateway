@@ -188,6 +188,7 @@ fn encode_tools(tools: &[Tool]) -> Result<Vec<WireTool<'_>>, Rejection> {
                 strict: strict.unwrap_or(false),
             }),
             Tool::Custom { .. } => Err(Rejection::unsupported("custom_tools")),
+            Tool::Hosted { kind } => Err(Rejection::unsupported(format!("hosted tool {kind}"))),
         })
         .collect()
 }

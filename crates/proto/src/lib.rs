@@ -1,3 +1,4 @@
+pub mod adapt;
 pub mod api;
 pub mod chat;
 pub mod codec;

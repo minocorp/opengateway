@@ -3,6 +3,8 @@ pub(crate) mod view;
 
 use std::collections::BTreeMap;
 
+use proto::Note;
+use proto::adapt::nearest_effort;
 use proto::features::{Feature, Features, ThinkingKind};
 use proto::ir::Effort;
 use proto::reject::Rejection;
@@ -60,6 +62,82 @@ impl Route {
             }
         }
     }
+
+    pub(crate) fn resolve_or_adapt<'a>(
+        &'a self,
+        canonical: &'a str,
+        effort: Option<Effort>,
+        fast: bool,
+        thinking: Option<ThinkingKind>,
+    ) -> (&'a str, Vec<Note>) {
+        if let Ok(model) = self.resolve(canonical, effort, fast, thinking) {
+            return (model, Vec::new());
+        }
+        let Self::Variants { default, lanes } = self else {
+            return (canonical, Vec::new());
+        };
+        resolve_variant_fallback(canonical, default.as_deref(), lanes, effort, fast, thinking)
+    }
+}
+
+fn resolve_variant_fallback<'a>(
+    canonical: &'a str,
+    default: Option<&'a str>,
+    lanes: &'a [Lane],
+    mut effort: Option<Effort>,
+    mut fast: bool,
+    mut thinking: Option<ThinkingKind>,
+) -> (&'a str, Vec<Note>) {
+    let mut notes = Vec::new();
+    if thinking == Some(ThinkingKind::Enabled) {
+        thinking = Some(ThinkingKind::Adaptive);
+        notes.push(Note::ThinkingAdjusted);
+        if let Ok(model) = resolve_variant(canonical, default, lanes, effort, fast, thinking) {
+            return (model, notes);
+        }
+    }
+    if fast {
+        let has_fast = lanes.iter().any(|lane| lane.fast);
+        if !has_fast || resolve_variant(canonical, default, lanes, effort, false, thinking).is_ok()
+        {
+            fast = false;
+            notes.push(Note::FastDropped);
+            if let Ok(model) = resolve_variant(canonical, default, lanes, effort, fast, thinking) {
+                return (model, notes);
+            }
+        }
+    }
+    if let Some(requested) = effort {
+        let available: Vec<Effort> = lanes.iter().filter_map(|lane| lane.effort).collect();
+        if let Some(nearest) = nearest_effort(requested, &available)
+            && nearest != requested
+        {
+            effort = Some(nearest);
+            notes.push(Note::EffortAdjusted);
+            if let Ok(model) = resolve_variant(canonical, default, lanes, effort, fast, thinking) {
+                return (model, notes);
+            }
+        }
+        effort = None;
+        notes.push(Note::EffortDropped);
+        if let Ok(model) = resolve_variant(canonical, default, lanes, effort, fast, thinking) {
+            return (model, notes);
+        }
+    }
+    if thinking.is_some() {
+        thinking = None;
+        notes.push(Note::ThinkingDropped);
+        if let Ok(model) = resolve_variant(canonical, default, lanes, effort, fast, thinking) {
+            return (model, notes);
+        }
+    }
+    if fast {
+        notes.push(Note::FastDropped);
+    }
+    let fallback = default
+        .or_else(|| lanes.first().map(|lane| lane.model.as_str()))
+        .unwrap_or(canonical);
+    (fallback, notes)
 }
 
 fn thinking_matches(lane: &Lane, thinking: Option<ThinkingKind>) -> bool {
@@ -233,6 +311,13 @@ impl Capabilities {
         }
         features
             .iter()
+            .find(|feature| self.support(*feature) == Support::No)
+    }
+
+    pub(crate) fn unsupported_hard_feature(&self, features: &Features) -> Option<Feature> {
+        features
+            .iter()
+            .filter(|feature| !feature.is_adaptable())
             .find(|feature| self.support(*feature) == Support::No)
     }
 
@@ -445,6 +530,23 @@ mod tests {
                 Some(ThinkingKind::Enabled)
             ),
             Err(Feature::Thinking(ThinkingKind::Enabled))
+        );
+        assert_eq!(
+            route.resolve_or_adapt("gpt-6.1-sol", Some(Effort::Max), false, None),
+            ("gpt-6-1-sol-high", vec![Note::EffortAdjusted])
+        );
+        assert_eq!(
+            route.resolve_or_adapt("gpt-6.1-sol", Some(Effort::Low), true, None),
+            ("gpt-6-1-sol-low", vec![Note::FastDropped])
+        );
+        assert_eq!(
+            route.resolve_or_adapt(
+                "gpt-6.1-sol",
+                Some(Effort::High),
+                false,
+                Some(ThinkingKind::Enabled)
+            ),
+            ("gpt-6-1-sol-high", vec![Note::ThinkingAdjusted])
         );
     }
 }
