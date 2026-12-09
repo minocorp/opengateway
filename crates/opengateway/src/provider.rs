@@ -295,6 +295,25 @@ impl Kind {
         match (self.provider, self.method) {
             (Provider::Anthropic, Method::Oauth | Method::SetupToken) if api == Api::Messages => {
                 merge_beta(headers, CLAUDE_CODE_BETA);
+                if !headers.contains_key(X_APP) {
+                    insert(headers, X_APP, "cli");
+                }
+                if !headers.contains_key(USER_AGENT) {
+                    insert(headers, USER_AGENT, CLAUDE_CLI_USER_AGENT);
+                }
+            }
+            // Codex subscription backend requires originator and OpenAI-Beta headers.
+            // https://github.com/BodhiSearch/llm-liberty/blob/main/docs/openai-codex.md
+            (Provider::OpenAi, Method::Codex) => {
+                if !headers.contains_key(ORIGINATOR) {
+                    insert(headers, ORIGINATOR, CODEX_ORIGINATOR);
+                }
+                if !headers.contains_key(OPENAI_BETA) {
+                    insert(headers, OPENAI_BETA, CODEX_OPENAI_BETA);
+                }
+                if !headers.contains_key(USER_AGENT) {
+                    insert(headers, USER_AGENT, CODEX_USER_AGENT);
+                }
             }
             (Provider::Moonshot, Method::Plan) => {
                 if !headers.contains_key(USER_AGENT) {
@@ -343,8 +362,15 @@ impl Kind {
 
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CLAUDE_CODE_BETA: &str = "claude-code-20250219";
+const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.85 (external, cli)";
+const CODEX_ORIGINATOR: &str = "codex_cli_rs";
+const CODEX_OPENAI_BETA: &str = "responses=experimental";
+const CODEX_USER_AGENT: &str = "codex_cli_rs/0.0.0";
 const KIMI_CODE_USER_AGENT: &str = "claude-code/1.0";
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const X_APP: HeaderName = HeaderName::from_static("x-app");
+const ORIGINATOR: HeaderName = HeaderName::from_static("originator");
+const OPENAI_BETA: HeaderName = HeaderName::from_static("openai-beta");
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
 

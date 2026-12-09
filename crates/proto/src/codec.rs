@@ -7,6 +7,7 @@ pub struct EncodeOptions {
     pub cache_key: Option<String>,
     pub default_max_output: Option<u32>,
     pub force_stream: bool,
+    pub hoist_instructions: bool,
     pub max_tokens_field: MaxTokensField,
 }
 
@@ -29,6 +30,7 @@ pub enum Note {
     ToolErrorFlagDropped,
     StreamForced,
     SystemPromptNormalized,
+    ToolDescriptionsNormalized,
     HostedToolsDropped,
     CustomToolsWrapped,
     ForeignReasoningDropped,
@@ -52,6 +54,7 @@ impl Note {
             Self::ToolErrorFlagDropped => "tool_result is_error → not representable, content kept",
             Self::StreamForced => "stream forced by upstream",
             Self::SystemPromptNormalized => "system prompt normalized for upstream",
+            Self::ToolDescriptionsNormalized => "tool descriptions normalized for upstream",
             Self::HostedToolsDropped => "hosted tools dropped for upstream",
             Self::CustomToolsWrapped => "custom tools wrapped as function tools",
             Self::ForeignReasoningDropped => "foreign reasoning dropped for upstream",

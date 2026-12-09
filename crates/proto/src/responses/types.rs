@@ -461,6 +461,8 @@ pub(super) struct Numbered<'a> {
 #[derive(Debug, Serialize)]
 pub(super) struct RequestBody<'a> {
     pub model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolOut<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
