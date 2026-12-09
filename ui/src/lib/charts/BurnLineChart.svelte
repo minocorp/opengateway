@@ -33,9 +33,10 @@
     return padT + plotH - c * plotH;
   }
 
-  function stepPath(points: [number, number | null][]): string {
+  function stepPath(points: [number, number | null][], until: number): string {
     let d = "";
     let prev: [number, number] | null = null;
+    let lastTs = -Infinity;
     for (const [ts, val] of points) {
       if (val === null) {
         prev = null;
@@ -49,6 +50,10 @@
         d += `L${x.toFixed(1)} ${prev[1].toFixed(1)} L${x.toFixed(1)} ${y.toFixed(1)} `;
       }
       prev = [x, y];
+      lastTs = ts;
+    }
+    if (prev !== null && until > lastTs) {
+      d += `L${xAt(until).toFixed(1)} ${prev[1].toFixed(1)} `;
     }
     return d;
   }
@@ -67,11 +72,13 @@
     const vals: { label: string; value: number | null; color: string }[] = [];
     burn.series.forEach((s, idx) => {
       let chosen: number | null = null;
-      for (const [ptTs, v] of s.points) {
-        if (ptTs <= ts) {
-          chosen = v;
-        } else {
-          break;
+      if (ts <= s.until) {
+        for (const [ptTs, v] of s.points) {
+          if (ptTs <= ts) {
+            chosen = v;
+          } else {
+            break;
+          }
         }
       }
       vals.push({
@@ -118,7 +125,7 @@
     {/each}
 
     {#each burn.series as s, idx}
-      {@const d = stepPath(s.points)}
+      {@const d = stepPath(s.points, s.until)}
       {#if d}
         <path
           {d}
