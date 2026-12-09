@@ -232,17 +232,34 @@ fn decodes_every_codex_fixture_without_hosted_tools() {
 }
 
 #[test]
-fn rejects_codex_fixtures_with_hosted_tools() {
+fn decodes_codex_fixtures_with_hosted_tools() {
     for name in ["plain-1", "tool-1", "tool-2"] {
-        let error = decode_request(&fixture(&format!("codex/{name}.body.json"))).unwrap_err();
-        assert_eq!(error, Rejection::unsupported("tool type namespace"));
+        let decoded = decode_request(&fixture(&format!("codex/{name}.body.json"))).unwrap();
+        assert!(
+            decoded
+                .tools
+                .iter()
+                .any(|tool| matches!(tool, Tool::Hosted { .. }))
+        );
     }
 }
 
 #[test]
-fn rejects_web_search_tool() {
-    let error = rejection(&minimal(&json!({"tools": [{"type": "web_search"}]})));
-    assert_eq!(error, Rejection::unsupported("tool type web_search"));
+fn decodes_web_search_as_hosted_tool_and_rejects_unadapted_encode() {
+    let decoded = decode_request(
+        minimal(&json!({"tools": [{"type": "web_search"}]}))
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.tools,
+        vec![Tool::Hosted {
+            kind: "web_search".to_owned(),
+        }]
+    );
+    let error = encode_request(&decoded, &EncodeOptions::default()).unwrap_err();
+    assert_eq!(error, Rejection::unsupported("hosted tool web_search"));
 }
 
 #[test]

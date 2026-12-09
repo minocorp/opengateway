@@ -380,7 +380,7 @@ fn decode_tool(raw: &RawValue) -> Result<Tool, Rejection> {
     if let Some(kind) = head.kind
         && kind != "custom"
     {
-        return Err(Rejection::unsupported(format!("server tool {kind}")));
+        return Ok(Tool::Hosted { kind });
     }
     let tool: ToolIn = parse(raw.get(), "tool")?;
     if tool.defer_loading.is_some()
