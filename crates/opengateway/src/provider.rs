@@ -12,8 +12,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use http::HeaderMap;
-use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
+use http::header::{AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
 use proto::Api;
+use proto::adapt::IdentityPolicy;
 
 pub(crate) use error::ProviderError;
 pub(crate) use limit::{Limit, Scope, limit_signal};
@@ -267,9 +268,82 @@ impl Kind {
             }
         }
     }
+
+    pub(crate) fn identity_policy(self) -> IdentityPolicy {
+        match (self.provider, self.method) {
+            // Devin's Codeium backend returns 403 when the system prompt carries Claude Code's
+            // identity preamble.
+            (Provider::Devin, _) => IdentityPolicy::StripClientIdentity,
+            // Anthropic subscription endpoints expect the Claude Code identity preamble when
+            // called from non-Claude-Code clients.
+            (Provider::Anthropic, Method::Oauth | Method::SetupToken) => {
+                IdentityPolicy::RequireClaudeCode
+            }
+            (
+                Provider::Anthropic
+                | Provider::OpenAi
+                | Provider::Zai
+                | Provider::Moonshot
+                | Provider::Custom,
+                _,
+            ) => IdentityPolicy::PassThrough,
+        }
+    }
+
+    pub(crate) fn apply_request_headers(self, api: Api, headers: &mut HeaderMap) {
+        self.sanitize_headers(api, headers);
+        match (self.provider, self.method) {
+            (Provider::Anthropic, Method::Oauth | Method::SetupToken) if api == Api::Messages => {
+                merge_beta(headers, CLAUDE_CODE_BETA);
+            }
+            (Provider::Moonshot, Method::Plan) => {
+                if !headers.contains_key(USER_AGENT) {
+                    insert(headers, USER_AGENT, KIMI_CODE_USER_AGENT);
+                }
+            }
+            (
+                Provider::Anthropic
+                | Provider::OpenAi
+                | Provider::Devin
+                | Provider::Zai
+                | Provider::Moonshot
+                | Provider::Custom,
+                _,
+            ) => {}
+        }
+    }
+
+    fn sanitize_headers(self, api: Api, headers: &mut HeaderMap) {
+        let drop_anthropic = api == Api::Messages && self.provider != Provider::Anthropic;
+        let drop_openai = api == Api::Responses && self.provider != Provider::OpenAi;
+        if !drop_anthropic && !drop_openai {
+            return;
+        }
+        let remove: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| {
+                let lower = name.as_str();
+                (drop_anthropic
+                    && (lower == "anthropic-beta"
+                        || lower == "x-app"
+                        || lower.starts_with("x-stainless-")
+                        || lower.starts_with("x-claude-code-")))
+                    || (drop_openai
+                        && (lower == "chatgpt-account-id"
+                            || lower == "openai-beta"
+                            || lower == "originator"))
+            })
+            .cloned()
+            .collect();
+        for name in remove {
+            headers.remove(&name);
+        }
+    }
 }
 
 const OAUTH_BETA: &str = "oauth-2025-04-20";
+const CLAUDE_CODE_BETA: &str = "claude-code-20250219";
+const KIMI_CODE_USER_AGENT: &str = "claude-code/1.0";
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
@@ -351,5 +425,55 @@ mod tests {
             kind(Provider::Zai, Method::Key).path(Api::Chat),
             "/paas/v4/chat/completions"
         );
+    }
+
+    #[test]
+    fn identity_policy_matches_provider_contract() {
+        assert_eq!(
+            kind(Provider::Devin, Method::Oauth).identity_policy(),
+            IdentityPolicy::StripClientIdentity
+        );
+        assert_eq!(
+            kind(Provider::Anthropic, Method::Oauth).identity_policy(),
+            IdentityPolicy::RequireClaudeCode
+        );
+        assert_eq!(
+            kind(Provider::Anthropic, Method::Key).identity_policy(),
+            IdentityPolicy::PassThrough
+        );
+    }
+
+    #[test]
+    fn apply_request_headers_sanitizes_and_applies_subscription_defaults() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            ANTHROPIC_BETA,
+            HeaderValue::from_static("interleaved-thinking"),
+        );
+        headers.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        headers.insert("x-claude-code-session-id", HeaderValue::from_static("s1"));
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+
+        let mut anthropic_headers = headers.clone();
+        kind(Provider::Anthropic, Method::Key)
+            .apply_request_headers(Api::Messages, &mut anthropic_headers);
+        assert!(anthropic_headers.contains_key(ANTHROPIC_BETA));
+        assert!(anthropic_headers.contains_key("x-stainless-lang"));
+
+        let mut oauth_headers = HeaderMap::new();
+        kind(Provider::Anthropic, Method::Oauth)
+            .apply_request_headers(Api::Messages, &mut oauth_headers);
+        assert_eq!(oauth_headers[&ANTHROPIC_BETA], CLAUDE_CODE_BETA);
+
+        let mut kimi_headers = HeaderMap::new();
+        kind(Provider::Moonshot, Method::Plan)
+            .apply_request_headers(Api::Messages, &mut kimi_headers);
+        assert_eq!(kimi_headers[USER_AGENT], KIMI_CODE_USER_AGENT);
+
+        kind(Provider::Zai, Method::Plan).apply_request_headers(Api::Messages, &mut headers);
+        assert!(!headers.contains_key(ANTHROPIC_BETA));
+        assert!(!headers.contains_key("x-stainless-lang"));
+        assert!(!headers.contains_key("x-claude-code-session-id"));
+        assert!(headers.contains_key("anthropic-version"));
     }
 }

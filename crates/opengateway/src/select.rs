@@ -103,9 +103,16 @@ pub(crate) fn select(
         .filter(|a| unsupported(query.features, catalog, a, query.model).is_none())
         .collect();
     if capable.is_empty() {
+        capable = usable
+            .iter()
+            .copied()
+            .filter(|a| unsupported_hard(query.features, catalog, a, query.model).is_none())
+            .collect();
+    }
+    if capable.is_empty() {
         let feature = usable
             .iter()
-            .find_map(|a| unsupported(query.features, catalog, a, query.model));
+            .find_map(|a| unsupported_hard(query.features, catalog, a, query.model));
         return Err(feature.map_or(NoCandidate::UnknownModel, NoCandidate::Unsupported));
     }
     if let Some(pinned) = query.pinned
@@ -160,6 +167,17 @@ fn unsupported(
     catalog
         .get(&account.name, model)?
         .unsupported_feature(features)
+}
+
+fn unsupported_hard(
+    features: &Features,
+    catalog: &Catalog,
+    account: &Account,
+    model: &str,
+) -> Option<Feature> {
+    catalog
+        .get(&account.name, model)?
+        .unsupported_hard_feature(features)
 }
 
 fn earliest_block_reset(accounts: &[&Account], now: i64) -> Option<i64> {
@@ -379,7 +397,25 @@ mod tests {
     }
 
     #[test]
-    fn reports_the_unsupported_feature_when_nobody_supports_it() {
+    fn reports_unsupported_hard_feature_when_nobody_supports_it() {
+        let accounts = vec![account("a", Method::Oauth, None, 0)];
+        let mut catalog = Catalog::default();
+        catalog.insert(
+            "a",
+            "m",
+            Capabilities {
+                image: Some(false),
+                ..Capabilities::default()
+            },
+        );
+        let mut features = Features::default();
+        features.insert(Feature::ImageInput);
+        let err = select(query(&features, None, &[]), &accounts, &catalog).unwrap_err();
+        assert_eq!(err, NoCandidate::Unsupported(Feature::ImageInput));
+    }
+
+    #[test]
+    fn falls_back_to_adaptable_account_when_no_native_account_exists() {
         let accounts = vec![account("a", Method::Oauth, None, 0)];
         let mut catalog = Catalog::default();
         catalog.insert(
@@ -392,11 +428,8 @@ mod tests {
         );
         let mut features = Features::default();
         features.insert(Feature::Effort(Effort::Xhigh));
-        let err = select(query(&features, None, &[]), &accounts, &catalog).unwrap_err();
-        assert_eq!(
-            err,
-            NoCandidate::Unsupported(Feature::Effort(Effort::Xhigh))
-        );
+        let choice = select(query(&features, None, &[]), &accounts, &catalog).unwrap();
+        assert_eq!(choice.account, "a");
     }
 
     #[test]

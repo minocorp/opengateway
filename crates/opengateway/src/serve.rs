@@ -24,6 +24,7 @@ use crate::forward::{
 };
 use crate::ops::key;
 use crate::provider::{self, Limit, ProviderError, Usage};
+use crate::rewrite::Rewrites;
 use crate::select::{self, NoCandidate, Query, Reason};
 use crate::session::Sessions;
 use crate::store::{self, LogRow, Store};
@@ -46,6 +47,7 @@ struct Inner {
     http: reqwest::Client,
     sessions: Sessions,
     writes: mpsc::Sender<Write>,
+    rewrites: Rewrites,
 }
 
 enum Write {
@@ -68,6 +70,10 @@ enum Write {
 impl App {
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.0.http
+    }
+
+    pub(crate) fn rewrites(&self) -> &Rewrites {
+        &self.0.rewrites
     }
 
     pub(crate) fn log(&self, row: LogRow) {
@@ -148,6 +154,7 @@ impl App {
 pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
     let db = crate::home::database(home)?;
     Store::open(&db)?;
+    let rewrites = Rewrites::load(&crate::home::rewrites(home))?;
     let (writes, receiver) = mpsc::channel(4096);
     let (log_events, _) = tokio::sync::broadcast::channel(256);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -161,6 +168,7 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         http: reqwest::Client::builder().build()?,
         sessions: Sessions::default(),
         writes,
+        rewrites,
     }));
     let heartbeat = tokio::spawn({
         let app = app.clone();
