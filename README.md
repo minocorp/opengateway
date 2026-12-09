@@ -19,11 +19,10 @@ pi, …       ─┘                               └─ Ollama, LM Studio, vLL
 
 ## Design rules
 
-- **Forward, don't rewrite.** When client and upstream speak the same API, only the credentials and the `model` value change; every other byte is passed through. Across APIs, requests follow fixed mapping rules.
-- **No guessing.** OpenGateway acts only on what upstreams report and what you configure. Anything it cannot express is an error, not a silent drop.
+- **Preserve when compatible, adapt deterministically when needed.** Same-API requests to a compatible upstream pass through byte for byte except credentials, vendor-private headers and `model`. When client and upstream differ—or when an upstream rejects client-specific identity preambles or lacks a soft capability—OpenGateway adapts the request deterministically so prompt caches stay warm.
+- **Visible decisions.** Every response carries `x-opengateway-account` and `x-opengateway-reason`, any adaptation is reported in `x-opengateway-note`, and every request is logged.
 - **One automatic action.** When an upstream says an account hit its usage limit, OpenGateway retries on the next account. Nothing else happens behind your back.
 - **No background traffic.** OpenGateway sends no keep-alives, polling or retries. It contacts upstreams on its own only when you ask (model refresh).
-- **Visible decisions.** Every response carries `x-opengateway-account` and `x-opengateway-reason`, and every request is logged.
 
 ## Install
 
@@ -213,6 +212,7 @@ Everything lives in `~/.opengateway` (or `OPENGATEWAY_HOME`), created with mode 
 
 - `opengateway.db`: accounts, client key hashes, model catalog, request log. Request and response bodies are never stored.
 - `catalog.override.toml`: your catalog corrections.
+- `rewrites.toml`: optional per-provider or per-account request rewrites (`identity`, `system_replace`, `system_prepend`, `headers_set`, `headers_remove`).
 
 Client keys are stored as SHA-256 hashes and shown once. Upstream credentials are stored as-is; protect the server with disk encryption.
 
