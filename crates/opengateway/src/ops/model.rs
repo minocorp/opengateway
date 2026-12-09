@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::with_store;
+use super::{is_unauthorized, refreshed, with_store};
 use crate::account::Account;
 use crate::catalog::{Catalog, Overrides, view};
 use crate::clock;
@@ -39,7 +39,35 @@ async fn refresh_one(
     account: Account,
 ) -> anyhow::Result<Refreshed> {
     let now = clock::now();
-    let listed = list_models(http, &account).await;
+    let account_name = account.name.clone();
+    let account = match refreshed(home, http, account, false).await {
+        Ok(account) => account,
+        Err(error) => {
+            return Ok(Refreshed {
+                account: account_name,
+                result: Err(error.to_string()),
+                balance: None,
+            });
+        }
+    };
+    let (account, listed) = match list_models(http, &account).await {
+        Err(ref error) if is_unauthorized(error) && account.kind.refreshes() => {
+            match refreshed(home, http, account, true).await {
+                Ok(fresh) => {
+                    let listed = list_models(http, &fresh).await;
+                    (fresh, listed)
+                }
+                Err(error) => {
+                    return Ok(Refreshed {
+                        account: account_name,
+                        result: Err(error.to_string()),
+                        balance: None,
+                    });
+                }
+            }
+        }
+        other => (account, other),
+    };
     let result = match listed {
         Ok(mut models) => {
             overrides.apply(account.kind.provider(), &account.name, &mut models);
@@ -132,6 +160,88 @@ mod tests {
             usage_at: None,
             created_at,
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_refreshes_expired_devin_jwt_before_listing_models() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::store::Store;
+
+        fn push_varint(buf: &mut Vec<u8>, mut value: u64) {
+            while value > 0x7f {
+                buf.push(((value & 0x7f) as u8) | 0x80);
+                value >>= 7;
+            }
+            buf.push(u8::try_from(value).unwrap());
+        }
+        fn push_bytes(buf: &mut Vec<u8>, field: u32, data: &[u8]) {
+            push_varint(buf, u64::from((field << 3) | 2));
+            push_varint(buf, data.len() as u64);
+            buf.extend_from_slice(data);
+        }
+
+        let dir = std::env::temp_dir().join(format!("opengateway-model-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let mut jwt_resp = Vec::new();
+        push_bytes(&mut jwt_resp, 1, b"fresh-jwt");
+        let mut cfg = Vec::new();
+        push_bytes(&mut cfg, 22, b"swe-1-7");
+        let mut models_resp = Vec::new();
+        push_bytes(&mut models_resp, 1, &cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let replies = vec![jwt_resp, models_resp, b"{}".to_vec()];
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for body in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+            seen
+        });
+
+        let store = Store::open(&crate::home::database(&dir).unwrap()).unwrap();
+        store
+            .insert_account(&Account {
+                name: "devin-1".to_owned(),
+                kind: Kind::new(Provider::Devin, Method::Oauth).unwrap(),
+                secret: Secret::Devin {
+                    api_key: "devin-session-token$k".to_owned(),
+                    user_jwt: "stale-jwt".to_owned(),
+                    expires_at: 0,
+                    server_url: Some(base_url),
+                },
+                state: State::Active,
+                usage: None,
+                usage_at: None,
+                created_at: 0,
+            })
+            .unwrap();
+        drop(store);
+
+        let report = refresh(&dir, &reqwest::Client::new(), Some("devin-1"))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].result, Ok(1));
+
+        let requests = server.await.unwrap();
+        assert!(requests[0].contains("GetUserJwt"));
+        assert!(requests[1].contains("GetCliModelConfigs"));
+        assert!(requests[1].contains("fresh-jwt"));
     }
 
     #[test]
