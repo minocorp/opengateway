@@ -16,4 +16,6 @@ pub mod responses;
 pub mod sse;
 
 pub use api::Api;
-pub use codec::{DecodeError, EncodeOptions, EncodeResult, Encoded, MaxTokensField, Note};
+pub use codec::{
+    DecodeError, DecodeResult, Decoded, EncodeOptions, EncodeResult, Encoded, MaxTokensField, Note,
+};

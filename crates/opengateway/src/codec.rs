@@ -1,12 +1,13 @@
 use bytes::Bytes;
-use proto::reject::Rejection;
-use proto::{Api, DecodeError, EncodeOptions, EncodeResult, chat, ir, messages, responses, sse};
+use proto::{
+    Api, DecodeError, DecodeResult, EncodeOptions, EncodeResult, chat, ir, messages, responses, sse,
+};
 
-pub(crate) fn decode_request(api: Api, body: &[u8]) -> Result<ir::Request, Rejection> {
+pub(crate) fn decode_request(api: Api, body: &[u8]) -> DecodeResult {
     match api {
-        Api::Messages => messages::decode_request(body),
-        Api::Responses => responses::decode_request(body),
-        Api::Chat => chat::decode_request(body),
+        Api::Messages => messages::decode_request_with_notes(body),
+        Api::Responses => responses::decode_request_with_notes(body),
+        Api::Chat => chat::decode_request_with_notes(body),
     }
 }
 

@@ -300,13 +300,15 @@ fn prepare_devin(
             "devin account has no devin credential",
         ));
     };
-    let mut request = codec::decode_request(inbound.api, inbound.body)?;
+    let decoded = codec::decode_request(inbound.api, inbound.body)?;
+    let mut request = decoded.request;
+    let mut notes = decoded.notes;
     if request.effort.is_none() {
         request.effort = target.effort_override;
     }
     let profile = adapt_target(account, target.caps, UpstreamKind::Devin, rule);
     let adapted = adapt::adapt(&mut request, &profile);
-    let mut notes = adapted.notes;
+    notes.extend(adapted.notes);
     let thinking_kind = request.thinking.map(Thinking::kind);
     let fast = request.speed == Some(Speed::Fast);
     let (upstream_model, route_notes) =
@@ -403,14 +405,16 @@ fn prepare_api(
             .map_err(|error| Rejection::unsupported(error.to_string()))?;
         (body, route_notes, BTreeSet::new())
     } else {
-        let mut request = codec::decode_request(inbound.api, inbound.body)?;
+        let decoded = codec::decode_request(inbound.api, inbound.body)?;
+        let mut request = decoded.request;
+        let mut notes = decoded.notes;
         upstream_model.clone_into(&mut request.model);
         if request.effort.is_none() {
             request.effort = target.effort_override;
         }
         let profile = adapt_target(account, target.caps, upstream_kind(upstream), rule);
         let adapted = adapt::adapt(&mut request, &profile);
-        let mut notes = route_notes;
+        notes.extend(route_notes);
         notes.extend(adapted.notes);
         let options = EncodeOptions {
             cache_key: target.session.map(str::to_owned),
@@ -1378,9 +1382,10 @@ mod tests {
                     {"type": "text", "text": "Be concise."}
                 ],
                 "thinking": {"type": "enabled", "budget_tokens": 4000},
-                "output_config": {"effort": "max"},
+                "output_config": {"effort": "max", "task_budget": {"total": 20000}},
+                "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
                 "tools": [{"type": "web_search_20250305", "name": "web_search"}],
-                "messages": [{"role": "user", "content": "hi"}]
+                "messages": [{"role": "user", "output_config": {"effort": "low"}, "content": "hi"}]
             })
             .to_string(),
         );
@@ -1403,6 +1408,9 @@ mod tests {
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
         assert_eq!(prepared.upstream, Upstream::Devin);
+        assert!(prepared.notes.contains(&Note::ContextManagementDropped));
+        assert!(prepared.notes.contains(&Note::PerTurnControlDropped));
+        assert!(prepared.notes.contains(&Note::TaskBudgetDropped));
         assert!(prepared.notes.contains(&Note::SystemPromptNormalized));
         assert!(prepared.notes.contains(&Note::HostedToolsDropped));
         assert!(prepared.notes.contains(&Note::EffortAdjusted));
