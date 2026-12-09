@@ -36,7 +36,7 @@
   let activeLoginId = $state<string | null>(null);
   let activeLogins = $state<ActiveLoginSummary[]>([]);
   let inspectedRequestId = $state<number | null>(null);
-  let inspectedAccountName = $state<string | null>(null);
+  let inspectedAccountId = $state<string | null>(null);
   let refreshNonce = $state(0);
 
   let paletteIndex = $state<PaletteIndex>({
@@ -76,9 +76,13 @@
         api<KeysBody>("/keys"),
       ]);
       paletteIndex = {
-        accounts: accts.accounts.map((a) => ({ name: a.name, provider: a.provider_title })),
+        accounts: accts.accounts.map((a) => ({
+          id: a.id,
+          name: a.name,
+          provider: a.provider_title,
+        })),
         models: mods.rows.map((m) => m.id),
-        keys: keys.rows.map((k) => k.name),
+        keys: keys.rows.map((k) => ({ id: k.id, name: k.name })),
       };
     } catch {
       return;
@@ -96,9 +100,9 @@
     const page = router.route.page;
     const param = router.route.param;
     if (page === "accounts" && param) {
-      inspectedAccountName = param;
+      inspectedAccountId = param;
     } else {
-      inspectedAccountName = null;
+      inspectedAccountId = null;
     }
   });
 
@@ -130,26 +134,18 @@
     void loadActiveLogins();
   }
 
-  function inspectAccount(name: string) {
+  function inspectAccount(id: string) {
     if (router.route.page === "accounts") {
-      router.go(`/accounts/${encodeURIComponent(name)}`);
+      router.go(`/accounts/${encodeURIComponent(id)}`);
     } else {
-      inspectedAccountName = name;
+      inspectedAccountId = id;
     }
   }
 
   function closeAccountDrawer() {
-    inspectedAccountName = null;
+    inspectedAccountId = null;
     if (router.route.page === "accounts" && router.route.param) {
       router.go("/accounts", undefined, true);
-    }
-  }
-
-  function handleAccountRenamed(nextName: string) {
-    if (router.route.page === "accounts") {
-      router.go(`/accounts/${encodeURIComponent(nextName)}`, undefined, true);
-    } else {
-      inspectedAccountName = nextName;
     }
   }
 
@@ -238,7 +234,7 @@
         {:else if router.route.page === "accounts"}
           <AccountsView
             {refreshNonce}
-            selectedName={inspectedAccountName}
+            selectedId={inspectedAccountId}
             onOpenAddAccount={() => (addAccountOpen = true)}
             onInspectAccount={inspectAccount}
           />
@@ -297,10 +293,9 @@
   />
 
   <AccountDrawer
-    accountName={inspectedAccountName}
+    accountId={inspectedAccountId}
     onClose={closeAccountDrawer}
     onMutated={bump}
-    onRenamed={handleAccountRenamed}
     onStartLogin={(id) => (activeLoginId = id)}
     onInspectRequest={(id) => {
       inspectedRequestId = id;
