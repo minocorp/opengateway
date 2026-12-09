@@ -269,6 +269,7 @@ fn adapt_target(
             .unwrap_or_else(|| account.kind.identity_policy()),
         system_replace: rule.system_replace.clone(),
         system_prepend: rule.system_prepend.clone(),
+        tool_replace: rule.tool_replace.clone(),
         supported_efforts,
         supported_thinking,
         unsupported,
