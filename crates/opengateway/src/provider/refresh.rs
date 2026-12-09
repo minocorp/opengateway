@@ -1,18 +1,24 @@
+use super::devin;
 use super::oauth::{
     self, ANTHROPIC_CLIENT_ID, ANTHROPIC_TOKEN_URL, Body, CODEX_CLIENT_ID, CODEX_TOKEN_URL,
     SIWC_RESOURCE, SIWC_TOKEN_URL,
 };
-use super::{Kind, Method, ProviderError};
+use super::{Kind, Method, Provider, ProviderError};
 use crate::account::Secret;
 
 const REFRESH_MARGIN_SECS: i64 = 300;
 
 pub(crate) fn needs_refresh(kind: Kind, secret: &Secret, now: i64) -> bool {
+    if kind.provider() == Provider::Devin {
+        return secret
+            .expires_at()
+            .is_some_and(|expires_at| expires_at <= now.saturating_add(REFRESH_MARGIN_SECS));
+    }
     match kind.method() {
         Method::Oauth | Method::Siwc | Method::Codex => secret
             .expires_at()
             .is_some_and(|expires_at| expires_at <= now.saturating_add(REFRESH_MARGIN_SECS)),
-        Method::SetupToken | Method::Plan | Method::Key | Method::Custom => false,
+        Method::SetupToken | Method::Token | Method::Plan | Method::Key | Method::Custom => false,
     }
 }
 
@@ -21,6 +27,22 @@ pub(crate) async fn refresh(
     kind: Kind,
     secret: &Secret,
 ) -> Result<Secret, ProviderError> {
+    if kind.provider() == Provider::Devin {
+        let Secret::Devin {
+            api_key,
+            server_url,
+            ..
+        } = secret
+        else {
+            return Err(ProviderError::Invalid(
+                "secret is not a devin credential".to_owned(),
+            ));
+        };
+        let base = server_url.as_deref().unwrap_or(devin::DEFAULT_API_URL);
+        return devin::mint_secret(http, base, api_key)
+            .await
+            .map_err(unauthorized_is_expired);
+    }
     let Secret::Oauth {
         refresh,
         account_id,
@@ -41,7 +63,7 @@ pub(crate) async fn refresh(
             refresh_siwc(http, SIWC_TOKEN_URL, refresh, client_id).await
         }
         Method::Codex => refresh_codex(http, CODEX_TOKEN_URL, refresh, account_id.as_deref()).await,
-        Method::SetupToken | Method::Plan | Method::Key | Method::Custom => Err(
+        Method::SetupToken | Method::Token | Method::Plan | Method::Key | Method::Custom => Err(
             ProviderError::Invalid(format!("{} has no refresh flow", kind.method())),
         ),
     };

@@ -167,6 +167,7 @@ mod tests {
     fn account(name: &str, method: Method, reset: Option<i64>, created_at: i64) -> Account {
         let provider = match method {
             Method::Siwc | Method::Codex => Provider::OpenAi,
+            Method::Token => Provider::Devin,
             Method::Oauth | Method::SetupToken | Method::Plan | Method::Key | Method::Custom => {
                 Provider::Anthropic
             }

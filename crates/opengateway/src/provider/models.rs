@@ -4,6 +4,7 @@ use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 
+use super::devin;
 use super::oauth;
 use super::{Method, Provider, ProviderError};
 use crate::account::{Account, Secret};
@@ -31,6 +32,18 @@ pub(crate) async fn list_models(
     let headers = request_headers(account);
     match (kind.provider(), kind.method()) {
         (Provider::Zai, _) => Ok(Vec::new()),
+        (Provider::Devin, _) => {
+            let Secret::Devin {
+                api_key, user_jwt, ..
+            } = &account.secret
+            else {
+                return Err(ProviderError::Invalid(
+                    "devin account has no devin credential".to_owned(),
+                ));
+            };
+            let jwt = (!user_jwt.is_empty()).then_some(user_jwt.as_str());
+            devin::fetch_models(http, &base, api_key, jwt).await
+        }
         (Provider::Anthropic, _) => fetch_anthropic(http, &base, path, headers).await,
         (Provider::OpenAi, Method::Codex) => fetch_codex(http, &base, headers).await,
         (Provider::OpenAi, Method::Siwc) => fetch_siwc(http, &base, path, headers).await,
@@ -51,6 +64,7 @@ fn base_url(account: &Account) -> Result<String, ProviderError> {
         (Provider::Custom, _) => Err(ProviderError::Invalid(
             "custom account has no url".to_owned(),
         )),
+        (Provider::Devin, secret) => Ok(devin::server_url(secret).to_owned()),
         (Provider::Anthropic | Provider::OpenAi | Provider::Zai | Provider::Moonshot, _) => {
             Ok(account.kind.base_url().to_owned())
         }

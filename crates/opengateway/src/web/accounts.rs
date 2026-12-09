@@ -658,7 +658,9 @@ fn parse_kind(provider: &str, method: &str) -> Option<Kind> {
 fn sign_in_info(kind: Kind) -> (&'static str, Option<&'static str>) {
     match kind.method() {
         Method::Oauth | Method::Siwc | Method::Codex => ("flow", None),
-        Method::SetupToken | Method::Plan | Method::Key => ("paste", Some(secret_label(kind))),
+        Method::SetupToken | Method::Token | Method::Plan | Method::Key => {
+            ("paste", Some(secret_label(kind)))
+        }
         Method::Custom => ("none", None),
     }
 }
@@ -666,6 +668,7 @@ fn sign_in_info(kind: Kind) -> (&'static str, Option<&'static str>) {
 fn secret_label(kind: Kind) -> &'static str {
     match kind.method() {
         Method::SetupToken => "Token from claude setup-token",
+        Method::Token => "Session token",
         Method::Custom => "Key (optional)",
         Method::Oauth | Method::Siwc | Method::Codex | Method::Plan | Method::Key => "Key",
     }
@@ -675,6 +678,9 @@ fn secret_hint(kind: Kind) -> &'static str {
     match kind.method() {
         Method::SetupToken => {
             "Run claude setup-token on any machine with Claude Code and paste the output."
+        }
+        Method::Token => {
+            "Paste the windsurf_api_key from credentials.toml after running devin auth login."
         }
         Method::Custom => "Optional bearer token sent to the endpoint.",
         Method::Oauth | Method::Siwc | Method::Codex | Method::Plan | Method::Key => {
