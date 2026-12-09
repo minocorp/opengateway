@@ -104,6 +104,8 @@ loginctl enable-linger       # keep it running after you log out
 | `anthropic` | `oauth` | Claude subscription login | subscription |
 | | `setup-token` | token from `claude setup-token` | subscription |
 | | `key` | API key | pay as you go |
+| `devin` | `oauth` | Devin subscription login | subscription |
+| | `token` | session token from `devin auth login` | subscription |
 | `zai` | `plan` | GLM Coding Plan key | subscription |
 | | `key` | API key | pay as you go |
 | `moonshot` | `plan` | Kimi Code key | subscription |
