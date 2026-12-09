@@ -39,9 +39,18 @@ pub(crate) async fn refresh(
             ));
         };
         let base = server_url.as_deref().unwrap_or(devin::DEFAULT_API_URL);
-        return devin::mint_secret(http, base, api_key)
+        let mut fresh = devin::mint_secret(http, base, api_key)
             .await
-            .map_err(unauthorized_is_expired);
+            .map_err(unauthorized_is_expired)?;
+        if let Secret::Devin {
+            server_url: fresh_url,
+            ..
+        } = &mut fresh
+            && fresh_url.is_none()
+        {
+            fresh_url.clone_from(server_url);
+        }
+        return Ok(fresh);
     }
     let Secret::Oauth {
         refresh,
