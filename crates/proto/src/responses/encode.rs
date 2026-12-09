@@ -245,7 +245,25 @@ pub fn encode_request(request: &Request, options: &EncodeOptions) -> EncodeResul
     if options.force_stream && !request.stream {
         notes.push(Note::StreamForced);
     }
-    let input = encode_input(request, &mut notes)?;
+    let instructions = if options.hoist_instructions {
+        let joined = request
+            .system
+            .iter()
+            .filter_map(|part| match part {
+                Part::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
+                Part::Text(_) | Part::Image(_) | Part::Document(_) => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Some(if joined.is_empty() {
+            "You are a helpful coding assistant.".to_owned()
+        } else {
+            joined
+        })
+    } else {
+        None
+    };
+    let input = encode_input(request, options.hoist_instructions, &mut notes)?;
     let summary = (adaptive || request.reasoning_summary).then_some("auto");
     let effort = request.effort.map(Effort::as_str);
     let tools = request
@@ -255,6 +273,7 @@ pub fn encode_request(request: &Request, options: &EncodeOptions) -> EncodeResul
         .collect::<Result<Vec<_>, _>>()?;
     let body = RequestBody {
         model: &request.model,
+        instructions,
         tools,
         tool_choice: request
             .tool_choice
@@ -348,10 +367,11 @@ fn encode_tool_choice(choice: &ToolChoice, tools: &[Tool]) -> Value {
 
 fn encode_input<'a>(
     request: &'a Request,
+    hoist_instructions: bool,
     notes: &mut Vec<Note>,
 ) -> Result<Vec<InputItem<'a>>, Rejection> {
     let mut input = Vec::with_capacity(request.items.len() + 1);
-    if !request.system.is_empty() {
+    if !hoist_instructions && !request.system.is_empty() {
         input.push(developer_message(&request.system)?);
     }
     for item in &request.items {

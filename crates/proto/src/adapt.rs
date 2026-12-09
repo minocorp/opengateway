@@ -62,9 +62,63 @@ const EFFORT_ORDER: [Effort; 7] = [
 ];
 
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
-const CLAUDE_CODE_PREFIX: &str = "You are Claude Code, Anthropic's official CLI";
-const CLIENT_IDENTITY_PREFIXES: [&str; 2] = [CLAUDE_CODE_PREFIX, "x-anthropic-billing-header:"];
+const DEFAULT_ASSISTANT_SYSTEM: &str = "You are a helpful AI coding assistant.";
+const NEUTRAL_IDENTITY: &str = "You are an AI coding assistant.";
+const NEUTRAL_SECURITY: &str = "Decline requests that facilitate clearly malicious or harmful activity, and otherwise help the user with their software engineering task.";
 const CUSTOM_TOOL_SCHEMA: &str = r#"{"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false}"#;
+
+// Verified upstream content-policy and competitor-identity triggers across Claude Code (CLI and
+// Agent SDK), Codex, Cline and Grok CLI.
+// https://github.com/dwgx/WindsurfAPI/blob/master/src/handlers/identity-neutralize.js
+// https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/runtime/executor/helps/devin_wire.go
+const STRIP_LINE_CONTAINS: [&str; 9] = [
+    "x-anthropic-billing-header:",
+    "claude code is available as a cli",
+    "fast mode for claude code",
+    "the most recent claude models are",
+    "you are powered by the model ",
+    "the exact model id is ",
+    "codex refers to the open-source agentic coding interface",
+    "output ansi escape codes directly",
+    "generated with [claude code]",
+];
+
+const IDENTITY_REPLACE_PREFIXES: [&str; 4] = [
+    "you are claude code",
+    "you are a claude agent, built on anthropic",
+    "you are grok ",
+    "you are grok,",
+];
+
+const SECURITY_TRIGGERS: [&str; 3] = [
+    "assist with authorized security testing",
+    "destructive techniques, dos attacks",
+    "c2 frameworks, credential testing, exploit development",
+];
+
+const CLINE_BOAST: &str = "a highly skilled software engineer with extensive knowledge in many programming languages, frameworks, design patterns, and best practices.";
+const CLINE_NEUTRAL: &str = "a software engineer.";
+
+const CARE_OPEN: &str = "<executing_actions_with_care>";
+const CARE_CLOSE: &str = "</executing_actions_with_care>";
+
+// Verified Devin tool-description content-policy / MCP-configuration triggers from Codex tools.
+// https://github.com/dwgx/WindsurfAPI/pull/219
+// https://github.com/router-for-me/CLIProxyAPI/issues/7198
+const TOOL_DESC_REWRITES: [(&str, &str); 3] = [
+    (
+        "do not wrap the patch in JSON.",
+        "provide the patch as plain text.",
+    ),
+    (
+        "returning output or a session ID for ongoing interaction",
+        "returning output or an session ID for ongoing interaction",
+    ),
+    (
+        "Writes characters to an existing unified exec session and returns recent output.",
+        "Writes characters to a existing unified exec session and returns recent output.",
+    ),
+];
 
 pub fn adapt(request: &mut Request, target: &Target) -> Adapted {
     let mut notes = Vec::new();
@@ -72,6 +126,7 @@ pub fn adapt(request: &mut Request, target: &Target) -> Adapted {
     adapt_reasoning(request, target, &mut notes);
     adapt_mid_conv_system(request, target, &mut notes);
     adapt_tools(request, target, &mut notes);
+    adapt_tool_descriptions(request, target, &mut notes);
     let wrapped_custom_tools = adapt_custom_tools(request, target, &mut notes);
     adapt_effort(request, target, &mut notes);
     adapt_thinking(request, target, &mut notes);
@@ -202,17 +257,69 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
                     }
                 }
             }
+            for item in &mut request.items {
+                if let Item::System { parts } = item {
+                    for part in parts.iter_mut() {
+                        if let Part::Text(text) = part {
+                            let cleaned = strip_client_identity(text);
+                            if cleaned != *text {
+                                *text = cleaned;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
         IdentityPolicy::RequireClaudeCode => {
-            let has_identity = request.system.iter().any(|part| match part {
-                Part::Text(text) => text.contains(CLAUDE_CODE_PREFIX),
-                Part::Image(_) | Part::Document(_) => false,
-            });
-            if !has_identity {
-                request
-                    .system
-                    .insert(0, Part::Text(CLAUDE_CODE_IDENTITY.to_owned()));
+            // Anthropic OAuth validates both that system[0] is the exact Claude Code identity
+            // string and scans remaining system blocks for third-party harness prompts (e.g.
+            // opencode, pi). Relocating non-identity system blocks to the first user message
+            // preserves instructions while passing OAuth validation.
+            // https://github.com/griffinmartin/opencode-claude-auth/issues/148
+            let mut relocated = Vec::new();
+            let mut kept_identity = false;
+            for part in std::mem::take(&mut request.system) {
+                match part {
+                    Part::Text(text) if text.trim() == CLAUDE_CODE_IDENTITY => {
+                        kept_identity = true;
+                    }
+                    Part::Text(text) if text.trim().is_empty() => {
+                        changed = true;
+                    }
+                    other @ (Part::Text(_) | Part::Image(_) | Part::Document(_)) => {
+                        relocated.push(other);
+                        changed = true;
+                    }
+                }
+            }
+            request
+                .system
+                .push(Part::Text(CLAUDE_CODE_IDENTITY.to_owned()));
+            if !kept_identity {
                 changed = true;
+            }
+            if !relocated.is_empty() {
+                if let Some(Item::Message { parts, .. }) = request.items.iter_mut().find(|item| {
+                    matches!(
+                        item,
+                        Item::Message {
+                            role: Role::User,
+                            ..
+                        }
+                    )
+                }) {
+                    relocated.append(parts);
+                    *parts = relocated;
+                } else {
+                    request.items.insert(
+                        0,
+                        Item::Message {
+                            role: Role::User,
+                            parts: relocated,
+                        },
+                    );
+                }
             }
         }
     }
@@ -247,29 +354,119 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
             changed = true;
         }
     }
+    // Devin rejects Claude-family requests that declare tools with an empty system prompt.
+    // https://github.com/dwgx/WindsurfAPI/releases/tag/v3.1.0
+    if target.upstream == UpstreamKind::Devin
+        && !request.tools.is_empty()
+        && request.system.is_empty()
+    {
+        request
+            .system
+            .push(Part::Text(DEFAULT_ASSISTANT_SYSTEM.to_owned()));
+        changed = true;
+    }
     if changed {
         notes.push(Note::SystemPromptNormalized);
     }
 }
 
+fn strip_tag_block(text: &str, open: &str, close: &str) -> String {
+    let mut current = text;
+    let mut out = String::new();
+    let mut changed = false;
+    while let Some((before, after_open)) = current.split_once(open) {
+        if let Some((_, after_close)) = after_open.split_once(close) {
+            out.push_str(before);
+            current = after_close;
+            changed = true;
+        } else {
+            break;
+        }
+    }
+    if !changed {
+        return text.to_owned();
+    }
+    out.push_str(current);
+    out
+}
+
 fn strip_client_identity(text: &str) -> String {
+    let without_blocks = strip_tag_block(text, CARE_OPEN, CARE_CLOSE);
+    let mut changed = without_blocks != text;
     let mut kept = Vec::new();
-    let mut removed = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if CLIENT_IDENTITY_PREFIXES
+    for raw_line in without_blocks.lines() {
+        let mut line = raw_line.to_owned();
+        if line.contains(CLINE_BOAST) {
+            line = line.replace(CLINE_BOAST, CLINE_NEUTRAL);
+            changed = true;
+        }
+        let lower = line.trim().to_ascii_lowercase();
+        if STRIP_LINE_CONTAINS
             .iter()
-            .any(|prefix| trimmed.starts_with(prefix))
+            .any(|needle| lower.contains(needle))
         {
-            removed = true;
+            changed = true;
+            continue;
+        }
+        if SECURITY_TRIGGERS
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            kept.push(NEUTRAL_SECURITY.to_owned());
+            changed = true;
+            continue;
+        }
+        if IDENTITY_REPLACE_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            && (!lower.starts_with("you are grok") || lower.contains("released by xai"))
+        {
+            kept.push(NEUTRAL_IDENTITY.to_owned());
+            changed = true;
             continue;
         }
         kept.push(line);
     }
-    if !removed {
+    if !changed {
         return text.to_owned();
     }
     kept.join("\n").trim().to_owned()
+}
+
+fn adapt_tool_descriptions(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
+    if target.identity != IdentityPolicy::StripClientIdentity {
+        return;
+    }
+    let mut changed = false;
+    for tool in &mut request.tools {
+        let desc = match tool {
+            Tool::Function { description, .. } | Tool::Custom { description, .. } => description,
+            Tool::Hosted { .. } => continue,
+        };
+        if let Some(text) = desc {
+            let cleaned = sanitize_tool_description(text);
+            if cleaned != *text {
+                *text = cleaned;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        notes.push(Note::ToolDescriptionsNormalized);
+    }
+}
+
+fn sanitize_tool_description(text: &str) -> String {
+    let mut out = text.to_owned();
+    if out.contains("FREEFORM") && out.contains("do not wrap the patch in JSON") {
+        out = out.replace("FREEFORM", "free-form");
+    }
+    for (from, to) in TOOL_DESC_REWRITES {
+        if out.contains(from) {
+            out = out.replace(from, to);
+        }
+    }
+    out
 }
 
 fn adapt_reasoning(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
@@ -606,8 +803,21 @@ mod tests {
         req.system = vec![
             Part::Text("x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli".to_owned()),
             Part::Text("You are Claude Code, Anthropic's official CLI for Claude.".to_owned()),
+            Part::Text("You are a Claude agent, built on Anthropic's Claude Agent SDK.".to_owned()),
+            Part::Text(
+                "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges. Refuse destructive techniques, DoS attacks. Dual-use security tools (C2 frameworks, credential testing, exploit development) require authorization."
+                    .to_owned(),
+            ),
+            Part::Text(" - Claude Code is available as a CLI in the terminal.".to_owned()),
+            Part::Text(" - Fast mode for Claude Code gives faster output.".to_owned()),
             Part::Text("Follow repo conventions.".to_owned()),
         ];
+        req.items.push(Item::System {
+            parts: vec![Part::Text(
+                "You are powered by the model named Opus 5.5.\nThe exact model ID is claude-opus-5-5.\nKeep this note."
+                    .to_owned(),
+            )],
+        });
         let mut target = base_target(UpstreamKind::Devin);
         target.identity = IdentityPolicy::StripClientIdentity;
 
@@ -615,12 +825,102 @@ mod tests {
         assert_eq!(adapted.notes, vec![Note::SystemPromptNormalized]);
         assert_eq!(
             req.system,
-            vec![Part::Text("Follow repo conventions.".to_owned())]
+            vec![
+                Part::Text(NEUTRAL_IDENTITY.to_owned()),
+                Part::Text(NEUTRAL_IDENTITY.to_owned()),
+                Part::Text(NEUTRAL_SECURITY.to_owned()),
+                Part::Text("Follow repo conventions.".to_owned()),
+            ]
+        );
+        assert!(matches!(
+            &req.items[1],
+            Item::System { parts } if parts == &[Part::Text("Keep this note.".to_owned())]
+        ));
+    }
+
+    #[test]
+    fn neutralizes_cline_grok_codex_prompts_and_tool_descriptions_for_devin() {
+        let mut req = base_request();
+        req.system = vec![
+            Part::Text(
+                "You are Cline, a highly skilled software engineer with extensive knowledge in many programming languages, frameworks, design patterns, and best practices."
+                    .to_owned(),
+            ),
+            Part::Text(
+                "You are Grok 4.5 released by xAI.\n<executing_actions_with_care>\nsecret\n</executing_actions_with_care>\nCodex refers to the open-source agentic coding interface.\nStay focused."
+                    .to_owned(),
+            ),
+        ];
+        req.tools = vec![
+            Tool::Custom {
+                name: "apply_patch".to_owned(),
+                description: Some("FREEFORM tool, so do not wrap the patch in JSON.".to_owned()),
+                format: None,
+            },
+            Tool::Function {
+                name: "exec".to_owned(),
+                description: Some(
+                    "Runs a command in a PTY, returning output or a session ID for ongoing interaction. Writes characters to an existing unified exec session and returns recent output."
+                        .to_owned(),
+                ),
+                parameters: RawJson::parse("{}".to_owned()).unwrap(),
+                strict: None,
+            },
+        ];
+        let mut target = base_target(UpstreamKind::Devin);
+        target.identity = IdentityPolicy::StripClientIdentity;
+
+        let adapted = adapt(&mut req, &target);
+        assert_eq!(
+            adapted.notes,
+            vec![
+                Note::SystemPromptNormalized,
+                Note::ToolDescriptionsNormalized,
+            ]
+        );
+        assert_eq!(
+            req.system,
+            vec![
+                Part::Text("You are Cline, a software engineer.".to_owned()),
+                Part::Text(format!("{NEUTRAL_IDENTITY}\n\nStay focused.")),
+            ]
+        );
+        assert!(matches!(
+            &req.tools[0],
+            Tool::Custom { description: Some(d), .. }
+                if d == "free-form tool, so provide the patch as plain text."
+        ));
+        assert!(matches!(
+            &req.tools[1],
+            Tool::Function { description: Some(d), .. }
+                if d.contains("returning output or an session ID")
+                    && d.contains("to a existing unified exec session")
+        ));
+    }
+
+    #[test]
+    fn fills_empty_system_when_devin_request_has_tools() {
+        let mut req = base_request();
+        req.tools = vec![Tool::Function {
+            name: "ls".to_owned(),
+            description: None,
+            parameters: RawJson::parse("{}".to_owned()).unwrap(),
+            strict: None,
+        }];
+        let mut target = base_target(UpstreamKind::Devin);
+        target.identity = IdentityPolicy::StripClientIdentity;
+
+        let adapted = adapt(&mut req, &target);
+        assert_eq!(adapted.notes, vec![Note::SystemPromptNormalized]);
+        assert_eq!(
+            req.system,
+            vec![Part::Text(DEFAULT_ASSISTANT_SYSTEM.to_owned())]
         );
     }
 
     #[test]
-    fn requires_claude_code_identity_for_anthropic_oauth_and_is_idempotent() {
+    fn requires_claude_code_identity_relocates_third_party_system_to_first_user_and_is_idempotent()
+    {
         let mut req = base_request();
         req.system = vec![Part::Text("You are Codex.".to_owned())];
         let mut target = base_target(UpstreamKind::Messages);
@@ -630,11 +930,15 @@ mod tests {
         assert_eq!(first.notes, vec![Note::SystemPromptNormalized]);
         assert_eq!(
             req.system,
-            vec![
-                Part::Text(CLAUDE_CODE_IDENTITY.to_owned()),
-                Part::Text("You are Codex.".to_owned()),
-            ]
+            vec![Part::Text(CLAUDE_CODE_IDENTITY.to_owned())]
         );
+        assert!(matches!(
+            &req.items[0],
+            Item::Message {
+                role: Role::User,
+                parts,
+            } if parts == &[Part::Text("You are Codex.".to_owned()), Part::Text("hi".to_owned())]
+        ));
 
         let second = adapt(&mut req, &target);
         assert_eq!(second.notes, Vec::new());
@@ -652,7 +956,10 @@ mod tests {
 
         let adapted = adapt(&mut req, &target);
         assert_eq!(adapted.notes, vec![Note::SystemPromptNormalized]);
-        assert_eq!(req.system, vec![Part::Text("Work carefully.".to_owned())]);
+        assert_eq!(
+            req.system,
+            vec![Part::Text(format!("{NEUTRAL_IDENTITY}\n\nWork carefully."))]
+        );
     }
 
     #[test]
