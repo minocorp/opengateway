@@ -45,8 +45,8 @@ Follow `docs/style/rust.md`. The rules that matter most:
 
 Changes must keep these true:
 
-- Same-API requests are forwarded byte for byte except credentials and the `model` value. Never re-serialize them.
-- No guessing. Anything a target cannot express is rejected with a clear error, not dropped. For Claude Code clients, use the `capability_rejected` classes in `reject.rs` exactly.
+- Same-API requests to a compatible upstream with no rewrite rules are forwarded byte for byte except credentials, vendor-private headers and the `model` value.
+- Request adaptation (`proto::adapt`) must be pure, deterministic (so prompt caches stay warm), and always emit a `Note` in `x-opengateway-note`. Hard incompatibilities (e.g. image/document/structured output on a target that cannot carry them) are still rejected with a clear error; for Claude Code clients, use the `capability_rejected` classes in `reject.rs` exactly.
 - The only automatic action is moving to the next account on an upstream usage-limit signal (`provider/limit.rs`). Transient errors are returned to the client, which retries.
 - OpenGateway sends no requests of its own except when the user asks (`opengateway model refresh`, TUI refresh).
 - Provider facts (URLs, headers, error codes) live only under `provider/` and must come from primary sources (vendor docs, official client source). Cite the source in a why-comment when it is not obvious.
