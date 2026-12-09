@@ -18,9 +18,10 @@ use crate::tui::theme::Theme;
 use crate::tui::widget::dialog;
 use crate::tui::widget::text_field::TextField;
 
-const SERVICES: [(&str, &str, Provider); 5] = [
+const SERVICES: [(&str, &str, Provider); 6] = [
     ("Claude", "Anthropic", Provider::Anthropic),
     ("ChatGPT / OpenAI", "", Provider::OpenAi),
+    ("Devin", "Cognition", Provider::Devin),
     ("GLM", "Z.ai", Provider::Zai),
     ("Kimi", "Moonshot", Provider::Moonshot),
     (
@@ -104,7 +105,10 @@ impl AddAccount {
     pub(crate) fn again(account: &Account) -> Self {
         let endpoint = match &account.secret {
             Secret::Custom { url, api, .. } => Some((url.clone(), api.clone())),
-            Secret::Oauth { .. } | Secret::Token { .. } | Secret::Key { .. } => None,
+            Secret::Oauth { .. }
+            | Secret::Token { .. }
+            | Secret::Key { .. }
+            | Secret::Devin { .. } => None,
         };
         let step = if ops::account::needs_paste(account.kind) || endpoint.is_some() {
             Step::Credential
@@ -535,9 +539,9 @@ impl AddAccount {
 
     fn height(&self) -> u16 {
         match self.step {
-            Step::Service | Step::Credential | Step::Done => 12,
+            Step::Credential | Step::Done => 12,
             Step::Method => 10,
-            Step::Endpoint => 13,
+            Step::Service | Step::Endpoint => 13,
             Step::Login => self.login_height(),
             Step::Saving => 8,
         }
@@ -646,6 +650,13 @@ impl AddAccount {
             (Some(kind), false) if kind.method() == Method::SetupToken => (
                 "Paste the token from claude setup-token".to_owned(),
                 "Run claude setup-token in another terminal first.",
+            ),
+            (Some(kind), false) if kind.method() == Method::Token => (
+                format!(
+                    "Paste your {} session token",
+                    provider_title(kind.provider())
+                ),
+                "From credentials.toml after devin auth login.",
             ),
             (Some(kind), false) => (
                 format!("Paste your {} key", provider_title(kind.provider())),

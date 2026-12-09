@@ -5,18 +5,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
+use super::devin;
 use super::oauth::{
     self, ANTHROPIC_AUTHORIZE_URL, ANTHROPIC_CLIENT_ID, ANTHROPIC_REDIRECT_URI, ANTHROPIC_SCOPE,
     ANTHROPIC_TOKEN_URL, Body, CODEX_CLIENT_ID, CODEX_DEVICE_REDIRECT_URI, CODEX_DEVICE_TOKEN_URL,
     CODEX_TOKEN_URL, CODEX_USER_CODE_URL, CODEX_VERIFICATION_URI, Pkce, SIWC_AUTHORIZE_URL,
     SIWC_REGISTRATION_CLIENT_ID, SIWC_RESOURCE, SIWC_SCOPE, SIWC_TOKEN_URL, TokenResponse,
 };
-use super::{Kind, Method, ProviderError};
+use super::{Kind, Method, Provider, ProviderError};
 use crate::account::Secret;
 
 const STATE_BYTES: usize = 32;
 const AGENT_NAME_HINT: &str = "OpenGateway";
 const CALLBACK_PATH: &str = "/auth/callback";
+const DEVIN_CALLBACK_PATH: &str = "/callback";
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(600);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_LINE: usize = 8192;
@@ -77,7 +79,14 @@ struct Loopback {
     verifier: String,
     state: String,
     redirect_uri: String,
+    callback_path: &'static str,
     token_url: String,
+    exchange: LoopbackExchange,
+}
+
+enum LoopbackExchange {
+    Siwc,
+    Devin { api_base_url: String },
 }
 
 struct Device {
@@ -102,10 +111,23 @@ pub(crate) async fn start_login(
     kind: Kind,
     host_id: &str,
 ) -> Result<LoginSession, ProviderError> {
-    match kind.method() {
-        Method::Oauth => start_paste_code(http, ANTHROPIC_AUTHORIZE_URL, ANTHROPIC_TOKEN_URL),
-        Method::Siwc => start_loopback(http, host_id, SIWC_AUTHORIZE_URL, SIWC_TOKEN_URL).await,
-        Method::Codex => {
+    match (kind.provider(), kind.method()) {
+        (Provider::Anthropic, Method::Oauth) => {
+            start_paste_code(http, ANTHROPIC_AUTHORIZE_URL, ANTHROPIC_TOKEN_URL)
+        }
+        (Provider::Devin, Method::Oauth) => {
+            start_devin_loopback(
+                http,
+                devin::AUTHORIZE_URL,
+                devin::TOKEN_URL,
+                devin::DEFAULT_API_URL,
+            )
+            .await
+        }
+        (Provider::OpenAi, Method::Siwc) => {
+            start_loopback(http, host_id, SIWC_AUTHORIZE_URL, SIWC_TOKEN_URL).await
+        }
+        (Provider::OpenAi, Method::Codex) => {
             start_device(
                 http,
                 CODEX_USER_CODE_URL,
@@ -114,9 +136,25 @@ pub(crate) async fn start_login(
             )
             .await
         }
-        Method::SetupToken | Method::Plan | Method::Key | Method::Custom => Err(
-            ProviderError::Invalid(format!("{} has no login flow", kind.method())),
-        ),
+        (
+            Provider::Anthropic
+            | Provider::OpenAi
+            | Provider::Devin
+            | Provider::Zai
+            | Provider::Moonshot
+            | Provider::Custom,
+            Method::Oauth
+            | Method::SetupToken
+            | Method::Token
+            | Method::Siwc
+            | Method::Codex
+            | Method::Plan
+            | Method::Key
+            | Method::Custom,
+        ) => Err(ProviderError::Invalid(format!(
+            "{} has no login flow",
+            kind.method()
+        ))),
     }
 }
 
@@ -204,7 +242,44 @@ async fn start_loopback(
             verifier: pkce.verifier,
             state,
             redirect_uri,
+            callback_path: CALLBACK_PATH,
             token_url: token_url.to_owned(),
+            exchange: LoopbackExchange::Siwc,
+        }),
+    })
+}
+
+async fn start_devin_loopback(
+    http: &reqwest::Client,
+    authorize_url: &str,
+    token_url: &str,
+    api_base_url: &str,
+) -> Result<LoginSession, ProviderError> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}{DEVIN_CALLBACK_PATH}");
+    let pkce = Pkce::generate()?;
+    let state = oauth::random_token(STATE_BYTES)?;
+    let mut url = parse_url(authorize_url)?;
+    url.query_pairs_mut()
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("state", &state)
+        .append_pair("prompt", "select_account")
+        .append_pair("code_challenge", &pkce.challenge)
+        .append_pair("code_challenge_method", "S256");
+    Ok(LoginSession {
+        http: http.clone(),
+        prompt: Prompt::Loopback { url: url.into() },
+        flow: Flow::Loopback(Loopback {
+            listener,
+            verifier: pkce.verifier,
+            state,
+            redirect_uri,
+            callback_path: DEVIN_CALLBACK_PATH,
+            token_url: token_url.to_owned(),
+            exchange: LoopbackExchange::Devin {
+                api_base_url: api_base_url.to_owned(),
+            },
         }),
     })
 }
@@ -338,23 +413,27 @@ impl Callback {
     }
 }
 
-fn parse_callback(request_line: &str, expected_state: &str) -> Callback {
+fn parse_callback(request_line: &str, expected_state: &str, callback_path: &str) -> Callback {
     let mut parts = request_line.split_whitespace();
     let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
         return Callback::Ignored;
     };
     match Url::parse(&format!("http://127.0.0.1{target}")) {
-        Ok(url) => callback(&url, expected_state),
+        Ok(url) => callback(&url, expected_state, callback_path),
         Err(_) => Callback::Ignored,
     }
 }
 
 // The redirect goes to 127.0.0.1 on the machine running the browser. When that is not the OpenGateway host
 // the page fails to load, but its address still carries the callback, so the user can paste it.
-fn parse_pasted_callback(pasted: &str, expected_state: &str) -> Result<Authorized, ProviderError> {
+fn parse_pasted_callback(
+    pasted: &str,
+    expected_state: &str,
+    callback_path: &str,
+) -> Result<Authorized, ProviderError> {
     let url = Url::parse(pasted.trim())
         .map_err(|_| ProviderError::Invalid("pasted value is not a URL".to_owned()))?;
-    callback(&url, expected_state)
+    callback(&url, expected_state, callback_path)
         .into_outcome()
         .unwrap_or_else(|| {
             Err(ProviderError::Invalid(
@@ -363,8 +442,8 @@ fn parse_pasted_callback(pasted: &str, expected_state: &str) -> Result<Authorize
         })
 }
 
-fn callback(url: &Url, expected_state: &str) -> Callback {
-    if url.path() != CALLBACK_PATH {
+fn callback(url: &Url, expected_state: &str, callback_path: &str) -> Callback {
+    if url.path() != callback_path {
         return Callback::Ignored;
     }
     let param = |name: &str| {
@@ -422,11 +501,12 @@ struct Authorized {
 async fn handle_connection(
     mut stream: TcpStream,
     state: &str,
+    callback_path: &str,
 ) -> Option<Result<Authorized, ProviderError>> {
     let line = tokio::time::timeout(CONNECTION_TIMEOUT, read_request_line(&mut stream))
         .await
         .ok()??;
-    let callback = parse_callback(&line, state);
+    let callback = parse_callback(&line, state, callback_path);
     let (status, page) = match callback {
         Callback::Authorized { .. } => ("200 OK", SUCCESS_PAGE),
         Callback::Denied | Callback::Failed(_) => ("400 Bad Request", FAILURE_PAGE),
@@ -436,11 +516,15 @@ async fn handle_connection(
     callback.into_outcome()
 }
 
-async fn await_callback(listener: &TcpListener, state: &str) -> Result<Authorized, ProviderError> {
+async fn await_callback(
+    listener: &TcpListener,
+    state: &str,
+    callback_path: &str,
+) -> Result<Authorized, ProviderError> {
     let serve = async {
         loop {
             let (stream, _) = listener.accept().await?;
-            if let Some(outcome) = handle_connection(stream, state).await {
+            if let Some(outcome) = handle_connection(stream, state, callback_path).await {
                 return outcome;
             }
         }
@@ -450,6 +534,11 @@ async fn await_callback(listener: &TcpListener, state: &str) -> Result<Authorize
         .map_err(|_| ProviderError::Expired)?
 }
 
+#[derive(Deserialize)]
+struct DevinTokenResponse {
+    token: String,
+}
+
 async fn complete_loopback(
     http: &reqwest::Client,
     flow: Loopback,
@@ -457,32 +546,52 @@ async fn complete_loopback(
 ) -> Result<Secret, ProviderError> {
     let pasted = async {
         match pasted.await {
-            Some(value) => parse_pasted_callback(&value, &flow.state),
+            Some(value) => parse_pasted_callback(&value, &flow.state, flow.callback_path),
             None => std::future::pending().await,
         }
     };
     let authorized = tokio::select! {
-        result = await_callback(&flow.listener, &flow.state) => result?,
+        result = await_callback(&flow.listener, &flow.state, flow.callback_path) => result?,
         result = pasted => result?,
     };
     drop(flow.listener);
-    let client_id = authorized.client_id.ok_or_else(|| {
-        ProviderError::Invalid("callback has no client_id; registration incomplete".to_owned())
-    })?;
-    let text = oauth::post(
-        http,
-        &flow.token_url,
-        Body::Form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", &client_id),
-            ("code", &authorized.code),
-            ("redirect_uri", &flow.redirect_uri),
-            ("code_verifier", &flow.verifier),
-            ("resource", SIWC_RESOURCE),
-        ]),
-    )
-    .await?;
-    siwc_secret(&oauth::parse_token(&text)?, client_id)
+    match flow.exchange {
+        LoopbackExchange::Siwc => {
+            let client_id = authorized.client_id.ok_or_else(|| {
+                ProviderError::Invalid(
+                    "callback has no client_id; registration incomplete".to_owned(),
+                )
+            })?;
+            let text = oauth::post(
+                http,
+                &flow.token_url,
+                Body::Form(&[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", &client_id),
+                    ("code", &authorized.code),
+                    ("redirect_uri", &flow.redirect_uri),
+                    ("code_verifier", &flow.verifier),
+                    ("resource", SIWC_RESOURCE),
+                ]),
+            )
+            .await?;
+            siwc_secret(&oauth::parse_token(&text)?, client_id)
+        }
+        LoopbackExchange::Devin { api_base_url } => {
+            let body = serde_json::json!({
+                "code": authorized.code,
+                "code_verifier": flow.verifier,
+            });
+            let text = oauth::post(http, &flow.token_url, Body::Json(&body)).await?;
+            let response: DevinTokenResponse = serde_json::from_str(&text)?;
+            if response.token.is_empty() {
+                return Err(ProviderError::Invalid(
+                    "token exchange returned empty token".to_owned(),
+                ));
+            }
+            devin::mint_secret(http, &api_base_url, &response.token).await
+        }
+    }
 }
 
 fn siwc_secret(token: &TokenResponse, client_id: String) -> Result<Secret, ProviderError> {
@@ -650,7 +759,7 @@ mod tests {
     fn parses_callback_with_valid_state() {
         let line = "GET /auth/callback?code=abc&state=s1&client_id=oaiapp_1 HTTP/1.1";
         assert_eq!(
-            parse_callback(line, "s1"),
+            parse_callback(line, "s1", CALLBACK_PATH),
             Callback::Authorized {
                 code: "abc".to_owned(),
                 client_id: Some("oaiapp_1".to_owned())
@@ -661,15 +770,19 @@ mod tests {
     #[test]
     fn ignores_callback_with_wrong_state_or_path() {
         assert_eq!(
-            parse_callback("GET /auth/callback?code=abc&state=bad HTTP/1.1", "s1"),
+            parse_callback(
+                "GET /auth/callback?code=abc&state=bad HTTP/1.1",
+                "s1",
+                CALLBACK_PATH
+            ),
             Callback::Ignored
         );
         assert_eq!(
-            parse_callback("GET /favicon.ico HTTP/1.1", "s1"),
+            parse_callback("GET /favicon.ico HTTP/1.1", "s1", CALLBACK_PATH),
             Callback::Ignored
         );
         assert_eq!(
-            parse_callback("POST /auth/callback?state=s1 HTTP/1.1", "s1"),
+            parse_callback("POST /auth/callback?state=s1 HTTP/1.1", "s1", CALLBACK_PATH),
             Callback::Ignored
         );
     }
@@ -677,8 +790,11 @@ mod tests {
     #[test]
     fn access_denied_cancels_only_with_valid_state() {
         let line = "GET /auth/callback?error=access_denied&state=s1 HTTP/1.1";
-        assert_eq!(parse_callback(line, "s1"), Callback::Denied);
-        assert_eq!(parse_callback(line, "other"), Callback::Ignored);
+        assert_eq!(parse_callback(line, "s1", CALLBACK_PATH), Callback::Denied);
+        assert_eq!(
+            parse_callback(line, "other", CALLBACK_PATH),
+            Callback::Ignored
+        );
     }
 
     #[test]
@@ -686,6 +802,7 @@ mod tests {
         let authorized = parse_pasted_callback(
             " http://127.0.0.1:1455/auth/callback?code=abc&state=s1&client_id=c1 \n",
             "s1",
+            CALLBACK_PATH,
         )
         .unwrap();
         assert_eq!(authorized.code, "abc");
@@ -693,15 +810,17 @@ mod tests {
         assert!(
             parse_pasted_callback(
                 "http://127.0.0.1:1455/auth/callback?code=abc&state=bad",
-                "s1"
+                "s1",
+                CALLBACK_PATH,
             )
             .is_err()
         );
-        assert!(parse_pasted_callback("abc#s1", "s1").is_err());
+        assert!(parse_pasted_callback("abc#s1", "s1", CALLBACK_PATH).is_err());
         assert!(matches!(
             parse_pasted_callback(
                 "http://127.0.0.1:1455/auth/callback?error=access_denied&state=s1",
-                "s1"
+                "s1",
+                CALLBACK_PATH,
             ),
             Err(ProviderError::Cancelled)
         ));
@@ -710,7 +829,10 @@ mod tests {
     #[test]
     fn callback_without_code_fails() {
         let line = "GET /auth/callback?state=s1 HTTP/1.1";
-        assert!(matches!(parse_callback(line, "s1"), Callback::Failed(_)));
+        assert!(matches!(
+            parse_callback(line, "s1", CALLBACK_PATH),
+            Callback::Failed(_)
+        ));
     }
 
     #[test]

@@ -256,7 +256,9 @@ fn encode_reasoning(reasoning: &Reasoning) -> Result<BlockOut<'_>, Rejection> {
             signature: Cow::Borrowed(signature),
         }),
         Origin::AnthropicRedacted { data } => Ok(BlockOut::RedactedThinking { data }),
-        Origin::OpenAi { .. } | Origin::Plain => Err(Rejection::ThinkingSignature),
+        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Plain => {
+            Err(Rejection::ThinkingSignature)
+        }
     }
 }
 
@@ -345,7 +347,7 @@ fn client_reasoning(reasoning: &Reasoning) -> BlockOut<'_> {
             signature: Cow::Borrowed(signature),
         },
         Origin::AnthropicRedacted { data } => BlockOut::RedactedThinking { data },
-        Origin::OpenAi { .. } | Origin::Plain => BlockOut::Thinking {
+        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Plain => BlockOut::Thinking {
             thinking,
             signature: Cow::Owned(envelope::seal(&reasoning.origin)),
         },

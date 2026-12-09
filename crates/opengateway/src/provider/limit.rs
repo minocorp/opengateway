@@ -1,7 +1,9 @@
 use http::HeaderMap;
 use serde_json::Value;
 
+use super::devin;
 use super::{Kind, Method, Provider};
+use crate::clock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -104,6 +106,20 @@ pub(crate) fn limit_signal(
             (status == 429 && code.is_some_and(|code| ZAI_QUOTA_CODES.contains(&code.as_str())))
                 .then_some(())
                 .and_then(|()| account(None))
+        }
+        (Provider::Devin, _) => {
+            let code =
+                text("code").or_else(|| body.and_then(|b| b.get("code")).and_then(Value::as_str));
+            let message = text("message")
+                .or_else(|| body.and_then(|b| b.get("message")).and_then(Value::as_str));
+            ((status == 429 || status == 200) && code == Some("resource_exhausted"))
+                .then_some(())
+                .and_then(|()| {
+                    let reset_at = message
+                        .and_then(devin::parse_reset_in_secs)
+                        .map(|secs| clock::now().saturating_add(secs));
+                    account(reset_at)
+                })
         }
         (Provider::Zai | Provider::Moonshot | Provider::Custom, _) => None,
     }
@@ -215,5 +231,25 @@ mod tests {
         assert!(limit_signal(zai, 429, &HeaderMap::new(), Some(&string)).is_some());
         assert!(limit_signal(zai, 429, &HeaderMap::new(), Some(&number)).is_some());
         assert!(limit_signal(zai, 429, &HeaderMap::new(), Some(&transient)).is_none());
+    }
+
+    #[test]
+    fn devin_resource_exhausted_triggers_limit_with_parsed_reset() {
+        let devin = kind(Provider::Devin, Method::Oauth);
+        let body = json!({
+            "error": {
+                "code": "resource_exhausted",
+                "message": "Reached free model rate limit. Your limit will reset in 20 minutes."
+            }
+        });
+        let limit = limit_signal(devin, 200, &HeaderMap::new(), Some(&body)).unwrap();
+        assert_eq!(limit.scope, Scope::Account);
+        assert!(limit.reset_at.is_some());
+
+        let transient = json!({"error": {"code": "unavailable", "message": "try again"}});
+        assert_eq!(
+            limit_signal(devin, 503, &HeaderMap::new(), Some(&transient)),
+            None
+        );
     }
 }

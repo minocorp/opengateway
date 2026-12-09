@@ -19,6 +19,10 @@ enum Sealed {
         i: Option<String>,
         e: Option<String>,
     },
+    Devin {
+        s: String,
+        t: Option<String>,
+    },
     Plain,
 }
 
@@ -29,6 +33,13 @@ pub fn seal(origin: &Origin) -> String {
         Origin::OpenAi { id, encrypted } => Sealed::OpenAi {
             i: id,
             e: encrypted,
+        },
+        Origin::Devin {
+            signature,
+            signature_type,
+        } => Sealed::Devin {
+            s: signature,
+            t: signature_type,
         },
         Origin::Plain => Sealed::Plain,
     };
@@ -45,6 +56,10 @@ pub fn open(value: &str) -> Option<Origin> {
         Sealed::OpenAi { i, e } => Origin::OpenAi {
             id: i,
             encrypted: e,
+        },
+        Sealed::Devin { s, t } => Origin::Devin {
+            signature: s,
+            signature_type: t,
         },
         Sealed::Plain => Origin::Plain,
     })
@@ -66,6 +81,10 @@ mod tests {
             Origin::OpenAi {
                 id: Some("rs_1".to_owned()),
                 encrypted: Some("enc".to_owned()),
+            },
+            Origin::Devin {
+                signature: "dsig".to_owned(),
+                signature_type: Some("anthropic".to_owned()),
             },
             Origin::Plain,
         ];

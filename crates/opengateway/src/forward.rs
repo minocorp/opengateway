@@ -5,6 +5,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, heade
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use proto::collect::Collector;
+use proto::devin::{self as proto_devin, Frame as DevinFrame, FrameParser as DevinFrameParser};
 use proto::error::{ErrorBody, ErrorKind};
 use proto::passthrough::{Peek, Tap};
 use proto::reject::Rejection;
@@ -14,7 +15,7 @@ use serde_json::Value;
 use crate::account::{Account, Secret, State};
 use crate::catalog::Capabilities;
 use crate::codec::{self, StreamDecoder, StreamEncoder};
-use crate::provider::{Limit, Method, Provider, limit_signal, usage_from_headers};
+use crate::provider::{Limit, Method, Provider, devin, limit_signal, usage_from_headers};
 use crate::serve::App;
 use crate::store::LogRow;
 
@@ -48,11 +49,17 @@ pub(crate) struct Trace {
     pub(crate) gateway_headers: Vec<(HeaderName, String)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upstream {
+    Api(Api),
+    Devin,
+}
+
 struct Prepared {
     url: String,
     headers: HeaderMap,
     body: Bytes,
-    upstream: Api,
+    upstream: Upstream,
     relay: bool,
     notes: Vec<Note>,
 }
@@ -101,6 +108,15 @@ pub(crate) async fn forward(
     if !status.is_success() {
         let bytes = read_limited(response).await;
         let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+        if kind.provider() == Provider::Devin
+            && json
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_str)
+                == Some("unauthenticated")
+        {
+            return Outcome::Unauthorized;
+        }
         if let Some(limit) = limit_signal(kind, status.as_u16(), &headers, json.as_ref()) {
             return Outcome::Limited(limit);
         }
@@ -126,22 +142,81 @@ pub(crate) async fn forward(
     }
     trace.row.status = status.as_u16();
     let client_stream = inbound.peek.stream;
+    let upstream_api = match prepared.upstream {
+        Upstream::Devin => {
+            return handle_devin(app, inbound.api, client_stream, response, target, trace).await;
+        }
+        Upstream::Api(api) => api,
+    };
     let upstream_stream = is_event_stream(&headers);
     let response = if prepared.relay {
         passthrough(app, inbound.api, status, &headers, response, target, trace)
     } else if client_stream {
-        transcode_stream(app, inbound.api, prepared.upstream, response, target, trace)
+        transcode_stream(app, inbound.api, upstream_api, response, target, trace)
     } else if upstream_stream {
-        collect_stream(app, inbound.api, prepared.upstream, response, trace).await
+        collect_stream(app, inbound.api, upstream_api, response, trace).await
     } else {
-        translate_body(app, inbound.api, prepared.upstream, response, trace).await
+        translate_body(app, inbound.api, upstream_api, response, trace).await
     };
     Outcome::Done(response)
 }
 
 fn prepare(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared, Rejection> {
     let account = target.account;
-    let upstream = upstream_api(account, inbound.api);
+    let upstream = upstream_for(account, inbound.api);
+    match upstream {
+        Upstream::Devin => prepare_devin(inbound, target),
+        Upstream::Api(upstream_api) => prepare_api(inbound, target, upstream_api),
+    }
+}
+
+fn prepare_devin(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared, Rejection> {
+    let account = target.account;
+    let Secret::Devin {
+        api_key, user_jwt, ..
+    } = &account.secret
+    else {
+        return Err(Rejection::unsupported(
+            "devin account has no devin credential",
+        ));
+    };
+    let mut request = codec::decode_request(inbound.api, inbound.body)?;
+    target.model.clone_into(&mut request.model);
+    let options = EncodeOptions {
+        cache_key: target.session.map(str::to_owned),
+        default_max_output: target.caps.max_output,
+        force_stream: true,
+        max_tokens_field: MaxTokensField::MaxCompletionTokens,
+    };
+    let metadata = devin::metadata(api_key, Some(user_jwt.as_str()));
+    let encoded = proto_devin::encode_request(&request, &options, &metadata)?;
+    let mut notes = encoded.notes;
+    if inbound.peek.cache_ttl.is_some() {
+        notes.push(Note::CacheTtlDefault);
+    }
+    notes.sort_unstable();
+    notes.dedup();
+    let url = format!(
+        "{}{}",
+        devin::server_url(&account.secret),
+        devin::CHAT_MESSAGE_PATH
+    );
+    Ok(Prepared {
+        url,
+        headers: devin::chat_headers(),
+        body: encoded.body,
+        upstream: Upstream::Devin,
+        relay: false,
+        notes,
+    })
+}
+
+fn prepare_api(
+    inbound: &Inbound<'_>,
+    target: &Target<'_>,
+    upstream: Api,
+) -> Result<Prepared, Rejection> {
+    let account = target.account;
     let url = format!(
         "{}{}",
         base_url(account),
@@ -193,21 +268,24 @@ fn prepare(inbound: &Inbound<'_>, target: &Target<'_>) -> Result<Prepared, Rejec
         url,
         headers,
         body,
-        upstream,
+        upstream: Upstream::Api(upstream),
         relay,
         notes,
     })
 }
 
-pub(crate) fn upstream_api(account: &Account, client: Api) -> Api {
+pub(crate) fn upstream_for(account: &Account, client: Api) -> Upstream {
+    if account.kind.provider() == Provider::Devin {
+        return Upstream::Devin;
+    }
     if let Secret::Custom { api, .. } = &account.secret {
-        return parse_api(api).unwrap_or(client);
+        return Upstream::Api(parse_api(api).unwrap_or(client));
     }
     let apis = account.kind.apis();
     if apis.contains(&client) {
-        client
+        Upstream::Api(client)
     } else {
-        apis.first().copied().unwrap_or(client)
+        Upstream::Api(apis.first().copied().unwrap_or(client))
     }
 }
 
@@ -223,6 +301,7 @@ pub(crate) fn parse_api(value: &str) -> Option<Api> {
 fn base_url(account: &Account) -> String {
     match &account.secret {
         Secret::Custom { url, .. } => url.trim_end_matches('/').to_owned(),
+        Secret::Devin { .. } => devin::server_url(&account.secret).to_owned(),
         Secret::Oauth { .. } | Secret::Token { .. } | Secret::Key { .. } => {
             account.kind.base_url().to_owned()
         }
@@ -232,7 +311,7 @@ fn base_url(account: &Account) -> String {
 fn path_for(account: &Account, upstream: Api, inbound_path: &str) -> String {
     let path = match &account.secret {
         Secret::Custom { .. } => upstream.path(),
-        Secret::Oauth { .. } | Secret::Token { .. } | Secret::Key { .. } => {
+        Secret::Oauth { .. } | Secret::Token { .. } | Secret::Key { .. } | Secret::Devin { .. } => {
             account.kind.path(upstream)
         }
     };
@@ -388,7 +467,7 @@ fn apply_usage(row: &mut LogRow, usage: Option<ir::Usage>) {
 
 fn translate_error(
     client: Api,
-    upstream: Api,
+    upstream: Upstream,
     status: StatusCode,
     json: Option<&Value>,
     raw: &[u8],
@@ -397,9 +476,11 @@ fn translate_error(
     let message = error
         .and_then(|e| e.get("message"))
         .and_then(Value::as_str)
+        .or_else(|| json.and_then(|j| j.get("message")).and_then(Value::as_str))
         .map_or_else(|| excerpt(raw), str::to_owned);
     if client == Api::Messages
-        && let Some(rejection) = classify(upstream, error)
+        && let Upstream::Api(api) = upstream
+        && let Some(rejection) = classify(api, error)
     {
         return ErrorBody::rejected(&rejection, client);
     }
@@ -718,6 +799,267 @@ fn json_response(app: &App, client: Api, response: &ir::Response, trace: Trace) 
     let body = codec::encode_response(client, response);
     app.log(finish_row(trace.row, trace.started));
     build(builder, Body::from(body))
+}
+
+async fn handle_devin(
+    app: &App,
+    client: Api,
+    client_stream: bool,
+    response: reqwest::Response,
+    target: &Target<'_>,
+    trace: Trace,
+) -> Outcome {
+    let mut parser = DevinFrameParser::default();
+    let mut stream = Box::pin(response.bytes_stream());
+    let mut initial = Vec::new();
+    while initial.is_empty() {
+        match stream.next().await {
+            Some(Ok(chunk)) => match parser.push(&chunk) {
+                Ok(frames) => initial = frames,
+                Err(error) => {
+                    let body = ErrorBody::new(
+                        502,
+                        ErrorKind::Server,
+                        format!("upstream connect frame: {error}"),
+                    );
+                    return Outcome::Done(finish_error(app, client, &body, trace));
+                }
+            },
+            Some(Err(error)) => {
+                let body = ErrorBody::new(
+                    502,
+                    ErrorKind::Server,
+                    format!("upstream stream failed: {error}"),
+                );
+                return Outcome::Done(finish_error(app, client, &body, trace));
+            }
+            None => break,
+        }
+    }
+    if let [DevinFrame::EndStream(Some(connect_error))] = initial.as_slice() {
+        if connect_error.code == "unauthenticated" {
+            return Outcome::Unauthorized;
+        }
+        let error_json = serde_json::json!({
+            "error": {
+                "code": connect_error.code,
+                "message": connect_error.message,
+            }
+        });
+        if let Some(limit) = limit_signal(
+            target.account.kind,
+            200,
+            &HeaderMap::new(),
+            Some(&error_json),
+        ) {
+            return Outcome::Limited(limit);
+        }
+        let body = connect_error.clone().into_error_body();
+        return Outcome::Done(finish_error(app, client, &body, trace));
+    }
+    if client_stream {
+        Outcome::Done(transcode_devin_stream(
+            app, client, initial, parser, stream, target, trace,
+        ))
+    } else {
+        Outcome::Done(
+            collect_devin_stream(app, client, initial, parser, stream, target, trace).await,
+        )
+    }
+}
+
+fn transcode_devin_stream(
+    app: &App,
+    client: Api,
+    initial: Vec<DevinFrame>,
+    parser: DevinFrameParser,
+    upstream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    target: &Target<'_>,
+    trace: Trace,
+) -> Response<Body> {
+    let builder = with_gateway_headers(
+        Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache"),
+        &trace,
+    );
+    let mut state = DevinTranscode {
+        upstream,
+        parser,
+        decoder: proto_devin::StreamDecoder::new(target.model),
+        encoder: StreamEncoder::new(client),
+        ticker: tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY),
+        finisher: Finisher::new(app, target, trace),
+        pending: Vec::new(),
+    };
+    let head = state.convert_frames(initial);
+    if !head.is_empty() {
+        state.pending.push(head);
+    }
+    let stream = futures_util::stream::unfold(state, |mut state| async move {
+        let chunk = state.next_chunk().await?;
+        Some((Ok::<Bytes, std::io::Error>(chunk), state))
+    })
+    .filter(|item| futures_util::future::ready(item.as_ref().is_ok_and(|bytes| !bytes.is_empty())));
+    build(builder, Body::from_stream(stream))
+}
+
+struct DevinTranscode {
+    upstream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    parser: DevinFrameParser,
+    decoder: proto_devin::StreamDecoder,
+    encoder: StreamEncoder,
+    ticker: tokio::time::Interval,
+    finisher: Finisher,
+    pending: Vec<Bytes>,
+}
+
+impl DevinTranscode {
+    async fn next_chunk(&mut self) -> Option<Bytes> {
+        if let Some(chunk) = self.pending.pop() {
+            return Some(chunk);
+        }
+        self.finisher.trace.as_ref()?;
+        tokio::select! {
+            item = self.upstream.next() => match item {
+                Some(Ok(chunk)) => match self.parser.push(&chunk) {
+                    Ok(frames) => Some(self.convert_frames(frames)),
+                    Err(error) => {
+                        let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream connect frame: {error}"));
+                        let mut out = self.encoder.push(&ir::Event::Error(body)).concat();
+                        out.extend(self.encoder.finish().concat());
+                        self.finish(Some(error.to_string()));
+                        Some(Bytes::from(out))
+                    }
+                },
+                Some(Err(error)) => {
+                    let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream stream failed: {error}"));
+                    let mut out = self.encoder.push(&ir::Event::Error(body)).concat();
+                    out.extend(self.encoder.finish().concat());
+                    self.finish(Some(error.to_string()));
+                    Some(Bytes::from(out))
+                }
+                None => {
+                    let mut out = Vec::new();
+                    for event in self.decoder.finish() {
+                        if let ir::Event::Usage(usage) = &event {
+                            self.finisher.usage = Some(*usage);
+                        }
+                        for bytes in self.encoder.push(&event) {
+                            out.extend_from_slice(&bytes);
+                        }
+                    }
+                    out.extend(self.encoder.finish().concat());
+                    self.finish(None);
+                    Some(Bytes::from(out))
+                }
+            },
+            _ = self.ticker.tick() => Some(self.encoder.ping().unwrap_or_default()),
+        }
+    }
+
+    fn convert_frames(&mut self, frames: Vec<DevinFrame>) -> Bytes {
+        let mut out = Vec::new();
+        for frame in frames {
+            if let DevinFrame::EndStream(Some(error)) = &frame {
+                self.finisher.error = Some(serde_json::json!({
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                    }
+                }));
+            }
+            match self.decoder.push(frame) {
+                Ok(events) => {
+                    for event in events {
+                        if let ir::Event::Usage(usage) = &event {
+                            self.finisher.usage = Some(*usage);
+                        }
+                        for bytes in self.encoder.push(&event) {
+                            out.extend_from_slice(&bytes);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let body =
+                        ErrorBody::new(502, ErrorKind::Server, format!("upstream event: {error}"));
+                    for bytes in self.encoder.push(&ir::Event::Error(body)) {
+                        out.extend_from_slice(&bytes);
+                    }
+                }
+            }
+        }
+        Bytes::from(out)
+    }
+
+    fn finish(&mut self, failure: Option<String>) {
+        self.finisher.failure = failure;
+        self.finisher.finish();
+    }
+}
+
+async fn collect_devin_stream(
+    app: &App,
+    client: Api,
+    initial: Vec<DevinFrame>,
+    mut parser: DevinFrameParser,
+    mut stream: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    target: &Target<'_>,
+    mut trace: Trace,
+) -> Response<Body> {
+    let mut decoder = proto_devin::StreamDecoder::new(target.model);
+    let mut collector = Collector::default();
+    for frame in initial {
+        match decoder.push(frame) {
+            Ok(events) => events.iter().for_each(|event| collector.push(event)),
+            Err(error) => {
+                let body =
+                    ErrorBody::new(502, ErrorKind::Server, format!("upstream event: {error}"));
+                return finish_error(app, client, &body, trace);
+            }
+        }
+    }
+    while let Some(item) = stream.next().await {
+        let Ok(chunk) = item else {
+            let body = ErrorBody::new(502, ErrorKind::Server, "upstream stream failed");
+            return finish_error(app, client, &body, trace);
+        };
+        let frames = match parser.push(&chunk) {
+            Ok(frames) => frames,
+            Err(error) => {
+                let body = ErrorBody::new(
+                    502,
+                    ErrorKind::Server,
+                    format!("upstream connect frame: {error}"),
+                );
+                return finish_error(app, client, &body, trace);
+            }
+        };
+        for frame in frames {
+            match decoder.push(frame) {
+                Ok(events) => events.iter().for_each(|event| collector.push(event)),
+                Err(error) => {
+                    let body =
+                        ErrorBody::new(502, ErrorKind::Server, format!("upstream event: {error}"));
+                    return finish_error(app, client, &body, trace);
+                }
+            }
+        }
+    }
+    for event in decoder.finish() {
+        collector.push(&event);
+    }
+    match collector.finish() {
+        Ok(response) => {
+            apply_usage(&mut trace.row, Some(response.usage));
+            json_response(app, client, &response, trace)
+        }
+        Err(error) => {
+            let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream stream: {error}"));
+            finish_error(app, client, &body, trace)
+        }
+    }
 }
 
 pub(crate) fn describe_limit(account: &str, limit: &Limit) -> String {

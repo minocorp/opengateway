@@ -32,6 +32,7 @@ pub(crate) fn usage_from_headers(kind: Kind, headers: &HeaderMap) -> Option<Usag
         (
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
             | Provider::Custom,

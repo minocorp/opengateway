@@ -92,7 +92,7 @@ fn catalog(accounts: &[Account]) -> Catalog {
             Provider::Anthropic => &["claude-opus-5-5", "claude-sonnet-5-5"],
             Provider::OpenAi => &["gpt-6.1-sol"],
             Provider::Custom => &["qwen3:32b"],
-            Provider::Zai | Provider::Moonshot => &[],
+            Provider::Devin | Provider::Zai | Provider::Moonshot => &[],
         };
         for model in models {
             let caps = Capabilities {
@@ -552,7 +552,7 @@ fn wizard_credential_step_masks_and_reveals() {
 #[test]
 fn wizard_custom_endpoint_step() {
     let mut harness = wizard();
-    for _ in 0..4 {
+    for _ in 0..5 {
         harness.press(KeyCode::Down);
     }
     harness.press(KeyCode::Enter);
@@ -563,7 +563,7 @@ fn wizard_custom_endpoint_step() {
 #[test]
 fn wizard_rejects_a_bad_address_inline() {
     let mut harness = wizard();
-    for _ in 0..4 {
+    for _ in 0..5 {
         harness.press(KeyCode::Down);
     }
     harness
@@ -578,7 +578,7 @@ fn wizard_rejects_a_bad_address_inline() {
 #[tokio::test]
 async fn wizard_back_keeps_every_value() {
     let mut harness = wizard();
-    for _ in 0..4 {
+    for _ in 0..5 {
         harness.press(KeyCode::Down);
     }
     harness.press(KeyCode::Enter);

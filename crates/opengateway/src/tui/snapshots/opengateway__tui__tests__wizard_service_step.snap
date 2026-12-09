@@ -10,13 +10,13 @@ expression: wizard().render()
    anthropic-api  pay as you go                    │  Usage
                                                    │   5 hours  ━━━━━━━───   72%   resets 15:12
  OpenAI  1/1 ready  0.8× left                      │   7 days   ━━━───────   31%   resets Wed 14:00
-   chatgpt-pro-1  ━━────────   18%  3h 02m         │
-                       ┌ Add account ──────────────────────────────────────────────────── 1 / 3 ┐
- Custom  1/1 ready     │                                                                        │
-   ollama         ready│ Service                                                                │
+   chatgpt-pro-1  ━━───┌ Add account ──────────────────────────────────────────────────── 1 / 3 ┐
                        │                                                                        │
+ Custom  1/1 ready     │ Service                                                                │
+   ollama         ready│                                                                        │
                        │   Claude             Anthropic                                         │
                        │   ChatGPT / OpenAI                                                     │
+                       │   Devin              Cognition                                         │
                        │   GLM                Z.ai                                              │
                        │   Kimi               Moonshot                                          │
                        │   Other endpoint     Ollama, LM Studio, vLLM, any compatible API       │

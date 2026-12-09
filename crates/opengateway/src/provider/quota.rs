@@ -2,9 +2,10 @@ use http::HeaderMap;
 use http::header::{AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, Deserializer};
 
+use super::devin;
 use super::oauth;
 use super::{Kind, Method, Provider, ProviderError, Usage, Window};
-use crate::account::Account;
+use crate::account::{Account, Secret};
 
 const PLAN_USAGE_URL: &str = "https://api.kimi.ai/coding/v1/usages";
 const BALANCE_URL: &str = "https://api.moonshot.ai/v1/users/me/balance";
@@ -20,7 +21,7 @@ pub(crate) struct Balance {
 pub(crate) fn can_query_usage(kind: Kind) -> bool {
     matches!(
         (kind.provider(), kind.method()),
-        (Provider::Moonshot, Method::Plan)
+        (Provider::Moonshot, Method::Plan) | (Provider::Devin, _)
     )
 }
 
@@ -31,6 +32,14 @@ pub(crate) async fn query_usage(
     match (account.kind.provider(), account.kind.method()) {
         (Provider::Moonshot, Method::Plan) => {
             Some(fetch_usage(http, PLAN_USAGE_URL, account.secret.bearer()).await)
+        }
+        (Provider::Devin, _) => {
+            let Secret::Devin { api_key, .. } = &account.secret else {
+                return Some(Err(ProviderError::Invalid(
+                    "devin account has no devin credential".to_owned(),
+                )));
+            };
+            Some(devin::fetch_usage(http, devin::server_url(&account.secret), api_key).await)
         }
         (
             Provider::Anthropic
@@ -54,6 +63,7 @@ pub(crate) async fn query_balance(
         (
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
             | Provider::Custom,

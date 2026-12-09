@@ -3,9 +3,10 @@ use std::cmp::Ordering;
 use crate::account::{Account, State};
 use crate::provider::{Billing, Kind, Method, Provider, Scope, Usage, Window};
 
-pub(crate) const PROVIDERS: [Provider; 5] = [
+pub(crate) const PROVIDERS: [Provider; 6] = [
     Provider::Anthropic,
     Provider::OpenAi,
+    Provider::Devin,
     Provider::Zai,
     Provider::Moonshot,
     Provider::Custom,
@@ -15,6 +16,7 @@ pub(crate) fn provider_title(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "Anthropic",
         Provider::OpenAi => "OpenAI",
+        Provider::Devin => "Devin",
         Provider::Zai => "Z.ai",
         Provider::Moonshot => "Moonshot",
         Provider::Custom => "Custom",
@@ -27,13 +29,20 @@ pub(crate) fn kind_label(kind: Kind) -> &'static str {
         (Provider::Anthropic, Method::SetupToken) => "Claude setup token",
         (Provider::OpenAi, Method::Siwc) => "ChatGPT subscription",
         (Provider::OpenAi, Method::Codex) => "ChatGPT subscription (device code)",
+        (Provider::Devin, Method::Oauth) => "Devin subscription",
+        (Provider::Devin, Method::Token) => "Devin session token",
         (Provider::Zai, Method::Plan) => "GLM coding plan",
         (Provider::Moonshot, Method::Plan) => "Kimi coding plan",
         (Provider::Custom, _) => "Custom endpoint",
         (
-            Provider::Anthropic | Provider::OpenAi | Provider::Zai | Provider::Moonshot,
+            Provider::Anthropic
+            | Provider::OpenAi
+            | Provider::Devin
+            | Provider::Zai
+            | Provider::Moonshot,
             Method::Oauth
             | Method::SetupToken
+            | Method::Token
             | Method::Siwc
             | Method::Codex
             | Method::Plan
@@ -120,13 +129,23 @@ pub(crate) fn method_text(provider: Provider, method: Method) -> (&'static str, 
         (Provider::OpenAi, Method::Codex) => {
             ("ChatGPT subscription, device code", "sign in on any device")
         }
+        (Provider::Devin, Method::Oauth) => ("Devin subscription", "sign in with your browser"),
+        (Provider::Devin, Method::Token) => (
+            "Session token",
+            "paste a Devin session token or Windsurf key",
+        ),
         (Provider::Zai, Method::Plan) => ("GLM Coding Plan", "subscription key"),
         (Provider::Moonshot, Method::Plan) => ("Kimi coding plan", "subscription key"),
         (Provider::Custom, _) => ("Custom endpoint", "any compatible API"),
         (
-            Provider::Anthropic | Provider::OpenAi | Provider::Zai | Provider::Moonshot,
+            Provider::Anthropic
+            | Provider::OpenAi
+            | Provider::Devin
+            | Provider::Zai
+            | Provider::Moonshot,
             Method::Oauth
             | Method::SetupToken
+            | Method::Token
             | Method::Siwc
             | Method::Codex
             | Method::Plan
