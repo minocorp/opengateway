@@ -35,6 +35,8 @@ pub(crate) enum AccountCommand {
     Rename { old: String, new: String },
     #[command(about = "clear recorded usage limits on an account")]
     Unblock { name: String },
+    #[command(about = "fetch current quota usage from upstreams")]
+    Usage { name: Option<String> },
     #[command(about = "remove an account")]
     Remove {
         name: String,
@@ -128,6 +130,12 @@ pub(crate) async fn account(home: &Path, command: AccountCommand) -> anyhow::Res
                 detail.cache_5h,
                 detail.output_5h
             ));
+            if let Some(error) = &account.usage_error {
+                let at = account
+                    .usage_error_at
+                    .map_or_else(String::new, |ts| format!(" ({})", clock::format_utc(ts)));
+                out(&format!("usage error{at}: {error}"));
+            }
             for (session, key, model, ts) in detail.sessions {
                 out(&format!(
                     "session {session} {key} {model} {}",
@@ -152,6 +160,46 @@ pub(crate) async fn account(home: &Path, command: AccountCommand) -> anyhow::Res
                 out(&format!("{}: limits cleared", existing.name));
             } else {
                 out(&format!("{}: no active limits", existing.name));
+            }
+            Ok(())
+        }
+        AccountCommand::Usage { name } => {
+            let client = http()?;
+            if let Some(name) = name {
+                let existing = ops::account::resolve(home, &name).await?;
+                let usage = ops::account::refresh_usage(home, &client, &existing.id).await?;
+                let summary: Vec<String> = usage
+                    .windows
+                    .iter()
+                    .map(|w| format!("{} {:.0}%", w.label, w.used * 100.0))
+                    .collect();
+                out(&format!("{}: {}", existing.name, summary.join("  ")));
+                return Ok(());
+            }
+            let report = ops::account::refresh_usage_many(home, &client, None).await?;
+            if report.is_empty() {
+                out("no active accounts with a quota API");
+                return Ok(());
+            }
+            let mut failed = 0_usize;
+            for item in report {
+                match item.result {
+                    Ok(usage) => {
+                        let summary: Vec<String> = usage
+                            .windows
+                            .iter()
+                            .map(|w| format!("{} {:.0}%", w.label, w.used * 100.0))
+                            .collect();
+                        out(&format!("{}: {}", item.name, summary.join("  ")));
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        out(&format!("{}: error: {error}", item.name));
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("quota refresh failed for {failed} account(s)");
             }
             Ok(())
         }

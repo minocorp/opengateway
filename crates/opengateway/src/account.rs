@@ -13,6 +13,8 @@ pub(crate) struct Account {
     pub(crate) blocks: Vec<Block>,
     pub(crate) usage: Option<Usage>,
     pub(crate) usage_at: Option<i64>,
+    pub(crate) usage_error: Option<String>,
+    pub(crate) usage_error_at: Option<i64>,
     pub(crate) created_at: i64,
 }
 
@@ -164,6 +166,8 @@ mod tests {
             blocks,
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 0,
         }
     }

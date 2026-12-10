@@ -103,6 +103,8 @@ fn seed(home: &Path) -> (AccountId, KeyId) {
         blocks: Vec::new(),
         usage: None,
         usage_at: None,
+        usage_error: None,
+        usage_error_at: None,
         created_at: now - 7200,
     };
     store.insert_account(&account).unwrap();
@@ -600,4 +602,116 @@ async fn account_unblock_clears_untimed_limit() {
     let detail: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(detail["state"]["can_unblock"], false);
     assert_eq!(detail["state"]["tone"], "ok");
+}
+
+#[tokio::test]
+async fn quota_and_overview_surface_unread_devin_and_refresh_updates_db() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let body = r#"{"userStatus":{"planStatus":{"planInfo":{"billingStrategy":"BILLING_STRATEGY_QUOTA"},"weeklyQuotaRemainingPercent":70,"weeklyQuotaResetAtUnix":"1766900000","acuLimit":100}}}"#;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    let home = temp_home();
+    let now = clock::now();
+    let devin_id = AccountId::generate().unwrap();
+    {
+        let store = Store::open(&crate::home::database(&home).unwrap()).unwrap();
+        store
+            .insert_account(&Account {
+                id: devin_id.clone(),
+                name: "devin-1".to_owned(),
+                kind: Kind::new(Provider::Devin, AuthMethod::Oauth).unwrap(),
+                secret: Secret::Devin {
+                    api_key: "devin-session-token$test".to_owned(),
+                    user_jwt: "jwt".to_owned(),
+                    expires_at: now + 3600,
+                    server_url: Some(base_url),
+                },
+                state: AccountState::Active,
+                blocks: Vec::new(),
+                usage: None,
+                usage_at: None,
+                usage_error: None,
+                usage_error_at: None,
+                created_at: now - 60,
+            })
+            .unwrap();
+    }
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/overview",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let overview: Value = serde_json::from_str(&body).unwrap();
+    let devin_pool = overview["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "devin")
+        .unwrap();
+    assert_eq!(devin_pool["quota_accounts"], 1);
+    assert_eq!(devin_pool["quota_unread"], 1);
+    assert_eq!(devin_pool["subs_count"], 1);
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/quota?provider=devin",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let quota: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(quota["selected_provider"], "devin");
+    assert_eq!(quota["can_refresh"], true);
+    assert_eq!(quota["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(quota["accounts"][0]["quota_source"], "api");
+
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/admin/api/quota/refresh",
+        Some(&cookie),
+        Some(json!({ "provider": "devin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let refreshed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refreshed["refreshed"], 1);
+    assert_eq!(refreshed["failed"], 0);
+    server.await.unwrap();
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/admin/api/quota?provider=devin",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let after: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(after["accounts"][0]["windows"].as_array().unwrap().len(), 3);
 }

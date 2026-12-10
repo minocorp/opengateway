@@ -1,15 +1,26 @@
+use std::collections::BTreeMap;
+
 use http::HeaderMap;
-use http::header::{AUTHORIZATION, HeaderValue};
+use http::header::{AUTHORIZATION, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Deserializer};
 
 use super::devin;
 use super::oauth;
-use super::{Kind, Method, Provider, ProviderError, Usage, Window};
+use super::usage;
+use super::{
+    ANTHROPIC_BETA, CHATGPT_ACCOUNT_ID, CLAUDE_CLI_USER_AGENT, CODEX_ORIGINATOR, CODEX_USER_AGENT,
+    KIMI_CODE_USER_AGENT, Kind, Method, OAUTH_BETA, ORIGINATOR, Provider, ProviderError, Usage,
+    Window,
+};
 use crate::account::{Account, Secret};
 
+const ANTHROPIC_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const PLAN_USAGE_URL: &str = "https://api.kimi.ai/coding/v1/usages";
+const ZAI_USAGE_URL: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
 const BALANCE_URL: &str = "https://api.moonshot.ai/v1/users/me/balance";
 const SUMMARY_LABEL: &str = "7d";
+const MILLIS_THRESHOLD: i64 = 10_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Balance {
@@ -19,10 +30,7 @@ pub(crate) struct Balance {
 }
 
 pub(crate) fn can_query_usage(kind: Kind) -> bool {
-    matches!(
-        (kind.provider(), kind.method()),
-        (Provider::Moonshot, Method::Plan) | (Provider::Devin, _)
-    )
+    kind.quota_source().can_query()
 }
 
 pub(crate) async fn query_usage(
@@ -30,24 +38,50 @@ pub(crate) async fn query_usage(
     account: &Account,
 ) -> Option<Result<Usage, ProviderError>> {
     match (account.kind.provider(), account.kind.method()) {
+        (Provider::Anthropic, Method::Oauth) => {
+            Some(fetch_anthropic_usage(http, ANTHROPIC_USAGE_URL, account.secret.bearer()).await)
+        }
+        (Provider::OpenAi, Method::Codex) => Some(
+            fetch_codex_usage(
+                http,
+                CODEX_USAGE_URL,
+                account.secret.bearer(),
+                account.secret.account_id(),
+            )
+            .await,
+        ),
         (Provider::Moonshot, Method::Plan) => {
             Some(fetch_usage(http, PLAN_USAGE_URL, account.secret.bearer()).await)
         }
-        (Provider::Devin, _) => {
+        (Provider::Zai, Method::Plan) => {
+            Some(fetch_zai_usage(http, ZAI_USAGE_URL, account.secret.bearer()).await)
+        }
+        (Provider::Devin, Method::Oauth | Method::Token) => {
             let Secret::Devin { api_key, .. } = &account.secret else {
                 return Some(Err(ProviderError::Invalid(
                     "devin account has no devin credential".to_owned(),
                 )));
             };
-            Some(devin::fetch_usage(http, devin::server_url(&account.secret), api_key).await)
+            let primary = devin::server_url(&account.secret);
+            let fallback = (primary.starts_with("https://") && primary != devin::DEFAULT_API_URL)
+                .then_some(devin::DEFAULT_API_URL);
+            Some(devin::fetch_usage_with_fallback(http, primary, fallback, api_key).await)
         }
         (
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
             | Provider::Custom,
-            _,
+            Method::Oauth
+            | Method::SetupToken
+            | Method::Token
+            | Method::Siwc
+            | Method::Codex
+            | Method::Plan
+            | Method::Key
+            | Method::Custom,
         ) => None,
     }
 }
@@ -67,7 +101,14 @@ pub(crate) async fn query_balance(
             | Provider::Zai
             | Provider::Moonshot
             | Provider::Custom,
-            _,
+            Method::Oauth
+            | Method::SetupToken
+            | Method::Token
+            | Method::Siwc
+            | Method::Codex
+            | Method::Plan
+            | Method::Key
+            | Method::Custom,
         ) => None,
     }
 }
@@ -81,8 +122,52 @@ fn bearer_headers(key: &str) -> Result<HeaderMap, ProviderError> {
 }
 
 async fn fetch_usage(http: &reqwest::Client, url: &str, key: &str) -> Result<Usage, ProviderError> {
-    let text = oauth::get_text(http, url, bearer_headers(key)?).await?;
+    let mut headers = bearer_headers(key)?;
+    headers.insert(USER_AGENT, HeaderValue::from_static(KIMI_CODE_USER_AGENT));
+    let text = oauth::get_text(http, url, headers).await?;
     parse_usage(&text, oauth::unix_now())
+}
+
+// Claude Code reads /api/oauth/usage with the OAuth beta flag and CLI user-agent.
+async fn fetch_anthropic_usage(
+    http: &reqwest::Client,
+    url: &str,
+    access: &str,
+) -> Result<Usage, ProviderError> {
+    let mut headers = bearer_headers(access)?;
+    headers.insert(ANTHROPIC_BETA, HeaderValue::from_static(OAUTH_BETA));
+    headers.insert(USER_AGENT, HeaderValue::from_static(CLAUDE_CLI_USER_AGENT));
+    let text = oauth::get_text(http, url, headers).await?;
+    parse_anthropic_usage(&text)
+}
+
+// Codex reads /backend-api/wham/usage with originator and ChatGPT-Account-Id headers.
+// https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/rate_limits.rs
+async fn fetch_codex_usage(
+    http: &reqwest::Client,
+    url: &str,
+    access: &str,
+    account_id: Option<&str>,
+) -> Result<Usage, ProviderError> {
+    let mut headers = bearer_headers(access)?;
+    headers.insert(ORIGINATOR, HeaderValue::from_static(CODEX_ORIGINATOR));
+    headers.insert(USER_AGENT, HeaderValue::from_static(CODEX_USER_AGENT));
+    if let Some(id) = account_id
+        && let Ok(value) = HeaderValue::from_str(id)
+    {
+        headers.insert(CHATGPT_ACCOUNT_ID, value);
+    }
+    let text = oauth::get_text(http, url, headers).await?;
+    parse_codex_usage(&text, oauth::unix_now())
+}
+
+async fn fetch_zai_usage(
+    http: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<Usage, ProviderError> {
+    let text = oauth::get_text(http, url, bearer_headers(key)?).await?;
+    parse_zai_usage(&text)
 }
 
 async fn fetch_balance(
@@ -94,10 +179,37 @@ async fn fetch_balance(
     parse_balance(&text)
 }
 
-fn lenient_f64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+pub(super) fn lenient_f64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(match value {
         Some(serde_json::Value::Number(number)) => number.as_f64(),
+        Some(serde_json::Value::String(text)) => text.trim().parse().ok(),
+        Some(
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_),
+        )
+        | None => None,
+    })
+}
+
+pub(super) fn lenient_i64<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number.as_i64().or_else(|| {
+            number.as_f64().and_then(|float| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "timestamps and counts fit within i64 range"
+                )]
+                (float.is_finite() && float.fract() == 0.0).then_some(float as i64)
+            })
+        }),
         Some(serde_json::Value::String(text)) => text.trim().parse().ok(),
         Some(
             serde_json::Value::Null
@@ -219,7 +331,275 @@ fn parse_usage(body: &str, now: i64) -> Result<Usage, ProviderError> {
             reset_at: quota.reset_at(now),
         });
     }
+    if windows.is_empty() {
+        return Err(ProviderError::Invalid(
+            "moonshot usage response contained no quota windows".to_owned(),
+        ));
+    }
     Ok(Usage { windows })
+}
+
+#[derive(Deserialize)]
+struct AnthropicWindow {
+    #[serde(default, deserialize_with = "lenient_f64")]
+    utilization: Option<f64>,
+    #[serde(default)]
+    resets_at: Option<String>,
+}
+
+fn parse_anthropic_usage(body: &str) -> Result<Usage, ProviderError> {
+    let payload: BTreeMap<String, serde_json::Value> = serde_json::from_str(body)?;
+    let mut windows = Vec::new();
+    for (key, value) in payload {
+        let Some(label) = anthropic_window_label(&key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_value::<AnthropicWindow>(value) else {
+            continue;
+        };
+        let Some(utilization) = entry.utilization.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        windows.push(Window {
+            label,
+            used: (utilization / 100.0).clamp(0.0, 1.0),
+            reset_at: entry.resets_at.as_deref().and_then(parse_rfc3339),
+        });
+    }
+    windows.sort_by(|a, b| a.label.cmp(&b.label));
+    if windows.is_empty() {
+        return Err(ProviderError::Invalid(
+            "anthropic usage response contained no quota windows".to_owned(),
+        ));
+    }
+    Ok(Usage { windows })
+}
+
+fn anthropic_window_label(key: &str) -> Option<String> {
+    if key == "five_hour" {
+        Some("5h".to_owned())
+    } else if key == "seven_day" {
+        Some("7d".to_owned())
+    } else if let Some(family) = key.strip_prefix("seven_day_")
+        && !family.is_empty()
+        && family != "oauth_apps"
+    {
+        Some(format!("7d_{family}"))
+    } else {
+        None
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexUsagePayload {
+    #[serde(default)]
+    rate_limit: Option<CodexRateLimit>,
+    #[serde(default)]
+    additional_rate_limits: Vec<CodexAdditionalLimit>,
+}
+
+#[derive(Deserialize)]
+struct CodexAdditionalLimit {
+    #[serde(default)]
+    metered_feature: Option<String>,
+    #[serde(default)]
+    limit_name: Option<String>,
+    #[serde(default)]
+    rate_limit: Option<CodexRateLimit>,
+}
+
+#[derive(Deserialize)]
+struct CodexRateLimit {
+    #[serde(default)]
+    primary_window: Option<CodexWindow>,
+    #[serde(default)]
+    secondary_window: Option<CodexWindow>,
+}
+
+#[derive(Deserialize)]
+struct CodexWindow {
+    #[serde(default, deserialize_with = "lenient_f64")]
+    used_percent: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    limit_window_seconds: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    reset_at: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    reset_after_seconds: Option<i64>,
+}
+
+fn parse_codex_usage(body: &str, now: i64) -> Result<Usage, ProviderError> {
+    let payload: CodexUsagePayload = serde_json::from_str(body)?;
+    let mut windows = Vec::new();
+    if let Some(limit) = &payload.rate_limit {
+        push_codex_limit(&mut windows, None, limit, now);
+    }
+    for extra in &payload.additional_rate_limits {
+        let Some(limit) = &extra.rate_limit else {
+            continue;
+        };
+        let suffix = extra
+            .metered_feature
+            .as_deref()
+            .or(extra.limit_name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_ascii_lowercase().replace(' ', "_"));
+        push_codex_limit(&mut windows, suffix.as_deref(), limit, now);
+    }
+    windows.sort_by(|a, b| a.label.cmp(&b.label));
+    if windows.is_empty() {
+        return Err(ProviderError::Invalid(
+            "codex usage response contained no quota windows".to_owned(),
+        ));
+    }
+    Ok(Usage { windows })
+}
+
+fn push_codex_limit(
+    windows: &mut Vec<Window>,
+    suffix: Option<&str>,
+    limit: &CodexRateLimit,
+    now: i64,
+) {
+    for (slot, entry) in [
+        ("primary", &limit.primary_window),
+        ("secondary", &limit.secondary_window),
+    ] {
+        let Some(window) = entry else {
+            continue;
+        };
+        let Some(percent) = window.used_percent.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let duration = window
+            .limit_window_seconds
+            .filter(|secs| *secs > 0)
+            .map_or_else(|| slot.to_owned(), |secs| usage::window_label(secs / 60));
+        let label = match suffix {
+            Some(name) if name != "codex" => format!("{duration}_{name}"),
+            Some(_) | None => duration,
+        };
+        let reset_at = window.reset_at.filter(|ts| *ts > 0).or_else(|| {
+            window
+                .reset_after_seconds
+                .filter(|secs| *secs > 0)
+                .map(|secs| now.saturating_add(secs))
+        });
+        windows.push(Window {
+            label,
+            used: (percent / 100.0).clamp(0.0, 1.0),
+            reset_at,
+        });
+    }
+}
+
+#[derive(Deserialize)]
+struct ZaiUsagePayload {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    code: Option<i64>,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    msg: Option<String>,
+    #[serde(default)]
+    data: Option<ZaiUsageData>,
+    #[serde(default)]
+    limits: Vec<ZaiLimitItem>,
+}
+
+#[derive(Deserialize)]
+struct ZaiUsageData {
+    #[serde(default)]
+    limits: Vec<ZaiLimitItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ZaiLimitItem {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    unit: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    number: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    usage: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    current_value: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    percentage: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    next_reset_time: Option<i64>,
+}
+
+// GLM Coding Plan monitor API unit codes: 1=days, 3=hours, 5=months, 6=weeks;
+// TIME_LIMIT tracks MCP tool calls and nextResetTime is Unix epoch milliseconds.
+fn parse_zai_usage(body: &str) -> Result<Usage, ProviderError> {
+    let payload: ZaiUsagePayload = serde_json::from_str(body)?;
+    if payload.success == Some(false) || payload.code.is_some_and(|code| code != 0 && code != 200) {
+        let message = payload
+            .msg
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "z.ai usage API returned an error".to_owned());
+        return Err(ProviderError::Invalid(message));
+    }
+    let items = payload
+        .data
+        .map(|data| data.limits)
+        .filter(|limits| !limits.is_empty())
+        .unwrap_or(payload.limits);
+    let mut windows = Vec::new();
+    for item in items {
+        let used = item
+            .percentage
+            .filter(|v| v.is_finite())
+            .map(|p| (p / 100.0).clamp(0.0, 1.0))
+            .or_else(|| {
+                let limit = item.usage.filter(|v| v.is_finite() && *v > 0.0)?;
+                let current = item.current_value.filter(|v| v.is_finite()).unwrap_or(0.0);
+                Some((current / limit).clamp(0.0, 1.0))
+            });
+        let Some(used) = used else {
+            continue;
+        };
+        let span = zai_span(item.unit, item.number)
+            .unwrap_or_else(|| format!("limit-{}", windows.len() + 1));
+        let label = if item.kind.as_deref() == Some("TIME_LIMIT") {
+            format!("{span}_mcp")
+        } else {
+            span
+        };
+        let reset_at = item
+            .next_reset_time
+            .filter(|ts| *ts > 0)
+            .map(|ts| if ts > MILLIS_THRESHOLD { ts / 1000 } else { ts });
+        windows.push(Window {
+            label,
+            used,
+            reset_at,
+        });
+    }
+    if windows.is_empty() {
+        return Err(ProviderError::Invalid(
+            "z.ai usage response contained no quota windows".to_owned(),
+        ));
+    }
+    Ok(Usage { windows })
+}
+
+fn zai_span(unit: Option<i64>, number: Option<i64>) -> Option<String> {
+    let count = number.filter(|n| *n > 0)?;
+    match unit? {
+        1 => Some(format!("{count}d")),
+        3 => Some(format!("{count}h")),
+        5 => Some(format!("{count}mo")),
+        6 => Some(format!("{}d", count.saturating_mul(7))),
+        _ => None,
+    }
 }
 
 fn window_label(window: &Duration) -> Option<String> {
@@ -255,7 +635,7 @@ fn window_label(window: &Duration) -> Option<String> {
     })
 }
 
-fn parse_rfc3339(text: &str) -> Option<i64> {
+pub(super) fn parse_rfc3339(text: &str) -> Option<i64> {
     let (date, time) = text.split_once(['T', 't', ' '])?;
     let mut date = date.split('-');
     let year: i64 = date.next()?.parse().ok()?;
@@ -360,9 +740,12 @@ mod tests {
     }
 
     #[test]
-    fn limits_without_a_positive_limit_are_skipped() {
+    fn limits_without_a_positive_limit_are_rejected_as_empty() {
         let body = r#"{"limits":[{"detail":{"limit":0,"used":0}},{"detail":{"name":"x"}}]}"#;
-        assert_eq!(parse_usage(body, NOW).unwrap().windows, []);
+        assert!(matches!(
+            parse_usage(body, NOW),
+            Err(ProviderError::Invalid(_))
+        ));
     }
 
     #[test]
@@ -428,6 +811,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 0,
         }
     }
@@ -445,7 +830,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_request_sends_bearer_key() {
+    async fn usage_request_sends_bearer_key_and_kimi_user_agent() {
         let server = FakeServer::start(vec![Reply {
             status: 200,
             body: r#"{"usage":{"limit":10,"used":1}}"#.to_owned(),
@@ -460,11 +845,72 @@ mod tests {
         .unwrap();
         assert_eq!(usage.windows.len(), 1);
         let requests = server.requests().await;
-        assert!(
-            requests[0]
-                .to_lowercase()
-                .contains("authorization: bearer sk-test")
-        );
+        let lower = requests[0].to_lowercase();
+        assert!(lower.contains("authorization: bearer sk-test"));
+        assert!(lower.contains("user-agent: claude-code/1.0"));
+    }
+
+    #[test]
+    fn parses_zai_plan_token_and_mcp_limits() {
+        let body = r#"{
+          "code": 200,
+          "success": true,
+          "data": {
+            "limits": [
+              {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 42, "nextResetTime": 1766500000000},
+              {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "usage": 1000, "currentValue": 250, "nextResetTime": 1766900000},
+              {"type": "TIME_LIMIT", "unit": 5, "number": 1, "percentage": 15}
+            ]
+          }
+        }"#;
+        let usage = parse_zai_usage(body).unwrap();
+        let labels: Vec<_> = usage.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "7d", "1mo_mcp"]);
+        assert!((usage.windows[0].used - 0.42).abs() < 1e-9);
+        assert_eq!(usage.windows[0].reset_at, Some(1_766_500_000));
+        assert!((usage.windows[1].used - 0.25).abs() < 1e-9);
+        assert_eq!(usage.windows[1].reset_at, Some(1_766_900_000));
+        assert!((usage.windows[2].used - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_anthropic_oauth_usage_to_header_matching_labels() {
+        let body = r#"{
+          "five_hour": {"utilization": 38.0, "resets_at": "2025-12-23T05:24:18Z"},
+          "seven_day": {"utilization": 12.5, "resets_at": "2025-12-28T00:00:00Z"},
+          "seven_day_opus": {"utilization": 50.0, "resets_at": "2025-12-28T00:00:00Z"},
+          "seven_day_sonnet": null
+        }"#;
+        let usage = parse_anthropic_usage(body).unwrap();
+        let labels: Vec<_> = usage.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "7d", "7d_opus"]);
+        assert!((usage.windows[0].used - 0.38).abs() < 1e-9);
+        assert_eq!(usage.windows[0].reset_at, Some(1_766_467_458));
+        assert!((usage.windows[2].used - 0.50).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_codex_wham_usage_to_header_matching_labels() {
+        let body = r#"{
+          "rate_limit": {
+            "primary_window": {"used_percent": 18, "limit_window_seconds": 18000, "reset_at": 1766500000},
+            "secondary_window": {"used_percent": 9, "limit_window_seconds": 604800, "reset_after_seconds": 3600}
+          },
+          "additional_rate_limits": [
+            {
+              "metered_feature": "spark",
+              "rate_limit": {
+                "primary_window": {"used_percent": 60, "limit_window_seconds": 18000, "reset_at": 1766500000}
+              }
+            }
+          ]
+        }"#;
+        let usage = parse_codex_usage(body, NOW).unwrap();
+        let labels: Vec<_> = usage.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "5h_spark", "7d"]);
+        assert!((usage.windows[0].used - 0.18).abs() < 1e-9);
+        assert!((usage.windows[1].used - 0.60).abs() < 1e-9);
+        assert_eq!(usage.windows[2].reset_at, Some(NOW + 3600));
     }
 
     #[tokio::test]

@@ -6,9 +6,9 @@ use super::{Error, Result};
 use crate::clock;
 use crate::id::{AccountId, KeyId};
 
-pub(super) const LATEST_VERSION: i64 = 1;
+pub(super) const LATEST_VERSION: i64 = 2;
 
-const SCHEMA_V1: &str = "
+const SCHEMA_V2: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     inactive_reason TEXT,
     usage TEXT,
     usage_at INTEGER,
+    usage_error TEXT,
+    usage_error_at INTEGER,
     created_at INTEGER NOT NULL,
     deleted_at INTEGER
 );
@@ -185,7 +187,7 @@ CREATE INDEX usage_history_window ON usage_history (account_id, label, at);
 ";
 
 pub(super) fn run(conn: &mut Connection) -> Result<()> {
-    let version = user_version(conn)?;
+    let mut version = user_version(conn)?;
     if version == LATEST_VERSION {
         return Ok(());
     }
@@ -202,9 +204,14 @@ pub(super) fn run(conn: &mut Connection) -> Result<()> {
         )?;
         if has_legacy {
             migrate_v0_to_v1(conn)?;
+            version = 1;
         } else {
-            init_v1(conn)?;
+            init_latest(conn)?;
+            return Ok(());
         }
+    }
+    if version == 1 {
+        migrate_v1_to_v2(conn)?;
     }
     Ok(())
 }
@@ -213,14 +220,29 @@ fn user_version(conn: &Connection) -> Result<i64> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
-fn init_v1(conn: &mut Connection) -> Result<()> {
+fn init_latest(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version >= LATEST_VERSION {
         return Ok(());
     }
-    tx.execute_batch(SCHEMA_V1)?;
+    tx.execute_batch(SCHEMA_V2)?;
     tx.pragma_update(None, "user_version", LATEST_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= 2 {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "ALTER TABLE accounts ADD COLUMN usage_error TEXT;
+         ALTER TABLE accounts ADD COLUMN usage_error_at INTEGER;",
+    )?;
+    tx.pragma_update(None, "user_version", 2_i64)?;
     tx.commit()?;
     Ok(())
 }
@@ -243,7 +265,7 @@ fn migrate_v0_to_v1(conn: &mut Connection) -> Result<()> {
 fn migrate_v0_to_v1_inner(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version >= LATEST_VERSION {
+    if version >= 1 {
         return Ok(());
     }
     tx.execute_batch(V1_STAGING)?;
@@ -425,7 +447,7 @@ fn migrate_v0_to_v1_inner(conn: &mut Connection) -> Result<()> {
     }
 
     tx.execute_batch(V1_SWAP_AND_INDEXES)?;
-    tx.pragma_update(None, "user_version", LATEST_VERSION)?;
+    tx.pragma_update(None, "user_version", 1_i64)?;
     tx.commit()?;
     Ok(())
 }
