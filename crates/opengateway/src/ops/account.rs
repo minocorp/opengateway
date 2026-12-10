@@ -6,7 +6,7 @@ use super::{is_unauthorized, refreshed, with_store};
 use crate::account::{Account, Secret, State};
 use crate::clock;
 use crate::id::{AccountId, Name};
-use crate::provider::{Kind, LoginSession, Method, Provider, query_usage, start_login};
+use crate::provider::{Kind, LoginSession, Method, Provider, Usage, query_usage, start_login};
 use crate::select;
 use crate::store::{LogRow, Store};
 
@@ -120,6 +120,8 @@ pub(crate) async fn add(
         blocks: Vec::new(),
         usage: None,
         usage_at: None,
+        usage_error: None,
+        usage_error_at: None,
         created_at: clock::now(),
     };
     let stored = account.clone();
@@ -172,29 +174,81 @@ pub(crate) async fn unblock(home: &Path, id: &AccountId) -> anyhow::Result<bool>
     with_store(home, move |store| store.clear_blocks(&target)).await
 }
 
+#[derive(Debug)]
+pub(crate) struct UsageRefresh {
+    pub(crate) name: String,
+    pub(crate) result: Result<Usage, String>,
+}
+
 pub(crate) async fn refresh_usage(
     home: &Path,
     http: &reqwest::Client,
     id: &AccountId,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Usage> {
     let account = find(home, id).await?;
-    let account = refreshed(home, http, account, false).await?;
-    let usage = match query_usage(http, &account)
-        .await
-        .context("this account has no usage API")?
-    {
-        Ok(usage) => usage,
-        Err(ref error) if is_unauthorized(error) && account.kind.refreshes() => {
-            let fresh = refreshed(home, http, account, true).await?;
-            query_usage(http, &fresh)
-                .await
-                .context("this account has no usage API")??
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let wanted = id.clone();
+    if !account.kind.quota_source().can_query() {
+        bail!("this account has no usage API");
+    }
     let now = clock::now();
-    with_store(home, move |store| store.set_usage(&wanted, &usage, now)).await
+    let result: anyhow::Result<Usage> = async {
+        let account = refreshed(home, http, account, false).await?;
+        match query_usage(http, &account)
+            .await
+            .context("this account has no usage API")?
+        {
+            Ok(usage) => Ok(usage),
+            Err(ref error) if is_unauthorized(error) && account.kind.refreshes() => {
+                let fresh = refreshed(home, http, account, true).await?;
+                Ok(query_usage(http, &fresh)
+                    .await
+                    .context("this account has no usage API")??)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+    .await;
+    let wanted = id.clone();
+    match result {
+        Ok(usage) => {
+            let stored = usage.clone();
+            with_store(home, move |store| store.set_usage(&wanted, &stored, now)).await?;
+            Ok(usage)
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if let Err(store_error) = with_store(home, move |store| {
+                store.set_usage_error(&wanted, &message, now)
+            })
+            .await
+            {
+                tracing::warn!(%store_error, "could not record usage error");
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn refresh_usage_many(
+    home: &Path,
+    http: &reqwest::Client,
+    provider: Option<Provider>,
+) -> anyhow::Result<Vec<UsageRefresh>> {
+    let accounts = with_store(home, |store| store.accounts()).await?;
+    let mut report = Vec::new();
+    for account in accounts.into_iter().filter(|account| {
+        matches!(account.state, State::Active)
+            && account.kind.quota_source().can_query()
+            && provider.is_none_or(|wanted| account.kind.provider() == wanted)
+    }) {
+        let result = refresh_usage(home, http, &account.id)
+            .await
+            .map_err(|error| error.to_string());
+        report.push(UsageRefresh {
+            name: account.name,
+            result,
+        });
+    }
+    Ok(report)
 }
 
 pub(crate) async fn remove(home: &Path, id: &AccountId) -> anyhow::Result<()> {
@@ -300,6 +354,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 0,
         };
         assert_eq!(default_name(&[existing], kind), "anthropic-oauth-2");

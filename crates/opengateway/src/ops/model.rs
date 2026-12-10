@@ -84,9 +84,17 @@ async fn refresh_one(
         }
         Err(error) => Err(error.to_string()),
     };
-    if let Some(Ok(usage)) = query_usage(http, &account).await {
+    if let Some(queried) = query_usage(http, &account).await {
         let id = account.id.clone();
-        with_store(home, move |store| store.set_usage(&id, &usage, now)).await?;
+        match queried {
+            Ok(usage) => {
+                with_store(home, move |store| store.set_usage(&id, &usage, now)).await?;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                with_store(home, move |store| store.set_usage_error(&id, &message, now)).await?;
+            }
+        }
     }
     let balance = query_balance(http, &account).await.and_then(Result::ok);
     Ok(Refreshed {
@@ -170,6 +178,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at,
         }
     }
@@ -241,6 +251,8 @@ mod tests {
                 blocks: Vec::new(),
                 usage: None,
                 usage_at: None,
+                usage_error: None,
+                usage_error_at: None,
                 created_at: 0,
             })
             .unwrap();

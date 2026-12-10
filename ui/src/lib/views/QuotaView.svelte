@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { api, pollWhileVisible } from "../api";
+  import { api, ApiError, pollWhileVisible } from "../api";
   import { ago, remaining, resetText } from "../format";
   import { router } from "../router.svelte";
-  import type { PaceInfo, QuotaBody } from "../types";
+  import { toast } from "../toast.svelte";
+  import type { ActionResult, PaceInfo, QuotaBody, QuotaRefreshResponse } from "../types";
   import BurnLineChart from "../charts/BurnLineChart.svelte";
   import PooledStepChart from "../charts/PooledStepChart.svelte";
   import Select from "../components/Select.svelte";
@@ -18,6 +19,8 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let viewMode = $state<"auto" | "curves" | "table">("auto");
+  let refreshing = $state(false);
+  let refreshingAccount = $state<string | null>(null);
 
   const selectedProvider = $derived(router.route.params.get("provider") ?? "");
   const selectedWindow = $derived(router.route.params.get("window") ?? "");
@@ -66,6 +69,40 @@
     const proj = pace.projected_used !== null ? `${Math.round(pace.projected_used * 100)}%` : "ok";
     return { text: `On pace for ${proj}`, tone: "muted" };
   }
+
+  async function refreshProvider() {
+    if (!data?.selected_provider || refreshing) return;
+    refreshing = true;
+    try {
+      const res = await api<QuotaRefreshResponse>("/quota/refresh", {
+        method: "POST",
+        body: { provider: data.selected_provider },
+      });
+      toast.push(res.message, res.warn ? "warn" : "ok");
+      await load();
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Quota refresh failed", "bad");
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  async function refreshOne(id: string) {
+    if (refreshingAccount !== null) return;
+    refreshingAccount = id;
+    try {
+      const res = await api<ActionResult>(`/accounts/${encodeURIComponent(id)}/usage`, {
+        method: "POST",
+      });
+      toast.push(res.message, res.warn ? "warn" : "ok");
+      await load();
+    } catch (err) {
+      toast.push(err instanceof ApiError ? err.message : "Quota refresh failed", "bad");
+      await load();
+    } finally {
+      refreshingAccount = null;
+    }
+  }
 </script>
 
 <div class="page">
@@ -82,6 +119,10 @@
           {#if data.pool.next_reset && data.pool.next_reset > data.now}
             — next reset in {remaining(data.pool.next_reset - data.now)}
           {/if}
+        </p>
+      {:else if data && data.providers.length > 0}
+        <p class="page-sub">
+          {data.accounts.length} {data.accounts.length === 1 ? "account" : "accounts"} — no readings yet
         </p>
       {:else if data && data.providers.length === 0}
         <p class="page-sub">No quota-tracked subscription accounts configured.</p>
@@ -142,6 +183,17 @@
             Table
           </button>
         </div>
+
+        {#if data.can_refresh}
+          <button
+            type="button"
+            class="btn"
+            disabled={refreshing}
+            onclick={refreshProvider}
+          >
+            {refreshing ? "Refreshing..." : "Refresh quota"}
+          </button>
+        {/if}
       </div>
     {/if}
   </header>
@@ -197,18 +249,41 @@
                 </div>
 
                 <div class="burn-windows">
-                  {#each acct.windows as w}
-                    <span class="win-inline">
-                      <span class="muted">{w.label}</span>
-                      <span class="mono">
-                        {w.used !== null ? `${Math.round(w.used * 100)}%` : "—"}
+                  {#if acct.windows.length > 0}
+                    {#each acct.windows as w}
+                      <span class="win-inline">
+                        <span class="muted">{w.label}</span>
+                        <span class="mono">
+                          {w.used !== null ? `${Math.round(w.used * 100)}%` : "—"}
+                        </span>
+                        {#if w.reset_at}
+                          <span class="muted mono">{resetText(w.reset_at, w.passed, data.now)}</span>
+                        {/if}
                       </span>
-                      {#if w.reset_at}
-                        <span class="muted mono">{resetText(w.reset_at, w.passed, data.now)}</span>
-                      {/if}
+                    {/each}
+                  {:else if acct.usage_error}
+                    <span class="tone-warn truncate" title={acct.usage_error}>
+                      Refresh failed: {acct.usage_error}
                     </span>
-                  {/each}
+                  {:else}
+                    <span class="muted">Unread</span>
+                  {/if}
+                  {#if acct.can_refresh_usage && acct.windows.length === 0}
+                    <button
+                      type="button"
+                      class="btn-link"
+                      disabled={refreshingAccount !== null}
+                      onclick={() => refreshOne(acct.id)}
+                    >
+                      {refreshingAccount === acct.id ? "Refreshing..." : "Refresh"}
+                    </button>
+                  {/if}
                 </div>
+                {#if acct.windows.length > 0 && acct.usage_error}
+                  <p class="tone-warn truncate" title={acct.usage_error}>
+                    Last refresh failed: {acct.usage_error}
+                  </p>
+                {/if}
 
                 <div class="chart-surface chart-compact">
                   <BurnLineChart burn={acct} height={124} />
@@ -240,14 +315,20 @@
                   </td>
                   <td>
                     <div class="burn-windows tight">
-                      {#each acct.windows as w}
-                        <span class="win-inline">
-                          <span class="muted">{w.label}</span>
-                          <span class="mono">
-                            {w.used !== null ? `${Math.round(w.used * 100)}%` : "—"}
+                      {#if acct.windows.length > 0}
+                        {#each acct.windows as w}
+                          <span class="win-inline">
+                            <span class="muted">{w.label}</span>
+                            <span class="mono">
+                              {w.used !== null ? `${Math.round(w.used * 100)}%` : "—"}
+                            </span>
                           </span>
-                        </span>
-                      {/each}
+                        {/each}
+                      {:else if acct.usage_error}
+                        <span class="tone-warn truncate" title={acct.usage_error}>Quota error</span>
+                      {:else}
+                        <span class="muted">Unread</span>
+                      {/if}
                     </div>
                   </td>
                   <td class="truncate">

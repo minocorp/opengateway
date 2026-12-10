@@ -11,6 +11,7 @@ use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::display::{Health, PROVIDERS, health, provider_title};
 use crate::ops::{self, model};
+use crate::provider::{Billing, Provider};
 use crate::store::{Point, PointOutcome};
 
 const HOUR: i64 = 3600;
@@ -77,6 +78,9 @@ struct ProviderPool {
     total: usize,
     ready: usize,
     subs_count: usize,
+    quota_accounts: usize,
+    quota_unread: usize,
+    quota_errors: usize,
     peak_label: Option<String>,
     peak_used: Option<f64>,
     peak_reset_at: Option<i64>,
@@ -183,11 +187,26 @@ pub(super) async fn get(State(web): State<Web>, ctx: Ctx) -> Response {
                 })
                 .count();
             let mut subs_count = 0_usize;
+            let mut quota_accounts = 0_usize;
+            let mut quota_unread = 0_usize;
+            let mut quota_errors = 0_usize;
             let mut peak: Option<(String, f64, Option<i64>)> = None;
             for account in &sorted {
-                let wins = view::windows(account, now);
-                if !wins.is_empty() {
+                if account.kind.provider() != Provider::Custom
+                    && account.kind.billing() == Billing::Sub
+                {
                     subs_count += 1;
+                }
+                let wins = view::windows(account, now);
+                let has_live = wins.iter().any(|win| win.used.is_some());
+                if account.kind.quota_source().is_tracked() {
+                    quota_accounts += 1;
+                    if !has_live {
+                        quota_unread += 1;
+                    }
+                    if account.usage_error.is_some() {
+                        quota_errors += 1;
+                    }
                 }
                 for win in wins {
                     if let Some(used) = win.used
@@ -214,6 +233,9 @@ pub(super) async fn get(State(web): State<Web>, ctx: Ctx) -> Response {
                 total: sorted.len(),
                 ready,
                 subs_count,
+                quota_accounts,
+                quota_unread,
+                quota_errors,
                 peak_label,
                 peak_used,
                 peak_reset_at,

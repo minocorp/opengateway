@@ -188,6 +188,7 @@ pub(crate) async fn forward(
             inbound.api,
             upstream_api,
             response,
+            target.account,
             &prepared.wrapped_custom_tools,
             trace,
         )
@@ -198,6 +199,7 @@ pub(crate) async fn forward(
             inbound.api,
             upstream_api,
             response,
+            target.account,
             &prepared.wrapped_custom_tools,
             trace,
         )
@@ -784,6 +786,7 @@ impl Finisher {
         }
         let mut row = trace.row;
         apply_usage(&mut row, self.usage);
+        let mut limited = false;
         if let Some(error) = &self.error {
             row.error = Some(error.to_string().chars().take(300).collect());
             if let Some(limit) =
@@ -793,12 +796,22 @@ impl Finisher {
                 self.app
                     .record_limit_async(self.account.id.clone(), limit, Some(reason));
                 row.reason = format!("{} (limit mid-stream)", row.reason);
+                limited = true;
             }
         }
+        let failed = self.failure.is_some();
         if let Some(failure) = self.failure.take() {
             row.error = Some(failure);
         }
         self.app.log(finish_row(row, trace.started));
+        if limited && self.account.kind.quota_source().can_query() {
+            self.app.schedule_quota_refresh(&self.account.id, true);
+        } else if !failed
+            && self.error.is_none()
+            && self.account.kind.quota_source().auto_refresh_on_traffic()
+        {
+            self.app.schedule_quota_refresh(&self.account.id, false);
+        }
     }
 }
 
@@ -929,6 +942,7 @@ async fn collect_stream(
     client: Api,
     upstream: Api,
     response: reqwest::Response,
+    account: &Account,
     wrapped_custom_tools: &BTreeSet<String>,
     mut trace: Trace,
 ) -> Response<Body> {
@@ -956,7 +970,7 @@ async fn collect_stream(
         Ok(mut response) => {
             unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
-            json_response(app, client, &response, trace)
+            json_response(app, client, &response, account, trace)
         }
         Err(error) => {
             let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream stream: {error}"));
@@ -970,6 +984,7 @@ async fn translate_body(
     client: Api,
     upstream: Api,
     response: reqwest::Response,
+    account: &Account,
     wrapped_custom_tools: &BTreeSet<String>,
     mut trace: Trace,
 ) -> Response<Body> {
@@ -984,7 +999,7 @@ async fn translate_body(
         Ok(mut response) => {
             unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
-            json_response(app, client, &response, trace)
+            json_response(app, client, &response, account, trace)
         }
         Err(error) => {
             let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream body: {error}"));
@@ -993,7 +1008,13 @@ async fn translate_body(
     }
 }
 
-fn json_response(app: &App, client: Api, response: &ir::Response, trace: Trace) -> Response<Body> {
+fn json_response(
+    app: &App,
+    client: Api,
+    response: &ir::Response,
+    account: &Account,
+    trace: Trace,
+) -> Response<Body> {
     let builder = with_gateway_headers(
         Response::builder()
             .status(200)
@@ -1002,6 +1023,9 @@ fn json_response(app: &App, client: Api, response: &ir::Response, trace: Trace) 
     );
     let body = codec::encode_response(client, response);
     app.log(finish_row(trace.row, trace.started));
+    if account.kind.quota_source().auto_refresh_on_traffic() {
+        app.schedule_quota_refresh(&account.id, false);
+    }
     build(builder, Body::from(body))
 }
 
@@ -1296,7 +1320,7 @@ async fn collect_devin_stream(
         Ok(mut response) => {
             unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
-            json_response(app, client, &response, trace)
+            json_response(app, client, &response, target.account, trace)
         }
         Err(error) => {
             let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream stream: {error}"));
@@ -1357,6 +1381,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 0,
         };
         let caps = Capabilities {
@@ -1441,6 +1467,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 0,
         };
         let caps = Capabilities::default();
@@ -1496,6 +1524,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 0,
         };
         let caps = Capabilities {
@@ -1562,6 +1592,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 0,
         };
         let caps = Capabilities::default();

@@ -239,6 +239,14 @@
                         </span>
                       {/if}
                     </div>
+                  {:else if p.quota_accounts > 0 && p.quota_errors > 0 && p.quota_unread === p.quota_accounts}
+                    <span class="tone-warn">Quota error</span>
+                  {:else if p.quota_accounts > 0}
+                    <span class="muted">Unread</span>
+                  {:else if p.provider === "custom"}
+                    <span class="muted">Custom endpoint</span>
+                  {:else if p.subs_count > 0}
+                    <span class="muted">Subscription</span>
                   {:else}
                     <span class="muted">Pay as you go</span>
                   {/if}

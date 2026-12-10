@@ -417,9 +417,16 @@ fn status_spans(account: &Account, env: &Env<'_>, theme: Theme) -> Vec<Span<'sta
                     Span::raw(format!("  {remaining}")),
                 ]
             }
-            None => match (account.kind.billing(), account.kind.method()) {
-                (Billing::Api, _) => vec![Span::styled("pay as you go", Theme::dim())],
-                (Billing::Sub, _) => vec![Span::styled("ready", Theme::dim())],
+            None => match (
+                account.kind.quota_source().is_tracked(),
+                account.kind.billing(),
+            ) {
+                (true, _) if account.usage_error.is_some() => {
+                    vec![Span::styled("quota error", theme.warn())]
+                }
+                (true, _) => vec![Span::styled("unread", Theme::dim())],
+                (false, Billing::Api) => vec![Span::styled("pay as you go", Theme::dim())],
+                (false, Billing::Sub) => vec![Span::styled("ready", Theme::dim())],
             },
         },
     }
@@ -496,6 +503,36 @@ pub(crate) fn detail_lines(account: &Account, env: &Env<'_>, width: usize) -> Ve
         if let Some(at) = stale {
             lines.push(Line::styled(
                 format!("  updated {}", clock.since(at)),
+                Theme::dim(),
+            ));
+        }
+        if let Some(error) = &account.usage_error {
+            lines.extend(problem(
+                &format!("Last quota refresh failed: {error}"),
+                width,
+                theme.warn(),
+            ));
+        }
+    } else if account.kind.quota_source().is_tracked()
+        && (!matches!(health(account, clock.now), Health::SignedOut(_))
+            || account.usage_error.is_some())
+    {
+        lines.push(Line::raw(""));
+        lines.push(heading("Usage"));
+        if let Some(error) = &account.usage_error {
+            lines.extend(problem(
+                &format!("Quota refresh failed: {error}"),
+                width,
+                theme.warn(),
+            ));
+        } else if account.kind.quota_source().can_query() {
+            lines.push(Line::styled(
+                "  Unread. Press r to refresh quota.",
+                Theme::dim(),
+            ));
+        } else {
+            lines.push(Line::styled(
+                "  Unread. Updates on the next request.",
                 Theme::dim(),
             ));
         }
