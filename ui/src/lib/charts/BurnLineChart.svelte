@@ -90,6 +90,18 @@
     return { ts, vals };
   });
 
+  const hasPoints = $derived(
+    burn.series.some((s) => s.points.some(([, value]) => value !== null)),
+  );
+
+  function lastPoint(points: [number, number | null][]): [number, number] | null {
+    for (let i = points.length - 1; i >= 0; i -= 1) {
+      const [ts, val] = points[i];
+      if (val !== null) return [ts, val];
+    }
+    return null;
+  }
+
   const hoverPct = $derived(hoverTs !== null ? (xAt(hoverTs) / W) * 100 : 0);
 </script>
 
@@ -126,12 +138,21 @@
 
     {#each burn.series as s, idx}
       {@const d = stepPath(s.points, s.until)}
+      {@const last = lastPoint(s.points)}
       {#if d}
         <path
           {d}
           fill="none"
           stroke={COLORS[idx % COLORS.length]}
           stroke-width="1.6"
+        />
+      {/if}
+      {#if last}
+        <circle
+          cx={xAt(Math.max(last[0], s.until))}
+          cy={yAt(last[1])}
+          r="2.6"
+          fill={COLORS[idx % COLORS.length]}
         />
       {/if}
       {#if s.projection}
@@ -147,6 +168,12 @@
         />
       {/if}
     {/each}
+
+    {#if !hasPoints}
+      <text x={padL + plotW / 2} y={padT + plotH / 2 + 4} text-anchor="middle" class="axis-label">
+        No readings yet
+      </text>
+    {/if}
 
     {#each burn.marks as mark}
       {#if mark.at >= burn.from && mark.at <= burn.to}

@@ -81,7 +81,10 @@ pub(super) fn span_secs(label: &str) -> Option<i64> {
 }
 
 pub(super) fn span_of(label: &str) -> &str {
-    label.split_once('_').map_or(label, |(span, _)| span)
+    label
+        .split_once('_')
+        .filter(|(prefix, _)| span_secs(prefix).is_some())
+        .map_or(label, |(span, _)| span)
 }
 
 pub(super) fn window_order(a: &str, b: &str) -> Ordering {
@@ -225,18 +228,22 @@ pub(super) fn pool_summary(
     let mut signed_out = 0;
     let mut next_reset: Option<i64> = None;
     for account in accounts.iter().filter(|a| a.kind.provider() == provider) {
-        let Some(window) = account
+        let window = account
             .usage
             .iter()
             .flat_map(|usage| &usage.windows)
-            .find(|window| window.label == label)
-        else {
+            .find(|window| window.label == label);
+        if window.is_none() && !account.kind.quota_source().is_tracked() {
             continue;
-        };
+        }
         if matches!(health(account, now), Health::SignedOut(_)) {
             signed_out += 1;
             continue;
         }
+        let Some(window) = window else {
+            unknown += 1;
+            continue;
+        };
         match window.reset_at {
             Some(at) if at <= now => unknown += 1,
             Some(at) => {
@@ -274,5 +281,11 @@ mod tests {
         labels.sort_by(|a, b| window_order(a, b));
         assert_eq!(labels, ["5h", "7d", "7d_fable", "7d_opus", "weird"]);
         assert_eq!(span_of("7d_fable"), "7d");
+        assert_eq!(span_of("1mo_mcp"), "1mo");
+        assert_eq!(span_of("acu"), "acu");
+        assert_eq!(span_of("prompt_credits"), "prompt_credits");
+        assert_eq!(window_label("acu"), "ACU");
+        assert_eq!(window_label("credits"), "Prompt credits");
+        assert_eq!(window_label("1mo_mcp"), "1 month MCP");
     }
 }

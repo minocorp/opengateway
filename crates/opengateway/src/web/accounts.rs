@@ -41,9 +41,12 @@ struct AccountSummary {
     billing: &'static str,
     created_at: i64,
     state: AccountState,
+    quota_source: &'static str,
     windows: Vec<WindowSnapshot>,
     read_at: Option<i64>,
     stale: bool,
+    usage_error: Option<String>,
+    usage_error_at: Option<i64>,
     requests_24h: i64,
     models_count: usize,
     can_refresh_usage: bool,
@@ -142,9 +145,12 @@ struct AccountDetailBody {
     billing: &'static str,
     created_at: i64,
     state: AccountState,
+    quota_source: &'static str,
     windows: Vec<WindowSnapshot>,
     read_at: Option<i64>,
     stale: bool,
+    usage_error: Option<String>,
+    usage_error_at: Option<i64>,
     sign_in_mode: &'static str,
     secret_label: Option<&'static str>,
     can_refresh_usage: bool,
@@ -228,11 +234,14 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx) -> Response {
                 billing: view::billing_str(account.kind.billing()),
                 created_at: account.created_at,
                 state: view::state(account, models_count > 0, ctx.now),
+                quota_source: account.kind.quota_source().as_str(),
                 windows: view::windows(account, ctx.now),
                 read_at: account.usage_at,
                 stale: account
                     .usage_at
                     .is_some_and(|at| ctx.now - at > view::STALE_SECS),
+                usage_error: account.usage_error.clone(),
+                usage_error_at: account.usage_error_at,
                 requests_24h: reqs_by_account
                     .get(&account.id)
                     .copied()
@@ -489,11 +498,14 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(id): Path<Stri
         billing: view::billing_str(account.kind.billing()),
         created_at: account.created_at,
         state: view::state(&account, !models.is_empty(), ctx.now),
+        quota_source: account.kind.quota_source().as_str(),
         windows: view::windows(&account, ctx.now),
         read_at: account.usage_at,
         stale: account
             .usage_at
             .is_some_and(|at| ctx.now - at > view::STALE_SECS),
+        usage_error: account.usage_error,
+        usage_error_at: account.usage_error_at,
         sign_in_mode,
         secret_label: secret_lbl,
         can_refresh_usage: can_query_usage(account.kind),
@@ -578,7 +590,7 @@ pub(super) async fn refresh_usage(State(web): State<Web>, Path(id): Path<String>
         return error_json(StatusCode::NOT_FOUND, "account not found");
     };
     match ops::account::refresh_usage(&web.0.home, &web.0.http, &account.id).await {
-        Ok(()) => Json(ActionResult {
+        Ok(_) => Json(ActionResult {
             message: "Usage refreshed.".to_owned(),
             warn: false,
             id: Some(account.id),

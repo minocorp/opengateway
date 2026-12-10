@@ -98,7 +98,7 @@ fn integer(headers: &HeaderMap, name: &str) -> Option<i64> {
     headers.get(name)?.to_str().ok()?.parse().ok()
 }
 
-fn window_label(minutes: i64) -> String {
+pub(super) fn window_label(minutes: i64) -> String {
     match minutes {
         m if m > 0 && m % 1440 == 0 => format!("{}d", m / 1440),
         m if m > 0 && m % 60 == 0 => format!("{}h", m / 60),

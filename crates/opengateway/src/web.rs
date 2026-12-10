@@ -70,6 +70,7 @@ pub(crate) fn router_with_events(
     let api_private = Router::new()
         .route("/overview", get(overview::get))
         .route("/quota", get(quota::get))
+        .route("/quota/refresh", post(quota::refresh))
         .route("/traffic", get(traffic::get))
         .route("/logs", get(logs::list))
         .route("/logs/stream", get(logs::stream))

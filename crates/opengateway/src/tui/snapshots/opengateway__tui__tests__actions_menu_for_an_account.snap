@@ -14,12 +14,12 @@ expression: harness.render()
    chatgpt-pro-2  sign in needed                   │  Last 5 hours
                                                    │   1,204 requests
  Custom  1/1 ready                                 │   4.2M tokens in, 93% cached
-   ollama         ready                 ┌ claude-max-1 ────────────────────────┐
-                                        │   Rename                          e  │
-                                        │   Sign in again                   l  │
-                                        │   Refresh usage (no usage API)    r  │   20s ago
-                                        │   Remove                          d  │
-                                        └──────────────────────────────────────┘
+   ollama         ready                ┌ claude-max-1 ──────────────────────────┐
+                                       │   Refresh usage (asks Anthropic)    r  │
+                                       │   Rename                            e  │
+                                       │   Sign in again                     l  │  20s ago
+                                       │   Remove                            d  │
+                                       └────────────────────────────────────────┘
                                                    │
                                                    │
                                                    │

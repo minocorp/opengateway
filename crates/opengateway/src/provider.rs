@@ -53,6 +53,37 @@ pub(crate) enum Billing {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum QuotaSource {
+    Passive,
+    Active,
+    Hybrid,
+    None,
+}
+
+impl QuotaSource {
+    pub(crate) fn is_tracked(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn can_query(self) -> bool {
+        matches!(self, Self::Active | Self::Hybrid)
+    }
+
+    pub(crate) fn auto_refresh_on_traffic(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Passive => "headers",
+            Self::Active => "api",
+            Self::Hybrid => "hybrid",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Kind {
     provider: Provider,
     method: Method,
@@ -185,6 +216,33 @@ impl Kind {
             | Method::Codex
             | Method::Plan
             | Method::Custom => Billing::Sub,
+        }
+    }
+
+    pub(crate) fn quota_source(self) -> QuotaSource {
+        match (self.provider, self.method) {
+            (Provider::Anthropic, Method::Oauth) | (Provider::OpenAi, Method::Codex) => {
+                QuotaSource::Hybrid
+            }
+            (Provider::Anthropic, Method::SetupToken) => QuotaSource::Passive,
+            (Provider::Devin, Method::Oauth | Method::Token)
+            | (Provider::Moonshot | Provider::Zai, Method::Plan) => QuotaSource::Active,
+            (
+                Provider::Anthropic
+                | Provider::OpenAi
+                | Provider::Devin
+                | Provider::Zai
+                | Provider::Moonshot
+                | Provider::Custom,
+                Method::Oauth
+                | Method::SetupToken
+                | Method::Token
+                | Method::Siwc
+                | Method::Codex
+                | Method::Plan
+                | Method::Key
+                | Method::Custom,
+            ) => QuotaSource::None,
         }
     }
 
@@ -360,19 +418,19 @@ impl Kind {
     }
 }
 
-const OAUTH_BETA: &str = "oauth-2025-04-20";
+pub(super) const OAUTH_BETA: &str = "oauth-2025-04-20";
 const CLAUDE_CODE_BETA: &str = "claude-code-20250219";
-const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.85 (external, cli)";
-const CODEX_ORIGINATOR: &str = "codex_cli_rs";
+pub(super) const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.85 (external, cli)";
+pub(super) const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 const CODEX_OPENAI_BETA: &str = "responses=experimental";
-const CODEX_USER_AGENT: &str = "codex_cli_rs/0.0.0";
-const KIMI_CODE_USER_AGENT: &str = "claude-code/1.0";
+pub(super) const CODEX_USER_AGENT: &str = "codex_cli_rs/0.0.0";
+pub(super) const KIMI_CODE_USER_AGENT: &str = "claude-code/1.0";
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const X_APP: HeaderName = HeaderName::from_static("x-app");
-const ORIGINATOR: HeaderName = HeaderName::from_static("originator");
+pub(super) const ORIGINATOR: HeaderName = HeaderName::from_static("originator");
 const OPENAI_BETA: HeaderName = HeaderName::from_static("openai-beta");
-const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
-const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
+pub(super) const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
+pub(super) const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
 
 fn insert(headers: &mut HeaderMap, name: HeaderName, value: &str) {
     if let Ok(value) = HeaderValue::from_str(value) {
@@ -501,5 +559,49 @@ mod tests {
         assert!(!headers.contains_key("x-stainless-lang"));
         assert!(!headers.contains_key("x-claude-code-session-id"));
         assert!(headers.contains_key("anthropic-version"));
+    }
+
+    #[test]
+    fn quota_source_classifies_every_account_kind() {
+        assert_eq!(
+            kind(Provider::Anthropic, Method::Oauth).quota_source(),
+            QuotaSource::Hybrid
+        );
+        assert_eq!(
+            kind(Provider::Anthropic, Method::SetupToken).quota_source(),
+            QuotaSource::Passive
+        );
+        assert_eq!(
+            kind(Provider::OpenAi, Method::Codex).quota_source(),
+            QuotaSource::Hybrid
+        );
+        assert_eq!(
+            kind(Provider::OpenAi, Method::Siwc).quota_source(),
+            QuotaSource::None
+        );
+        assert_eq!(
+            kind(Provider::Devin, Method::Oauth).quota_source(),
+            QuotaSource::Active
+        );
+        assert_eq!(
+            kind(Provider::Devin, Method::Token).quota_source(),
+            QuotaSource::Active
+        );
+        assert_eq!(
+            kind(Provider::Moonshot, Method::Plan).quota_source(),
+            QuotaSource::Active
+        );
+        assert_eq!(
+            kind(Provider::Zai, Method::Plan).quota_source(),
+            QuotaSource::Active
+        );
+        assert_eq!(
+            kind(Provider::Custom, Method::Custom).quota_source(),
+            QuotaSource::None
+        );
+        assert_eq!(
+            kind(Provider::Anthropic, Method::Key).quota_source(),
+            QuotaSource::None
+        );
     }
 }

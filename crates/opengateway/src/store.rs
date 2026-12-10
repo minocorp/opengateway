@@ -134,7 +134,7 @@ impl Store {
         let mut blocks_by_account = self.all_blocks()?;
         let mut stmt = self.conn.prepare(
             "SELECT id, name, provider, method, secret, state, inactive_reason,
-                    usage, usage_at, created_at
+                    usage, usage_at, usage_error, usage_error_at, created_at
              FROM accounts
              WHERE deleted_at IS NULL
              ORDER BY created_at, id",
@@ -156,7 +156,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, name, provider, method, secret, state, inactive_reason,
-                        usage, usage_at, created_at
+                        usage, usage_at, usage_error, usage_error_at, created_at
                  FROM accounts
                  WHERE id = ?1 AND deleted_at IS NULL",
                 [id.as_str()],
@@ -178,7 +178,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, name, provider, method, secret, state, inactive_reason,
-                        usage, usage_at, created_at
+                        usage, usage_at, usage_error, usage_error_at, created_at
                  FROM accounts
                  WHERE name = ?1 AND deleted_at IS NULL",
                 [name],
@@ -269,7 +269,9 @@ impl Store {
     pub(crate) fn replace_secret(&mut self, id: &AccountId, secret: &Secret) -> Result<bool> {
         let tx = self.conn.transaction()?;
         let updated = tx.execute(
-            "UPDATE accounts SET secret = ?2, state = 'active', inactive_reason = NULL
+            "UPDATE accounts
+             SET secret = ?2, state = 'active', inactive_reason = NULL,
+                 usage_error = NULL, usage_error_at = NULL
              WHERE id = ?1 AND deleted_at IS NULL",
             params![id.as_str(), encode_secret(secret)?],
         )?;
@@ -333,9 +335,13 @@ impl Store {
     }
 
     pub(crate) fn set_usage(&mut self, id: &AccountId, usage: &Usage, at: i64) -> Result<()> {
+        if usage.windows.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         let updated = tx.execute(
-            "UPDATE accounts SET usage = ?2, usage_at = ?3
+            "UPDATE accounts
+             SET usage = ?2, usage_at = ?3, usage_error = NULL, usage_error_at = NULL
              WHERE id = ?1 AND deleted_at IS NULL",
             params![id.as_str(), serde_json::to_string(usage)?, at],
         )?;
@@ -343,6 +349,15 @@ impl Store {
             history::record(&tx, id, usage, at)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn set_usage_error(&self, id: &AccountId, message: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET usage_error = ?2, usage_error_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id.as_str(), message, at],
+        )?;
         Ok(())
     }
 
@@ -817,7 +832,9 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<Result<Account>> {
     let inactive_reason: Option<String> = row.get(6)?;
     let usage: Option<String> = row.get(7)?;
     let usage_at: Option<i64> = row.get(8)?;
-    let created_at: i64 = row.get(9)?;
+    let usage_error: Option<String> = row.get(9)?;
+    let usage_error_at: Option<i64> = row.get(10)?;
+    let created_at: i64 = row.get(11)?;
     Ok((|| {
         let kind = provider
             .parse::<Provider>()
@@ -840,6 +857,8 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<Result<Account>> {
             blocks: Vec::new(),
             usage: usage.as_deref().map(serde_json::from_str).transpose()?,
             usage_at,
+            usage_error,
+            usage_error_at,
             created_at,
         })
     })())
@@ -906,6 +925,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 1,
         }
     }
@@ -957,6 +978,8 @@ mod tests {
             blocks: Vec::new(),
             usage: None,
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at: 2,
         };
         store.insert_account(&devin).unwrap();
@@ -1510,5 +1533,139 @@ mod tests {
             store.meta("host_id").unwrap().as_deref(),
             Some("urn:uuid:abc")
         );
+    }
+
+    #[test]
+    fn usage_error_preserves_last_usage_and_clears_on_success_or_relogin() {
+        let mut store = store();
+        let acct = account("devin-1");
+        store.insert_account(&acct).unwrap();
+
+        let reading = usage(&[("7d", 0.4, Some(500))]);
+        store.set_usage(&acct.id, &reading, 100).unwrap();
+        store
+            .set_usage_error(&acct.id, "upstream 502", 200)
+            .unwrap();
+
+        let loaded = store.account(&acct.id).unwrap().unwrap();
+        assert_eq!(loaded.usage, Some(reading.clone()));
+        assert_eq!(loaded.usage_at, Some(100));
+        assert_eq!(loaded.usage_error.as_deref(), Some("upstream 502"));
+        assert_eq!(loaded.usage_error_at, Some(200));
+
+        store.set_usage(&acct.id, &Usage::default(), 250).unwrap();
+        let after_empty = store.account(&acct.id).unwrap().unwrap();
+        assert_eq!(after_empty.usage, Some(reading));
+        assert_eq!(after_empty.usage_error.as_deref(), Some("upstream 502"));
+
+        let next = usage(&[("7d", 0.5, Some(500))]);
+        store.set_usage(&acct.id, &next, 300).unwrap();
+        let cleared = store.account(&acct.id).unwrap().unwrap();
+        assert_eq!(cleared.usage, Some(next));
+        assert_eq!(cleared.usage_error, None);
+        assert_eq!(cleared.usage_error_at, None);
+
+        store.set_usage_error(&acct.id, "expired", 400).unwrap();
+        store
+            .replace_secret(
+                &acct.id,
+                &Secret::Key {
+                    key: "fresh".to_owned(),
+                },
+            )
+            .unwrap();
+        let relogged = store.account(&acct.id).unwrap().unwrap();
+        assert_eq!(relogged.usage_error, None);
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_adding_usage_error_columns() {
+        let path = db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    secret TEXT,
+                    state TEXT NOT NULL DEFAULT 'active',
+                    inactive_reason TEXT,
+                    usage TEXT,
+                    usage_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    deleted_at INTEGER
+                );
+                CREATE TABLE account_blocks (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    scope TEXT NOT NULL,
+                    reset_at INTEGER,
+                    reason TEXT,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, scope)
+                );
+                CREATE TABLE keys (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    hash TEXT UNIQUE,
+                    created_at INTEGER NOT NULL,
+                    deleted_at INTEGER
+                );
+                CREATE TABLE catalog (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    model TEXT NOT NULL,
+                    caps TEXT NOT NULL,
+                    fetched_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, model)
+                );
+                CREATE TABLE log (
+                    id INTEGER PRIMARY KEY,
+                    ts INTEGER NOT NULL,
+                    key_id TEXT REFERENCES keys(id),
+                    key_name TEXT,
+                    session TEXT,
+                    api TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    account_id TEXT REFERENCES accounts(id),
+                    account_name TEXT,
+                    reason TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    error TEXT,
+                    note TEXT,
+                    input INTEGER,
+                    cache_read INTEGER,
+                    cache_write INTEGER,
+                    output INTEGER,
+                    duration_ms INTEGER NOT NULL
+                );
+                CREATE TABLE usage_history (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    at INTEGER NOT NULL,
+                    used REAL NOT NULL,
+                    reset_at INTEGER
+                );
+                CREATE TABLE meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                INSERT INTO accounts VALUES (
+                    'acc_v1', 'devin-1', 'devin', 'oauth',
+                    '{\"type\":\"key\",\"key\":\"k\"}',
+                    'active', NULL, NULL, NULL, 100, NULL
+                );
+                PRAGMA user_version = 1;
+                ",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let id = AccountId::from_stored("acc_v1".to_owned());
+        store.set_usage_error(&id, "timeout", 500).unwrap();
+        let loaded = store.account(&id).unwrap().unwrap();
+        assert_eq!(loaded.usage_error.as_deref(), Some("timeout"));
+        assert_eq!(loaded.usage_error_at, Some(500));
     }
 }

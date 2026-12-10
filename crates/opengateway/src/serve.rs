@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +34,9 @@ use crate::store::{self, LogRow, Store};
 const DEFAULT_PIN_TTL: i64 = 300;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 const POOL_LIMIT: usize = 8;
+const QUOTA_QUEUE_LIMIT: usize = 64;
+const TRAFFIC_QUOTA_COOLDOWN_SECS: i64 = 180;
+const LIMIT_QUOTA_COOLDOWN_SECS: i64 = 15;
 const SESSION_HEADERS: [&str; 5] = [
     "x-claude-code-session-id",
     "session-id",
@@ -49,7 +53,71 @@ struct Inner {
     http: reqwest::Client,
     sessions: Sessions,
     writes: mpsc::Sender<Write>,
+    quota: QuotaQueue,
     rewrites: Rewrites,
+}
+
+#[derive(Default)]
+struct RefreshGate {
+    last_attempt: Option<i64>,
+    in_flight: bool,
+}
+
+struct QuotaQueue {
+    sender: mpsc::Sender<AccountId>,
+    gates: Mutex<HashMap<AccountId, RefreshGate>>,
+}
+
+impl QuotaQueue {
+    fn new(sender: mpsc::Sender<AccountId>) -> Self {
+        Self {
+            sender,
+            gates: Mutex::default(),
+        }
+    }
+
+    fn try_enqueue(&self, account_id: &AccountId, now: i64, cooldown: i64) -> bool {
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gate = gates.entry(account_id.clone()).or_default();
+        if gate.in_flight {
+            return false;
+        }
+        if let Some(last) = gate.last_attempt
+            && now - last < cooldown
+        {
+            return false;
+        }
+        if self.sender.try_send(account_id.clone()).is_err() {
+            return false;
+        }
+        gate.in_flight = true;
+        gate.last_attempt = Some(now);
+        true
+    }
+
+    fn finish(&self, account_id: &AccountId) {
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(gate) = gates.get_mut(account_id) {
+            gate.in_flight = false;
+        }
+    }
+}
+
+struct InFlightGuard<'a> {
+    queue: &'a QuotaQueue,
+    account_id: AccountId,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.queue.finish(&self.account_id);
+    }
 }
 
 struct StorePool {
@@ -95,6 +163,11 @@ enum Write {
         usage: Usage,
         at: i64,
     },
+    UsageError {
+        account_id: AccountId,
+        message: String,
+        at: i64,
+    },
     Block {
         account_id: AccountId,
         limit: Limit,
@@ -126,6 +199,23 @@ impl App {
             usage,
             at: clock::now(),
         });
+    }
+
+    pub(crate) fn record_usage_error(&self, account_id: &AccountId, message: String) {
+        self.write(Write::UsageError {
+            account_id: account_id.clone(),
+            message,
+            at: clock::now(),
+        });
+    }
+
+    pub(crate) fn schedule_quota_refresh(&self, account_id: &AccountId, urgent: bool) {
+        let cooldown = if urgent {
+            LIMIT_QUOTA_COOLDOWN_SECS
+        } else {
+            TRAFFIC_QUOTA_COOLDOWN_SECS
+        };
+        let _ = self.0.quota.try_enqueue(account_id, clock::now(), cooldown);
     }
 
     pub(crate) fn record_limit_async(
@@ -248,6 +338,7 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
     Store::open(&db)?;
     let rewrites = Rewrites::load(&crate::home::rewrites(home))?;
     let (writes, receiver) = mpsc::channel(4096);
+    let (quota_tx, quota_rx) = mpsc::channel(QUOTA_QUEUE_LIMIT);
     let (log_events, _) = tokio::sync::broadcast::channel(256);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let writer = std::thread::spawn({
@@ -260,6 +351,7 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         http: reqwest::Client::builder().build()?,
         sessions: Sessions::default(),
         writes,
+        quota: QuotaQueue::new(quota_tx),
         rewrites,
     }));
     let heartbeat = tokio::spawn({
@@ -275,6 +367,11 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
                 });
             }
         }
+    });
+    let quota_worker = tokio::spawn({
+        let app = app.clone();
+        let shutdown = shutdown_rx.clone();
+        async move { quota_loop(app, quota_rx, shutdown).await }
     });
     let admin = crate::web::router_with_events(
         home.to_owned(),
@@ -306,10 +403,82 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         })
         .await?;
     heartbeat.abort();
+    quota_worker.abort();
     if writer.join().is_err() {
         tracing::warn!("database writer panicked");
     }
     Ok(())
+}
+
+async fn quota_loop(
+    app: App,
+    mut receiver: mpsc::Receiver<AccountId>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let account_id = tokio::select! {
+            item = receiver.recv() => match item {
+                Some(id) => id,
+                None => break,
+            },
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let _guard = InFlightGuard {
+            queue: &app.0.quota,
+            account_id: account_id.clone(),
+        };
+        refresh_quota_once(&app, &account_id).await;
+    }
+}
+
+async fn refresh_quota_once(app: &App, account_id: &AccountId) {
+    let lookup_id = account_id.clone();
+    let account = match app.db(move |store| store.account(&lookup_id)).await {
+        Ok(Some(account)) => account,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, account_id = %account_id, "could not load account for quota refresh");
+            return;
+        }
+    };
+    if matches!(account.state, State::Inactive { .. }) || !account.kind.quota_source().can_query() {
+        return;
+    }
+    let account = match app.refreshed(account, false).await {
+        Ok(account) => account,
+        Err(error) => {
+            app.record_usage_error(account_id, error);
+            return;
+        }
+    };
+    let Some(first) = provider::query_usage(app.http(), &account).await else {
+        return;
+    };
+    let outcome = match first {
+        Ok(usage) => Ok(usage),
+        Err(ref error) if ops::is_unauthorized(error) && account.kind.refreshes() => {
+            match app.refreshed(account, true).await {
+                Ok(fresh) => match provider::query_usage(app.http(), &fresh).await {
+                    Some(result) => result.map_err(|err| err.to_string()),
+                    None => return,
+                },
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    match outcome {
+        Ok(usage) => app.record_usage(account_id, usage),
+        Err(error) => {
+            tracing::debug!(account_id = %account_id, %error, "deferred quota refresh failed");
+            app.record_usage_error(account_id, error);
+        }
+    }
 }
 
 // Containers and service managers stop processes with SIGTERM; terminals send SIGINT.
@@ -356,6 +525,11 @@ fn write_loop(
                 usage,
                 at,
             } => store.set_usage(&account_id, &usage, at),
+            Write::UsageError {
+                account_id,
+                message,
+                at,
+            } => store.set_usage_error(&account_id, &message, at),
             Write::Block {
                 account_id,
                 limit,
@@ -657,6 +831,9 @@ async fn generate(
                 let because = describe_limit(&account.name, &limit);
                 app.record_limit_now(&account.id, &limit, Some(because.clone()))
                     .await;
+                if account.kind.quota_source().can_query() {
+                    app.schedule_quota_refresh(&account.id, true);
+                }
                 app.log(finish_row(
                     LogRow {
                         account_id: Some(account.id.clone()),
@@ -790,5 +967,123 @@ fn api_name(api: Api) -> &'static str {
         Api::Messages => "messages",
         Api::Responses => "responses",
         Api::Chat => "chat",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::Secret;
+    use crate::provider::{Kind, Method, Provider};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn quota_queue_enforces_in_flight_and_cooldown() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let queue = QuotaQueue::new(tx);
+        let id = AccountId::from_stored("acc_devin".to_owned());
+
+        assert!(queue.try_enqueue(&id, 1000, TRAFFIC_QUOTA_COOLDOWN_SECS));
+        assert!(!queue.try_enqueue(&id, 1001, TRAFFIC_QUOTA_COOLDOWN_SECS));
+        assert_eq!(rx.try_recv().ok(), Some(id.clone()));
+
+        queue.finish(&id);
+        assert!(!queue.try_enqueue(&id, 1100, TRAFFIC_QUOTA_COOLDOWN_SECS));
+        assert!(queue.try_enqueue(&id, 1020, LIMIT_QUOTA_COOLDOWN_SECS));
+        assert_eq!(rx.try_recv().ok(), Some(id.clone()));
+
+        queue.finish(&id);
+        assert!(queue.try_enqueue(&id, 1200, TRAFFIC_QUOTA_COOLDOWN_SECS));
+    }
+
+    #[tokio::test]
+    async fn quota_worker_fetches_devin_usage_and_persists_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "opengateway-serve-quota-{}-{}",
+            std::process::id(),
+            AccountId::generate().unwrap()
+        ));
+        let db = crate::home::database(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"userStatus":{"planStatus":{"planInfo":{"billingStrategy":"BILLING_STRATEGY_QUOTA"},"weeklyQuotaRemainingPercent":80,"weeklyQuotaResetAtUnix":"1766900000"}}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+            req
+        });
+
+        let account_id = AccountId::generate().unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store
+                .insert_account(&Account {
+                    id: account_id.clone(),
+                    name: "devin-1".to_owned(),
+                    kind: Kind::new(Provider::Devin, Method::Oauth).unwrap(),
+                    secret: Secret::Devin {
+                        api_key: "devin-session-token$test".to_owned(),
+                        user_jwt: "jwt".to_owned(),
+                        expires_at: clock::now() + 3600,
+                        server_url: Some(base_url),
+                    },
+                    state: State::Active,
+                    blocks: Vec::new(),
+                    usage: None,
+                    usage_at: None,
+                    usage_error: None,
+                    usage_error_at: None,
+                    created_at: clock::now(),
+                })
+                .unwrap();
+        }
+
+        let (writes, receiver) = mpsc::channel(32);
+        let (quota_tx, quota_rx) = mpsc::channel(8);
+        let (log_events, _) = tokio::sync::broadcast::channel(8);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let writer = std::thread::spawn({
+            let db = db.clone();
+            move || write_loop(&db, receiver, &log_events)
+        });
+        let app = App(Arc::new(Inner {
+            pool: Arc::new(StorePool::new(db.clone())),
+            http: reqwest::Client::new(),
+            sessions: Sessions::default(),
+            writes,
+            quota: QuotaQueue::new(quota_tx),
+            rewrites: Rewrites::default(),
+        }));
+        let worker = tokio::spawn({
+            let app = app.clone();
+            async move { quota_loop(app, quota_rx, shutdown_rx).await }
+        });
+
+        app.schedule_quota_refresh(&account_id, false);
+        app.schedule_quota_refresh(&account_id, false);
+        let req = server.await.unwrap();
+        assert!(req.contains("GetUserStatus"));
+
+        shutdown_tx.send(true).unwrap();
+        worker.await.unwrap();
+        drop(app);
+        writer.join().unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let loaded = store.account(&account_id).unwrap().unwrap();
+        let usage = loaded.usage.unwrap();
+        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(store.usage_history(0).unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
