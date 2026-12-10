@@ -11,6 +11,7 @@ use proto::ir::Effort;
 use serde::Deserialize;
 
 use super::oauth;
+use super::quota::{lenient_f64, lenient_i64, parse_rfc3339};
 use super::{ProviderError, Usage, Window};
 use crate::account::Secret;
 use crate::catalog::{Capabilities, Lane, Route};
@@ -368,6 +369,25 @@ fn fold_models(configs: Vec<CliModelConfig>) -> Vec<(String, Capabilities)> {
     out
 }
 
+pub(crate) async fn fetch_usage_with_fallback(
+    http: &reqwest::Client,
+    primary_url: &str,
+    fallback_url: Option<&str>,
+    api_key: &str,
+) -> Result<Usage, ProviderError> {
+    match fetch_usage(http, primary_url, api_key).await {
+        Ok(usage) => Ok(usage),
+        Err(ProviderError::Expired) => Err(ProviderError::Expired),
+        Err(error) => {
+            if let Some(fallback) = fallback_url {
+                fetch_usage(http, fallback, api_key).await
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
 // GetUserStatus omits `planStatus` when Metadata carries a user_jwt, so only apiKey is sent.
 // https://github.com/coddy-project/coddy-agent/blob/main/docs/features/devin.md
 pub(crate) async fn fetch_usage(
@@ -453,17 +473,31 @@ struct PlanStatus {
     #[serde(default)]
     plan_info: Option<PlanInfo>,
     #[serde(default)]
+    plan_end: Option<String>,
+    #[serde(default, deserialize_with = "lenient_f64")]
     daily_quota_remaining_percent: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_f64")]
     weekly_quota_remaining_percent: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_i64")]
     daily_quota_reset_at_unix: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_i64")]
     weekly_quota_reset_at_unix: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_f64")]
     used_acus: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_f64")]
     acu_limit: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    available_prompt_credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    used_prompt_credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    available_flow_credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    used_flow_credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    available_flex_credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    used_flex_credits: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -475,52 +509,112 @@ struct PlanInfo {
     hide_weekly_quota: bool,
     #[serde(default)]
     billing_strategy: Option<String>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    monthly_prompt_credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    monthly_flow_credits: Option<f64>,
 }
 
+// Proto3 JSON encodes int64 values as strings and omits zero-valued numeric fields.
 fn parse_user_status(body: &str) -> Result<Usage, ProviderError> {
     let payload: UserStatusResponse = serde_json::from_str(body)?;
     let Some(plan_status) = payload.user_status.and_then(|status| status.plan_status) else {
-        return Ok(Usage::default());
+        return Err(ProviderError::Invalid(
+            "devin GetUserStatus returned no planStatus".to_owned(),
+        ));
     };
     let info = plan_status.plan_info.unwrap_or_default();
     let is_quota = info.billing_strategy.as_deref() == Some("BILLING_STRATEGY_QUOTA");
+    let plan_end = plan_status.plan_end.as_deref().and_then(parse_rfc3339);
     let mut windows = Vec::new();
+    let daily_reset = plan_status.daily_quota_reset_at_unix.filter(|ts| *ts > 0);
     if !info.hide_daily_quota
         && (is_quota
             || plan_status.daily_quota_remaining_percent.is_some()
-            || plan_status.daily_quota_reset_at_unix.is_some())
-        && let Some(used) = remaining_to_used(plan_status.daily_quota_remaining_percent, is_quota)
+            || daily_reset.is_some())
+        && let Some(used) = remaining_to_used(
+            plan_status.daily_quota_remaining_percent,
+            is_quota || daily_reset.is_some(),
+        )
     {
         windows.push(Window {
             label: "1d".to_owned(),
             used,
-            reset_at: plan_status.daily_quota_reset_at_unix.filter(|ts| *ts > 0),
+            reset_at: daily_reset,
         });
     }
+    let weekly_reset = plan_status.weekly_quota_reset_at_unix.filter(|ts| *ts > 0);
     if !info.hide_weekly_quota
         && (is_quota
             || plan_status.weekly_quota_remaining_percent.is_some()
-            || plan_status.weekly_quota_reset_at_unix.is_some())
-        && let Some(used) = remaining_to_used(plan_status.weekly_quota_remaining_percent, is_quota)
+            || weekly_reset.is_some())
+        && let Some(used) = remaining_to_used(
+            plan_status.weekly_quota_remaining_percent,
+            is_quota || weekly_reset.is_some(),
+        )
     {
         windows.push(Window {
             label: "7d".to_owned(),
             used,
-            reset_at: plan_status.weekly_quota_reset_at_unix.filter(|ts| *ts > 0),
+            reset_at: weekly_reset,
         });
     }
-    if let (Some(used), Some(limit)) = (plan_status.used_acus, plan_status.acu_limit)
-        && used.is_finite()
-        && limit.is_finite()
-        && limit > 0.0
-    {
-        windows.push(Window {
-            label: "acu".to_owned(),
-            used: (used / limit).clamp(0.0, 1.0),
-            reset_at: None,
-        });
+    push_ratio_window(
+        &mut windows,
+        "acu",
+        plan_status.used_acus,
+        plan_status.acu_limit,
+        plan_end,
+    );
+    push_ratio_window(
+        &mut windows,
+        "credits",
+        plan_status.used_prompt_credits,
+        plan_status
+            .available_prompt_credits
+            .or(info.monthly_prompt_credits),
+        plan_end,
+    );
+    push_ratio_window(
+        &mut windows,
+        "flow",
+        plan_status.used_flow_credits,
+        plan_status
+            .available_flow_credits
+            .or(info.monthly_flow_credits),
+        plan_end,
+    );
+    push_ratio_window(
+        &mut windows,
+        "flex",
+        plan_status.used_flex_credits,
+        plan_status.available_flex_credits,
+        plan_end,
+    );
+    if windows.is_empty() {
+        return Err(ProviderError::Invalid(
+            "devin GetUserStatus returned no quota windows".to_owned(),
+        ));
     }
     Ok(Usage { windows })
+}
+
+fn push_ratio_window(
+    windows: &mut Vec<Window>,
+    label: &str,
+    used: Option<f64>,
+    limit: Option<f64>,
+    reset_at: Option<i64>,
+) {
+    let Some(limit) = limit.filter(|value| value.is_finite() && *value > 0.0) else {
+        return;
+    };
+    let used = used.filter(|value| value.is_finite()).unwrap_or(0.0);
+    windows.push(Window {
+        label: label.to_owned(),
+        used: (used / limit).clamp(0.0, 1.0),
+        reset_at,
+    });
 }
 
 fn remaining_to_used(remaining: Option<f64>, allow_zero_default: bool) -> Option<f64> {
@@ -764,6 +858,76 @@ mod tests {
         let requests = server.requests().await;
         assert!(requests[0].contains("GetUserStatus"));
         assert!(!requests[0].contains("userJwt"));
+    }
+
+    #[test]
+    fn parses_proto3_string_timestamps_zero_omission_and_credits() {
+        let body = r#"{
+          "userStatus": {
+            "planStatus": {
+              "planInfo": {
+                "billingStrategy": "BILLING_STRATEGY_QUOTA",
+                "monthlyPromptCredits": "500"
+              },
+              "planEnd": "2026-01-31T00:00:00Z",
+              "dailyQuotaResetAtUnix": "1766500000",
+              "weeklyQuotaRemainingPercent": "42.5",
+              "weeklyQuotaResetAtUnix": "1766900000",
+              "acuLimit": "100",
+              "availableFlowCredits": 200,
+              "usedFlowCredits": "50"
+            }
+          }
+        }"#;
+        let usage = parse_user_status(body).unwrap();
+        let find = |label: &str| usage.windows.iter().find(|w| w.label == label).unwrap();
+        assert!((find("1d").used - 1.0).abs() < 1e-9);
+        assert_eq!(find("1d").reset_at, Some(1_766_500_000));
+        assert!((find("7d").used - 0.575).abs() < 1e-9);
+        assert_eq!(find("7d").reset_at, Some(1_766_900_000));
+        assert!((find("acu").used - 0.0).abs() < 1e-9);
+        assert_eq!(find("acu").reset_at, Some(1_769_817_600));
+        assert!((find("credits").used - 0.0).abs() < 1e-9);
+        assert!((find("flow").used - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn empty_user_status_returns_invalid_error() {
+        assert!(matches!(
+            parse_user_status("{}"),
+            Err(ProviderError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_user_status(r#"{"userStatus":{"planStatus":{}}}"#),
+            Err(ProviderError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_usage_falls_back_when_primary_fails() {
+        use crate::provider::oauth::fake::{FakeServer, Reply};
+
+        let primary = FakeServer::start(vec![Reply {
+            status: 404,
+            body: r#"{"code":"unimplemented"}"#.to_owned(),
+        }])
+        .await;
+        let fallback = FakeServer::start(vec![Reply {
+            status: 200,
+            body: r#"{"userStatus":{"planStatus":{"acuLimit":50,"usedAcus":10}}}"#.to_owned(),
+        }])
+        .await;
+        let usage = fetch_usage_with_fallback(
+            &reqwest::Client::new(),
+            &primary.base_url,
+            Some(&fallback.base_url),
+            "devin-session-token$x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.windows[0].label, "acu");
+        assert!((usage.windows[0].used - 0.2).abs() < 1e-9);
     }
 
     #[tokio::test]

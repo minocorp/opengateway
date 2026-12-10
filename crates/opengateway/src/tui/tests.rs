@@ -41,6 +41,8 @@ fn account(name: &str, provider: Provider, method: Method, created: i64) -> Acco
         blocks: Vec::new(),
         usage: None,
         usage_at: None,
+        usage_error: None,
+        usage_error_at: None,
         created_at: created,
     }
 }
@@ -496,6 +498,11 @@ fn actions_menu_for_an_account() {
 fn actions_menu_explains_unavailable_items() {
     let mut harness = accounts_view(healthy_accounts());
     harness.press(KeyCode::Enter);
+    assert!(harness.render().contains("Refresh usage (asks Anthropic)"));
+    harness.press(KeyCode::Esc);
+
+    harness.press(KeyCode::Down).press(KeyCode::Down);
+    harness.press(KeyCode::Enter);
     let screen = harness.render();
     assert!(screen.contains("Refresh usage (no usage API)"));
     assert!(
@@ -839,7 +846,7 @@ fn modal_on_top_receives_the_keys_and_blocks_the_screen_beneath() {
         harness
             .selected()
             .lines()
-            .any(|line| line.starts_with("Sign in again"))
+            .any(|line| line.starts_with("Rename"))
     );
     harness.press(KeyCode::Esc);
     assert!(harness.app.modals.is_empty());

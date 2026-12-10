@@ -2,17 +2,19 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::view::{
     self, AccountState, PoolSummary, WindowSnapshot, span_of, span_secs, window_order,
 };
 use super::zone::{Ctx, float};
-use super::{Web, failure};
+use super::{Web, error_json, failure};
 use crate::account::Account;
 use crate::catalog::Catalog;
 use crate::display::{Health, PROVIDERS, health, provider_title, window_label};
+use crate::format;
 use crate::id::AccountId;
 use crate::ops;
 use crate::provider::Provider;
@@ -65,10 +67,25 @@ struct QuotaBody {
     selected_provider: Option<String>,
     selected_window: Option<String>,
     selected_range: &'static str,
+    can_refresh: bool,
     pool: Option<PoolSummary>,
     pooled: Option<PooledChart>,
     accounts: Vec<AccountBurn>,
     ledger: Option<Ledger>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct RefreshRequest {
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RefreshResponse {
+    message: String,
+    warn: bool,
+    refreshed: usize,
+    failed: usize,
 }
 
 #[derive(Serialize)]
@@ -106,8 +123,12 @@ pub(super) struct AccountBurn {
     pub(super) id: AccountId,
     pub(super) name: String,
     pub(super) state: AccountState,
+    pub(super) quota_source: &'static str,
+    pub(super) can_refresh_usage: bool,
     pub(super) read_at: Option<i64>,
     pub(super) stale: bool,
+    pub(super) usage_error: Option<String>,
+    pub(super) usage_error_at: Option<i64>,
     pub(super) windows: Vec<WindowSnapshot>,
     pub(super) from: i64,
     pub(super) to: i64,
@@ -213,29 +234,26 @@ pub(super) async fn get(
         Ok(data) => data,
         Err(error) => return failure(&error),
     };
-    let with_windows: Vec<(Provider, usize)> = PROVIDERS
+    let eligible: Vec<(Provider, usize)> = PROVIDERS
         .into_iter()
         .filter_map(|provider| {
-            let labels = reported_labels(&data.accounts, &data.history, provider);
-            if labels.is_empty() {
-                return None;
-            }
             let count = data
                 .accounts
                 .iter()
                 .filter(|account| {
                     account.kind.provider() == provider
-                        && (account
-                            .usage
-                            .as_ref()
-                            .is_some_and(|usage| !usage.windows.is_empty())
+                        && (account.kind.quota_source().is_tracked()
+                            || account
+                                .usage
+                                .as_ref()
+                                .is_some_and(|usage| !usage.windows.is_empty())
                             || data.history.iter().any(|s| s.account_id == account.id))
                 })
                 .count();
-            Some((provider, count))
+            (count > 0).then_some((provider, count))
         })
         .collect();
-    if with_windows.is_empty() {
+    if eligible.is_empty() {
         return Json(QuotaBody {
             now: ctx.now,
             from: ctx.now - 2 * DAY,
@@ -247,6 +265,7 @@ pub(super) async fn get(
             selected_provider: None,
             selected_window: None,
             selected_range: Span::TwoDays.query(),
+            can_refresh: false,
             pool: None,
             pooled: None,
             accounts: Vec::new(),
@@ -258,8 +277,8 @@ pub(super) async fn get(
     let provider = query
         .get("provider")
         .and_then(|name| name.parse::<Provider>().ok())
-        .filter(|candidate| with_windows.iter().any(|(p, _)| p == candidate))
-        .or_else(|| with_windows.first().map(|(p, _)| *p))
+        .filter(|candidate| eligible.iter().any(|(p, _)| p == candidate))
+        .or_else(|| eligible.first().map(|(p, _)| *p))
         .unwrap_or(Provider::Anthropic);
     let labels = reported_labels(&data.accounts, &data.history, provider);
     let mut spans: Vec<String> = labels
@@ -273,9 +292,8 @@ pub(super) async fn get(
         .cloned()
         .or_else(|| spans.iter().find(|span| *span == "5h").cloned())
         .or_else(|| spans.iter().find(|span| *span == "7d").cloned())
-        .or_else(|| spans.first().cloned())
-        .unwrap_or_else(|| "7d".to_owned());
-    let window_secs = span_secs(&window).unwrap_or(7 * DAY);
+        .or_else(|| spans.first().cloned());
+    let window_secs = window.as_deref().and_then(span_secs).unwrap_or(7 * DAY);
     let default_range = if window_secs <= DAY {
         Span::TwoDays
     } else {
@@ -287,44 +305,54 @@ pub(super) async fn get(
         .unwrap_or(default_range);
     let from = ctx.now - range.secs();
     let to = ctx.now + (ctx.now - from) / 4;
-    let in_span: Vec<&String> = labels
-        .iter()
-        .filter(|label| span_of(label) == window)
-        .collect();
+    let in_span: Vec<&String> = match &window {
+        Some(window) => labels
+            .iter()
+            .filter(|label| span_of(label) == window)
+            .collect(),
+        None => Vec::new(),
+    };
     let accounts: Vec<&Account> = view::sorted(&data.accounts, provider, ctx.now)
         .into_iter()
         .filter(|account| {
-            account
-                .usage
-                .iter()
-                .flat_map(|usage| &usage.windows)
-                .any(|w| span_of(&w.label) == window)
-                || data
-                    .history
-                    .iter()
-                    .any(|s| s.account_id == account.id && span_of(&s.label) == window)
+            account.kind.quota_source().is_tracked()
+                || window.as_deref().is_some_and(|window| {
+                    account
+                        .usage
+                        .iter()
+                        .flat_map(|usage| &usage.windows)
+                        .any(|w| span_of(&w.label) == window)
+                        || data
+                            .history
+                            .iter()
+                            .any(|s| s.account_id == account.id && span_of(&s.label) == window)
+                })
         })
         .collect();
+    let can_refresh = accounts
+        .iter()
+        .any(|account| account.kind.quota_source().can_query());
 
     let burns = accounts
         .iter()
         .map(|account| burn_for(account, &in_span, &data, from, ctx.now))
         .collect();
-    let pooled = pooled_chart(&accounts, &window, &data, from, ctx.now);
-    let pool = Some(view::pool_summary(
-        &data.accounts,
-        provider,
-        &window,
-        ctx.now,
-    ));
-    let ledger = ledger_table(&accounts, &window, &data, ctx.now);
+    let pooled = window
+        .as_deref()
+        .and_then(|window| pooled_chart(&accounts, window, &data, from, ctx.now));
+    let pool = window
+        .as_deref()
+        .map(|window| view::pool_summary(&data.accounts, provider, window, ctx.now));
+    let ledger = window
+        .as_deref()
+        .and_then(|window| ledger_table(&accounts, window, &data, ctx.now));
 
     Json(QuotaBody {
         now: ctx.now,
         from,
         to,
         since: data.first,
-        providers: with_windows
+        providers: eligible
             .iter()
             .map(|(p, count)| ProviderOption {
                 id: p.to_string(),
@@ -341,12 +369,67 @@ pub(super) async fn get(
             .collect(),
         ranges: SPANS.into_iter().map(Span::query).collect(),
         selected_provider: Some(provider.to_string()),
-        selected_window: Some(window),
+        selected_window: window,
         selected_range: range.query(),
+        can_refresh,
         pool,
         pooled,
         accounts: burns,
         ledger,
+    })
+    .into_response()
+}
+
+pub(super) async fn refresh(
+    State(web): State<Web>,
+    body: Option<Json<RefreshRequest>>,
+) -> Response {
+    let provider = match body.and_then(|Json(req)| req.provider) {
+        Some(name) if !name.trim().is_empty() => match name.parse::<Provider>() {
+            Ok(provider) => Some(provider),
+            Err(_) => return error_json(StatusCode::BAD_REQUEST, "unknown provider"),
+        },
+        Some(_) | None => None,
+    };
+    let report = match ops::account::refresh_usage_many(&web.0.home, &web.0.http, provider).await {
+        Ok(report) => report,
+        Err(error) => return failure(&error),
+    };
+    if report.is_empty() {
+        return Json(RefreshResponse {
+            message: "No active accounts with a quota API to refresh.".to_owned(),
+            warn: false,
+            refreshed: 0,
+            failed: 0,
+        })
+        .into_response();
+    }
+    let refreshed = report.iter().filter(|item| item.result.is_ok()).count();
+    let failed = report.len() - refreshed;
+    let message = if failed == 0 {
+        format!(
+            "Refreshed quota for {}.",
+            format::noun(
+                i64::try_from(refreshed).unwrap_or(i64::MAX),
+                "account",
+                "accounts"
+            )
+        )
+    } else if refreshed == 0 {
+        let first = report
+            .iter()
+            .find_map(|item| item.result.as_ref().err())
+            .cloned()
+            .unwrap_or_else(|| "unknown error".to_owned());
+        format!("Quota refresh failed ({failed}): {first}")
+    } else {
+        format!("Refreshed {refreshed}, failed {failed}.")
+    };
+    Json(RefreshResponse {
+        message,
+        warn: failed > 0,
+        refreshed,
+        failed,
     })
     .into_response()
 }
@@ -630,10 +713,14 @@ fn burn_for(
         id: account.id.clone(),
         name: account.name.clone(),
         state: view::state(account, view::serves(&data.catalog, account), now),
+        quota_source: account.kind.quota_source().as_str(),
+        can_refresh_usage: account.kind.quota_source().can_query(),
         read_at: account.usage_at,
         stale: account
             .usage_at
             .is_some_and(|at| now - at > view::STALE_SECS),
+        usage_error: account.usage_error.clone(),
+        usage_error_at: account.usage_error_at,
         windows: view::windows(account, now),
         from,
         to,

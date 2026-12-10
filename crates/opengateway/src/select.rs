@@ -223,6 +223,8 @@ mod tests {
                 }],
             }),
             usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
             created_at,
         }
     }

@@ -79,6 +79,14 @@ pub(crate) fn health(account: &Account, now: i64) -> Health<'_> {
 }
 
 pub(crate) fn window_label(label: &str) -> String {
+    match label {
+        "acu" => return "ACU".to_owned(),
+        "credits" => return "Prompt credits".to_owned(),
+        "flow" => return "Flow credits".to_owned(),
+        "flex" => return "Flex credits".to_owned(),
+        "mcp" => return "MCP".to_owned(),
+        _ => {}
+    }
     let (span, family) = label
         .split_once('_')
         .map_or((label, None), |(span, family)| (span, Some(family)));
@@ -101,6 +109,7 @@ pub(crate) fn window_label(label: &str) -> String {
     };
     let duration = format!("{count} {unit}");
     match family {
+        Some("mcp") => format!("{duration} MCP"),
         Some(family) => format!("{duration} {family}"),
         None => duration,
     }
