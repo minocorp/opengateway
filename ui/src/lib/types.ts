@@ -1,3 +1,5 @@
+export type QuotaSource = "headers" | "api" | "hybrid" | "none";
+
 export interface AuthStatus {
   has_token: boolean;
   authenticated: boolean;
@@ -65,6 +67,9 @@ export interface OverviewProviderPool {
   total: number;
   ready: number;
   subs_count: number;
+  quota_accounts: number;
+  quota_unread: number;
+  quota_errors: number;
   peak_label: string | null;
   peak_used: number | null;
   peak_reset_at: number | null;
@@ -128,8 +133,12 @@ export interface AccountBurn {
   id: string;
   name: string;
   state: AccountState;
+  quota_source: QuotaSource;
+  can_refresh_usage: boolean;
   read_at: number | null;
   stale: boolean;
+  usage_error: string | null;
+  usage_error_at: number | null;
   windows: WindowSnapshot[];
   from: number;
   to: number;
@@ -165,6 +174,7 @@ export interface QuotaBody {
   selected_provider: string | null;
   selected_window: string | null;
   selected_range: string;
+  can_refresh: boolean;
   pool: PoolSummary | null;
   pooled: PooledChart | null;
   accounts: AccountBurn[];
@@ -172,6 +182,13 @@ export interface QuotaBody {
     heads: string[];
     rows: { id: string; name: string; cells: ({ left: number; at: number } | null)[]; average: number }[];
   } | null;
+}
+
+export interface QuotaRefreshResponse {
+  message: string;
+  warn: boolean;
+  refreshed: number;
+  failed: number;
 }
 
 export interface TrafficBucket {
@@ -309,9 +326,12 @@ export interface AccountSummary {
   billing: string;
   created_at: number;
   state: AccountState;
+  quota_source: QuotaSource;
   windows: WindowSnapshot[];
   read_at: number | null;
   stale: boolean;
+  usage_error: string | null;
+  usage_error_at: number | null;
   requests_24h: number;
   models_count: number;
   can_refresh_usage: boolean;
@@ -351,9 +371,12 @@ export interface AccountDetailBody {
   billing: string;
   created_at: number;
   state: AccountState;
+  quota_source: QuotaSource;
   windows: WindowSnapshot[];
   read_at: number | null;
   stale: boolean;
+  usage_error: string | null;
+  usage_error_at: number | null;
   sign_in_mode: "flow" | "paste" | "none";
   secret_label: string | null;
   can_refresh_usage: boolean;

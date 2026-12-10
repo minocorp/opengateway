@@ -219,7 +219,9 @@
                       </span>
                     {/if}
                   </div>
-                {:else if acct.billing === "subscription"}
+                {:else if acct.quota_source !== "none" && acct.usage_error}
+                  <span class="tone-warn truncate" title={acct.usage_error}>Quota error</span>
+                {:else if acct.quota_source !== "none"}
                   <span class="muted">Unread</span>
                 {:else}
                   <span class="muted">—</span>
