@@ -293,30 +293,48 @@
       </form>
     {/if}
 
-    {#if detail.windows.length > 0}
+    {#if detail.windows.length > 0 || detail.quota_source !== "none" || detail.usage_error}
       <section class="drawer-sec">
         <h3 class="sec-kicker">Quota windows</h3>
-        <div class="win-list">
-          {#each detail.windows as w}
-            <div class="win-item">
-              <div class="win-head">
-                <span>{w.label}</span>
-                <span class="mono">
-                  {w.used !== null ? `${Math.round(w.used * 100)}% used` : "—"}
-                  {#if w.reset_at}
-                    <span class="muted"> {resetText(w.reset_at, w.passed, detail.now)}</span>
-                  {/if}
-                </span>
+        {#if detail.usage_error}
+          <p class="form-error">
+            Last quota refresh failed
+            {#if detail.usage_error_at}
+              ({ago(detail.usage_error_at, detail.now)})
+            {/if}: {detail.usage_error}
+          </p>
+        {/if}
+        {#if detail.windows.length > 0}
+          <div class="win-list">
+            {#each detail.windows as w}
+              <div class="win-item">
+                <div class="win-head">
+                  <span>{w.label}</span>
+                  <span class="mono">
+                    {w.used !== null ? `${Math.round(w.used * 100)}% used` : "—"}
+                    {#if w.reset_at}
+                      <span class="muted"> {resetText(w.reset_at, w.passed, detail.now)}</span>
+                    {/if}
+                  </span>
+                </div>
+                <div class="bar-track">
+                  <div
+                    class="bar-fill bar-{w.tone}"
+                    style="width: {Math.max(0, Math.min(100, Math.round((w.used ?? 0) * 100)))}%"
+                  ></div>
+                </div>
               </div>
-              <div class="bar-track">
-                <div
-                  class="bar-fill bar-{w.tone}"
-                  style="width: {Math.max(0, Math.min(100, Math.round((w.used ?? 0) * 100)))}%"
-                ></div>
-              </div>
-            </div>
-          {/each}
-        </div>
+            {/each}
+          </div>
+        {:else if !detail.usage_error}
+          <p class="muted">
+            {#if detail.can_refresh_usage}
+              Unread. Use Refresh quota to read current windows, or send a request through this account.
+            {:else}
+              Unread. Updates automatically from upstream response headers on the next request.
+            {/if}
+          </p>
+        {/if}
       </section>
     {/if}
 
