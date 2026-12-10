@@ -22,7 +22,7 @@ pi, …       ─┘                               └─ Ollama, LM Studio, vLL
 - **Preserve when compatible, adapt deterministically when needed.** Same-API requests to a compatible upstream pass through byte for byte except credentials, vendor-private headers and `model`. When client and upstream differ—or when an upstream rejects client-specific identity preambles or lacks a soft capability—OpenGateway adapts the request deterministically so prompt caches stay warm.
 - **Visible decisions.** Every response carries `x-opengateway-account` and `x-opengateway-reason`, any adaptation is reported in `x-opengateway-note`, and every request is logged.
 - **One automatic action.** When an upstream says an account hit its usage limit, OpenGateway retries on the next account. Nothing else happens behind your back.
-- **No background traffic.** OpenGateway sends no keep-alives, polling or retries. It contacts upstreams on its own only when you ask (model refresh).
+- **No idle background traffic.** OpenGateway sends no keep-alives, idle polling or retries. It contacts upstreams on its own only when you ask (model or quota refresh) or to lazily read quota (throttled) after forwarded traffic on pull-only subscription accounts.
 
 ## Install
 
