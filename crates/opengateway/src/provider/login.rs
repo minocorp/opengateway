@@ -142,6 +142,7 @@ pub(crate) async fn start_login(
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Opencode
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken

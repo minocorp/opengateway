@@ -35,6 +35,7 @@ pub(crate) fn usage_from_headers(kind: Kind, headers: &HeaderMap) -> Option<Usag
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Opencode
             | Provider::Custom,
             _,
         ) => Vec::new(),
