@@ -32,13 +32,13 @@ export function QuotaChart({
   const colors = windowColors(lines.length);
   const id = `quota${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
   const x = linear([from, to], [0, VIEW_WIDTH]);
-  const y = (left: number) => 2 + (1 - left) * (height - 4);
+  const y = (used: number) => 2 + (1 - used) * (height - 4);
   const first = lines[0];
   const slots = first ? first.points.length : 0;
   return (
     <ChartFrame
       height={height}
-      label="Remaining quota"
+      label="Quota used"
       xLabels={xLabels}
       slots={slots}
       grid={[0.005, 0.5]}

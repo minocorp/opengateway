@@ -249,10 +249,10 @@ async fn overview_traffic_logs_models_and_accounts_return_json() {
     let windows = ov["capacity"][0]["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 2);
     assert_eq!(windows[0]["key"], "5h");
-    let left = windows[0]["left"].as_f64().unwrap();
-    assert!((left - 0.58).abs() < 1e-9);
+    let used = windows[0]["used"].as_f64().unwrap();
+    assert!((used - 0.42).abs() < 1e-9);
     let points = windows[0]["points"].as_array().unwrap();
-    assert!((points.last().unwrap()[1].as_f64().unwrap() - 0.58).abs() < 1e-9);
+    assert!((points.last().unwrap()[1].as_f64().unwrap() - 0.42).abs() < 1e-9);
 
     let (status, _, body) = send(
         &router,
