@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use super::capacity::{self, Line};
 use super::login::{self, Target};
-use super::quota::{self, AccountBurn};
-use super::stats;
+use super::stats::{self, Range};
 use super::view::{self, AccountState, WindowSnapshot};
 use super::zone::Ctx;
 use super::{Web, error_json, failure, field_error};
@@ -155,16 +155,10 @@ struct AccountDetailBody {
     secret_label: Option<&'static str>,
     can_refresh_usage: bool,
     stats: AccountStats,
-    burns: Vec<NamedBurn>,
+    quota: Vec<Line>,
     sessions: Vec<SessionSummary>,
     errors: Vec<ErrorSummary>,
     models: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct NamedBurn {
-    title: String,
-    burn: AccountBurn,
 }
 
 #[derive(Serialize)]
@@ -419,7 +413,14 @@ pub(super) async fn added_summary(web: &Web, id: &AccountId, name: &str) -> (Str
     }
 }
 
-pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(id): Path<String>) -> Response {
+pub(super) async fn detail(
+    State(web): State<Web>,
+    ctx: Ctx,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let range = Range::parse(query.get("range").map(String::as_str));
+    let from = ctx.now - range.secs();
     let account_id = AccountId::from_stored(id);
     let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
         return error_json(StatusCode::NOT_FOUND, "account not found");
@@ -432,20 +433,15 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(id): Path<Stri
             store.catalog()?,
             store.log_points_for_account(&wanted_points, since)?,
             store.log_for_account(&wanted_rows, RECENT_ROWS)?,
+            store.usage_history(from)?,
         ))
     })
     .await;
-    let (catalog, mine, recent) = match loaded {
+    let (catalog, mine, recent, history) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => return failure(&error),
     };
-    let burns = match quota::account_burns(&web, &account, ctx.now).await {
-        Ok(burns) => burns
-            .into_iter()
-            .map(|(title, burn)| NamedBurn { title, burn })
-            .collect(),
-        Err(error) => return failure(&error),
-    };
+    let quota = capacity::lines(&[&account], &history, from, ctx.now);
     let mut day = stats::total(&mine);
     let five_points: Vec<_> = mine
         .iter()
@@ -519,7 +515,7 @@ pub(super) async fn detail(State(web): State<Web>, ctx: Ctx, Path(id): Path<Stri
             p50_ms: day.percentile(0.5),
             p95_ms: day.percentile(0.95),
         },
-        burns,
+        quota,
         sessions,
         errors,
         models,

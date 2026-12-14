@@ -3,7 +3,6 @@ use std::cmp::Ordering;
 use serde::Serialize;
 
 use crate::account::Account;
-use crate::catalog::Catalog;
 use crate::display::{Health, health, kind_label, rank, window_label};
 use crate::id::AccountId;
 use crate::provider::{Billing, Method, Provider, Scope, Window};
@@ -80,13 +79,6 @@ pub(super) fn span_secs(label: &str) -> Option<i64> {
     Some(count * unit)
 }
 
-pub(super) fn span_of(label: &str) -> &str {
-    label
-        .split_once('_')
-        .filter(|(prefix, _)| span_secs(prefix).is_some())
-        .map_or(label, |(span, _)| span)
-}
-
 pub(super) fn window_order(a: &str, b: &str) -> Ordering {
     let key = |label: &str| (span_secs(label).unwrap_or(i64::MAX), label.contains('_'));
     key(a).cmp(&key(b)).then_with(|| a.cmp(b))
@@ -133,10 +125,6 @@ pub(super) fn windows(account: &Account, now: i64) -> Vec<WindowSnapshot> {
             }
         })
         .collect()
-}
-
-pub(super) fn serves(catalog: &Catalog, account: &Account) -> bool {
-    catalog.models().any(|(id, _, _)| id == &account.id)
 }
 
 pub(super) fn sorted(accounts: &[Account], provider: Provider, now: i64) -> Vec<&Account> {
@@ -205,69 +193,6 @@ pub(super) fn route(result: Result<Choice, NoCandidate>, accounts: &[Account]) -
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct PoolSummary {
-    pub(super) window_key: String,
-    pub(super) window_label: String,
-    pub(super) left: f64,
-    pub(super) known: usize,
-    pub(super) unknown: usize,
-    pub(super) signed_out: usize,
-    pub(super) next_reset: Option<i64>,
-}
-
-pub(super) fn pool_summary(
-    accounts: &[Account],
-    provider: Provider,
-    label: &str,
-    now: i64,
-) -> PoolSummary {
-    let mut left = 0.0;
-    let mut known = 0;
-    let mut unknown = 0;
-    let mut signed_out = 0;
-    let mut next_reset: Option<i64> = None;
-    for account in accounts.iter().filter(|a| a.kind.provider() == provider) {
-        let window = account
-            .usage
-            .iter()
-            .flat_map(|usage| &usage.windows)
-            .find(|window| window.label == label);
-        if window.is_none() && !account.kind.quota_source().is_tracked() {
-            continue;
-        }
-        if matches!(health(account, now), Health::SignedOut(_)) {
-            signed_out += 1;
-            continue;
-        }
-        let Some(window) = window else {
-            unknown += 1;
-            continue;
-        };
-        match window.reset_at {
-            Some(at) if at <= now => unknown += 1,
-            Some(at) => {
-                known += 1;
-                left += (1.0 - window.used).clamp(0.0, 1.0);
-                next_reset = Some(next_reset.map_or(at, |next| next.min(at)));
-            }
-            None => {
-                known += 1;
-                left += (1.0 - window.used).clamp(0.0, 1.0);
-            }
-        }
-    }
-    PoolSummary {
-        window_key: label.to_owned(),
-        window_label: window_label(label),
-        left,
-        known,
-        unknown,
-        signed_out,
-        next_reset,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,10 +205,6 @@ mod tests {
         let mut labels = vec!["7d_opus", "7d", "5h", "7d_fable", "weird"];
         labels.sort_by(|a, b| window_order(a, b));
         assert_eq!(labels, ["5h", "7d", "7d_fable", "7d_opus", "weird"]);
-        assert_eq!(span_of("7d_fable"), "7d");
-        assert_eq!(span_of("1mo_mcp"), "1mo");
-        assert_eq!(span_of("acu"), "acu");
-        assert_eq!(span_of("prompt_credits"), "prompt_credits");
         assert_eq!(window_label("acu"), "ACU");
         assert_eq!(window_label("credits"), "Prompt credits");
         assert_eq!(window_label("1mo_mcp"), "1 month MCP");
