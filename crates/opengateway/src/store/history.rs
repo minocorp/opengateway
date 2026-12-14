@@ -72,10 +72,4 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-
-    pub(crate) fn usage_history_start(&self) -> Result<Option<i64>> {
-        Ok(self
-            .conn
-            .query_row("SELECT MIN(at) FROM usage_history", [], |row| row.get(0))?)
-    }
 }

@@ -10,6 +10,7 @@ use super::view::{self, RouteInfo};
 use super::zone::Ctx;
 use super::{Web, error_json, failure};
 use crate::catalog::view as catalog_view;
+use crate::display::provider_title;
 use crate::format;
 use crate::id::AccountId;
 use crate::ops::{self, model};
@@ -25,6 +26,7 @@ struct ModelsBody {
 #[derive(Serialize)]
 struct ModelRow {
     id: String,
+    providers: Vec<&'static str>,
     next_auto: RouteInfo,
     next_sub: RouteInfo,
     next_api: RouteInfo,
@@ -87,7 +89,17 @@ pub(super) async fn list(
         .map(|view| {
             let sub_query = format!("{}:sub", view.id);
             let api_query = format!("{}:api", view.id);
+            let mut providers: Vec<&'static str> = Vec::new();
+            for id in &view.account_ids {
+                if let Some(account) = accounts.iter().find(|account| &account.id == id) {
+                    let title = provider_title(account.kind.provider());
+                    if !providers.contains(&title) {
+                        providers.push(title);
+                    }
+                }
+            }
             ModelRow {
+                providers,
                 next_auto: view::route(
                     model::next_in(&accounts, &catalog, &view.id, ctx.now),
                     &accounts,
