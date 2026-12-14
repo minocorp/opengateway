@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use http::HeaderMap;
-use http::header::{HeaderName, HeaderValue};
+use http::header::{HeaderName, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 
 use super::devin;
 use super::oauth;
-use super::{Method, Provider, ProviderError};
+use super::{Method, OPENGATEWAY_USER_AGENT, Provider, ProviderError};
 use crate::account::{Account, Secret};
 use crate::catalog::Capabilities;
 
@@ -51,6 +51,10 @@ pub(crate) async fn list_models(
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
             parse_moonshot_plan(&text)
         }
+        (Provider::Opencode, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_opencode(&text)
+        }
         (Provider::OpenAi | Provider::Moonshot | Provider::Custom, _) => {
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
             parse_ids(&text)
@@ -65,9 +69,14 @@ fn base_url(account: &Account) -> Result<String, ProviderError> {
             "custom account has no url".to_owned(),
         )),
         (Provider::Devin, secret) => Ok(devin::server_url(secret).to_owned()),
-        (Provider::Anthropic | Provider::OpenAi | Provider::Zai | Provider::Moonshot, _) => {
-            Ok(account.kind.base_url().to_owned())
-        }
+        (
+            Provider::Anthropic
+            | Provider::OpenAi
+            | Provider::Zai
+            | Provider::Moonshot
+            | Provider::Opencode,
+            _,
+        ) => Ok(account.kind.base_url().to_owned()),
     }
 }
 
@@ -78,8 +87,18 @@ fn request_headers(account: &Account) -> HeaderMap {
         account.secret.account_id(),
         &mut headers,
     );
-    if account.kind.provider() == Provider::Anthropic {
-        headers.insert(ANTHROPIC_VERSION, HeaderValue::from_static("2023-06-01"));
+    match account.kind.provider() {
+        Provider::Anthropic => {
+            headers.insert(ANTHROPIC_VERSION, HeaderValue::from_static("2023-06-01"));
+        }
+        Provider::Opencode => {
+            headers.insert(USER_AGENT, HeaderValue::from_static(OPENGATEWAY_USER_AGENT));
+        }
+        Provider::OpenAi
+        | Provider::Devin
+        | Provider::Zai
+        | Provider::Moonshot
+        | Provider::Custom => {}
     }
     headers
 }
@@ -423,6 +442,85 @@ fn parse_moonshot_plan(body: &str) -> Result<Models, ProviderError> {
         .collect())
 }
 
+#[derive(Deserialize)]
+struct OpencodeList {
+    data: Vec<OpencodeModel>,
+}
+
+// models.dev v2 entries; `modalities.input` lists "text" and MIME types such as "image/png".
+// https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/api/models.mdx
+#[derive(Deserialize)]
+struct OpencodeModel {
+    id: String,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    limit: Option<OpencodeLimit>,
+    #[serde(default)]
+    modalities: Option<OpencodeModalities>,
+    #[serde(default)]
+    capabilities: Option<OpencodeCapabilities>,
+}
+
+#[derive(Deserialize)]
+struct OpencodeLimit {
+    #[serde(default)]
+    context: Option<u64>,
+    #[serde(default)]
+    output: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct OpencodeModalities {
+    #[serde(default)]
+    input: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct OpencodeCapabilities {
+    #[serde(default)]
+    reasoning: Option<OpencodeReasoning>,
+    #[serde(default)]
+    structured_output: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct OpencodeReasoning {
+    #[serde(default)]
+    effort: Option<Vec<String>>,
+}
+
+fn parse_opencode(body: &str) -> Result<Models, ProviderError> {
+    let list: OpencodeList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .filter(|model| model.kind.as_deref().is_none_or(|kind| kind == "chat"))
+        .map(|model| {
+            let input = model.modalities.map(|m| m.input);
+            let accepts = |prefix: &str| {
+                input
+                    .as_ref()
+                    .map(|input| input.iter().any(|mime| mime.starts_with(prefix)))
+            };
+            let capabilities = model.capabilities;
+            let capabilities = Capabilities {
+                context: model.limit.as_ref().and_then(|l| l.context),
+                max_output: model.limit.as_ref().and_then(|l| l.output),
+                efforts: capabilities
+                    .as_ref()
+                    .and_then(|c| c.reasoning.as_ref())
+                    .and_then(|r| r.effort.clone()),
+                image: accepts("image"),
+                document: accepts("application/pdf"),
+                structured_output: capabilities.and_then(|c| c.structured_output),
+                ..Capabilities::default()
+            };
+            (model.id, capabilities)
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +688,80 @@ mod tests {
                 ("o4".to_owned(), Capabilities::default())
             ]
         );
+    }
+
+    #[test]
+    fn opencode_keeps_chat_models_with_their_capabilities() {
+        let body = r#"{"object":"list","data":[
+          {"id":"glm-5.3","type":"chat",
+           "modalities":{"input":["text"],"output":["text"]},
+           "capabilities":{"reasoning":{"supported":true,"effort":["low","high","max"]},"structured_output":true},
+           "limit":{"context":1000000,"output":131072},
+           "api":{"chat-completions":{"base_url":"https://opencode.ai/inference/go/openai/v1"}}},
+          {"id":"claude-haiku-5-5","type":"chat",
+           "modalities":{"input":["text","image/png","application/pdf"]},
+           "capabilities":{"reasoning":{"supported":true,"toggle":true}}},
+          {"id":"text-embedding-3-small","type":"embedding"},
+          {"id":"jev-1.14","type":"decision"},
+          {"id":"bare","object":"model"}
+        ]}"#;
+        let models = parse_opencode(body).unwrap();
+        let ids: Vec<_> = models.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["glm-5.3", "claude-haiku-5-5", "bare"]);
+
+        let glm = &models[0].1;
+        assert_eq!(glm.context, Some(1_000_000));
+        assert_eq!(glm.max_output, Some(131_072));
+        assert_eq!(
+            glm.efforts.as_deref(),
+            Some(["low", "high", "max"].map(str::to_owned).as_slice())
+        );
+        assert_eq!((glm.image, glm.document), (Some(false), Some(false)));
+        assert_eq!(glm.structured_output, Some(true));
+
+        let haiku = &models[1].1;
+        assert_eq!((haiku.image, haiku.document), (Some(true), Some(true)));
+        assert_eq!(haiku.efforts, None);
+
+        assert_eq!(models[2].1, Capabilities::default());
+    }
+
+    #[tokio::test]
+    async fn opencode_model_list_uses_go_path_bearer_and_gateway_user_agent() {
+        let server = FakeServer::start(vec![Reply {
+            status: 200,
+            body: r#"{"data":[{"id":"glm-5.3","type":"chat"}]}"#.to_owned(),
+        }])
+        .await;
+        let account = Account {
+            id: crate::id::AccountId::from_stored("acc_go".to_owned()),
+            name: "go".to_owned(),
+            kind: Kind::new(Provider::Opencode, Method::Plan).unwrap(),
+            secret: Secret::Key {
+                key: "sk-go".to_owned(),
+            },
+            state: State::Active,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at: 0,
+        };
+        let headers = request_headers(&account);
+        let text = oauth::get_text(
+            &reqwest::Client::new(),
+            &format!("{}{}", server.base_url, account.kind.models_path().unwrap()),
+            headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(parse_opencode(&text).unwrap().len(), 1);
+        let requests = server.requests().await;
+        let lower = requests[0].to_lowercase();
+        assert!(lower.starts_with("get /v1/models "));
+        assert!(lower.contains("authorization: bearer sk-go"));
+        assert!(lower.contains("user-agent: opengateway/"));
     }
 
     #[test]

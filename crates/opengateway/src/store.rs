@@ -347,6 +347,14 @@ impl Store {
         )?;
         if updated > 0 {
             history::record(&tx, id, usage, at)?;
+            if let Some(reset_at) = open_block_reset(usage, at) {
+                tx.execute(
+                    "UPDATE account_blocks SET reset_at = ?3
+                     WHERE account_id = ?1 AND scope = 'account'
+                       AND reset_at IS NULL AND created_at <= ?2",
+                    params![id.as_str(), at, reset_at],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -810,6 +818,16 @@ fn decode_secret(text: &str) -> Result<Secret> {
     })
 }
 
+fn open_block_reset(usage: &Usage, at: i64) -> Option<i64> {
+    usage
+        .windows
+        .iter()
+        .filter(|window| window.used >= 1.0)
+        .try_fold(at, |latest, window| {
+            window.reset_at.map(|reset_at| latest.max(reset_at))
+        })
+}
+
 fn scope_text(scope: &Scope) -> String {
     match scope {
         Scope::Account => "account".to_owned(),
@@ -1191,6 +1209,98 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn block_resets(store: &Store, id: &AccountId) -> Vec<(Scope, Option<i64>)> {
+        store
+            .account(id)
+            .unwrap()
+            .unwrap()
+            .blocks
+            .into_iter()
+            .map(|block| (block.scope, block.reset_at))
+            .collect()
+    }
+
+    #[test]
+    fn usage_reading_ends_open_account_block_at_latest_exhausted_reset() {
+        let mut store = store();
+        let acct = account("a");
+        store.insert_account(&acct).unwrap();
+        let family = Scope::Family("opus".to_owned());
+        store
+            .set_block(&acct.id, &Scope::Account, None, None, 10)
+            .unwrap();
+        store.set_block(&acct.id, &family, None, None, 10).unwrap();
+
+        let reading = usage(&[
+            ("5h", 1.0, Some(400)),
+            ("7d", 1.0, Some(900)),
+            ("1mo", 0.5, Some(5000)),
+        ]);
+        store.set_usage(&acct.id, &reading, 20).unwrap();
+
+        assert_eq!(
+            block_resets(&store, &acct.id),
+            vec![(Scope::Account, Some(900)), (family, None)]
+        );
+    }
+
+    #[test]
+    fn usage_reading_without_exhausted_window_ends_open_block_now() {
+        let mut store = store();
+        let acct = account("a");
+        store.insert_account(&acct).unwrap();
+        store
+            .set_block(&acct.id, &Scope::Account, None, None, 10)
+            .unwrap();
+
+        store
+            .set_usage(&acct.id, &usage(&[("5h", 0.2, Some(400))]), 20)
+            .unwrap();
+
+        assert_eq!(
+            block_resets(&store, &acct.id),
+            vec![(Scope::Account, Some(20))]
+        );
+    }
+
+    #[test]
+    fn usage_reading_keeps_block_open_when_reset_is_unknown_or_reading_is_older() {
+        let mut store = store();
+        let acct = account("a");
+        store.insert_account(&acct).unwrap();
+        store
+            .set_block(&acct.id, &Scope::Account, None, None, 10)
+            .unwrap();
+
+        store
+            .set_usage(&acct.id, &usage(&[("7d", 0.3, Some(400))]), 5)
+            .unwrap();
+        store
+            .set_usage(&acct.id, &usage(&[("7d", 1.0, None)]), 20)
+            .unwrap();
+
+        assert_eq!(block_resets(&store, &acct.id), vec![(Scope::Account, None)]);
+    }
+
+    #[test]
+    fn usage_reading_leaves_timed_block_alone() {
+        let mut store = store();
+        let acct = account("a");
+        store.insert_account(&acct).unwrap();
+        store
+            .set_block(&acct.id, &Scope::Account, Some(700), None, 10)
+            .unwrap();
+
+        store
+            .set_usage(&acct.id, &usage(&[("7d", 0.1, Some(400))]), 20)
+            .unwrap();
+
+        assert_eq!(
+            block_resets(&store, &acct.id),
+            vec![(Scope::Account, Some(700))]
+        );
     }
 
     #[test]

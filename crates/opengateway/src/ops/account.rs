@@ -94,7 +94,8 @@ pub(crate) fn default_name(accounts: &[Account], kind: Kind) -> String {
         | Provider::OpenAi
         | Provider::Devin
         | Provider::Zai
-        | Provider::Moonshot => {
+        | Provider::Moonshot
+        | Provider::Opencode => {
             format!("{}-{}", kind.provider(), kind.method())
         }
     };

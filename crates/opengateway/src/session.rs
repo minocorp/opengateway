@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::id::AccountId;
+use crate::id::{AccountId, KeyId};
+use crate::ops::key;
+
+const AFFINITY_PREFIX: &str = "og-";
+const AFFINITY_HEX_LEN: usize = 32;
 
 #[derive(Debug, Default)]
 pub(crate) struct Sessions {
@@ -43,6 +47,17 @@ impl Sessions {
         );
         Some(value)
     }
+}
+
+pub(crate) fn affinity(session: Option<&str>, key_id: &KeyId) -> String {
+    session.map_or_else(
+        || {
+            let digest = key::hash(key_id.as_str());
+            let short = digest.get(..AFFINITY_HEX_LEN).unwrap_or(&digest);
+            format!("{AFFINITY_PREFIX}{short}")
+        },
+        str::to_owned,
+    )
 }
 
 #[cfg(test)]
@@ -87,6 +102,19 @@ mod tests {
             assert_eq!(pinned, None);
             Some((b.clone(), ()))
         });
+    }
+
+    #[test]
+    fn affinity_prefers_session_and_falls_back_to_a_stable_key_digest() {
+        let key = KeyId::from_stored("key_1".to_owned());
+        let other = KeyId::from_stored("key_2".to_owned());
+        assert_eq!(affinity(Some("sess"), &key), "sess");
+        let fallback = affinity(None, &key);
+        assert_eq!(fallback, affinity(None, &key));
+        assert_ne!(fallback, affinity(None, &other));
+        assert!(fallback.starts_with("og-"));
+        assert_eq!(fallback.len(), 3 + 32);
+        assert!(!fallback.contains("key_1"));
     }
 
     #[test]

@@ -107,7 +107,7 @@ fn catalog(accounts: &[Account]) -> Catalog {
             Provider::Anthropic => &["claude-opus-5-5", "claude-sonnet-5-5"],
             Provider::OpenAi => &["gpt-6.1-sol"],
             Provider::Custom => &["qwen3:32b"],
-            Provider::Devin | Provider::Zai | Provider::Moonshot => &[],
+            Provider::Devin | Provider::Zai | Provider::Moonshot | Provider::Opencode => &[],
         };
         for model in models {
             let caps = Capabilities {
@@ -576,12 +576,16 @@ fn wizard_credential_step_masks_and_reveals() {
     assert!(harness.render().contains("sk-ant-secret"));
 }
 
+fn pick_other_endpoint(harness: &mut Harness) {
+    for _ in 0..6 {
+        harness.press(KeyCode::Down);
+    }
+}
+
 #[test]
 fn wizard_custom_endpoint_step() {
     let mut harness = wizard();
-    for _ in 0..5 {
-        harness.press(KeyCode::Down);
-    }
+    pick_other_endpoint(&mut harness);
     harness.press(KeyCode::Enter);
     harness.press(KeyCode::Enter);
     insta::assert_snapshot!(harness.render());
@@ -590,9 +594,7 @@ fn wizard_custom_endpoint_step() {
 #[test]
 fn wizard_rejects_a_bad_address_inline() {
     let mut harness = wizard();
-    for _ in 0..5 {
-        harness.press(KeyCode::Down);
-    }
+    pick_other_endpoint(&mut harness);
     harness
         .press(KeyCode::Enter)
         .type_text("localhost:11434")
@@ -605,9 +607,7 @@ fn wizard_rejects_a_bad_address_inline() {
 #[tokio::test]
 async fn wizard_back_keeps_every_value() {
     let mut harness = wizard();
-    for _ in 0..5 {
-        harness.press(KeyCode::Down);
-    }
+    pick_other_endpoint(&mut harness);
     harness.press(KeyCode::Enter);
     harness
         .type_text("http://localhost:11434")

@@ -3,12 +3,13 @@ use std::cmp::Ordering;
 use crate::account::{Account, State};
 use crate::provider::{Billing, Kind, Method, Provider, Scope, Usage, Window};
 
-pub(crate) const PROVIDERS: [Provider; 6] = [
+pub(crate) const PROVIDERS: [Provider; 7] = [
     Provider::Anthropic,
     Provider::OpenAi,
     Provider::Devin,
     Provider::Zai,
     Provider::Moonshot,
+    Provider::Opencode,
     Provider::Custom,
 ];
 
@@ -19,6 +20,7 @@ pub(crate) fn provider_title(provider: Provider) -> &'static str {
         Provider::Devin => "Devin",
         Provider::Zai => "Z.ai",
         Provider::Moonshot => "Moonshot",
+        Provider::Opencode => "OpenCode",
         Provider::Custom => "Custom",
     }
 }
@@ -33,13 +35,15 @@ pub(crate) fn kind_label(kind: Kind) -> &'static str {
         (Provider::Devin, Method::Token) => "Devin session token",
         (Provider::Zai, Method::Plan) => "GLM coding plan",
         (Provider::Moonshot, Method::Plan) => "Kimi coding plan",
+        (Provider::Opencode, Method::Plan) => "OpenCode Go",
         (Provider::Custom, _) => "Custom endpoint",
         (
             Provider::Anthropic
             | Provider::OpenAi
             | Provider::Devin
             | Provider::Zai
-            | Provider::Moonshot,
+            | Provider::Moonshot
+            | Provider::Opencode,
             Method::Oauth
             | Method::SetupToken
             | Method::Token
@@ -149,13 +153,15 @@ pub(crate) fn method_text(provider: Provider, method: Method) -> (&'static str, 
         ),
         (Provider::Zai, Method::Plan) => ("GLM Coding Plan", "subscription key"),
         (Provider::Moonshot, Method::Plan) => ("Kimi coding plan", "subscription key"),
+        (Provider::Opencode, Method::Plan) => ("OpenCode Go", "Console API key"),
         (Provider::Custom, _) => ("Custom endpoint", "any compatible API"),
         (
             Provider::Anthropic
             | Provider::OpenAi
             | Provider::Devin
             | Provider::Zai
-            | Provider::Moonshot,
+            | Provider::Moonshot
+            | Provider::Opencode,
             Method::Oauth
             | Method::SetupToken
             | Method::Token

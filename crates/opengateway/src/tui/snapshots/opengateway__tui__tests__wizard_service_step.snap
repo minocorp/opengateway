@@ -19,11 +19,11 @@ expression: wizard().render()
                        │   Devin              Cognition                                         │
                        │   GLM                Z.ai                                              │
                        │   Kimi               Moonshot                                          │
+                       │   OpenCode Go        OpenCode                                          │
                        │   Other endpoint     Ollama, LM Studio, vLLM, any compatible API       │
                        │                                                                        │
                        │                                                                        │
                        └────────────────────────────────────────────────────────────────────────┘
-                                                   │
                                                    │
                                                    │
                                                    │
