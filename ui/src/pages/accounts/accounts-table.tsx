@@ -4,7 +4,7 @@ import type { AccountSummary } from "@/api/types";
 import { AccountStatus } from "@/components/status";
 import { Table, TableFrame, Td, Th, Tr } from "@/components/ui/table";
 
-import { Remaining } from "./remaining";
+import { UsageBars } from "./usage-bars";
 
 export function AccountsTable({ rows, selected, onOpen }: { rows: AccountSummary[]; selected?: string; onOpen: (id: string) => void }) {
   return (
@@ -16,7 +16,7 @@ export function AccountsTable({ rows, selected, onOpen }: { rows: AccountSummary
             <Th className="w-[11%]">Provider</Th>
             <Th className="w-[13%]">Type</Th>
             <Th className="w-[12%]">Status</Th>
-            <Th className="w-[31%]">Remaining</Th>
+            <Th className="w-[31%]">Usage</Th>
             <Th align="right" className="w-[8%]">Models</Th>
             <Th className="w-[6%]">
               <span className="sr-only">Open</span>
@@ -42,7 +42,7 @@ export function AccountsTable({ rows, selected, onOpen }: { rows: AccountSummary
                 <AccountStatus state={account.state} />
               </Td>
               <Td className="py-2">
-                <Remaining windows={account.windows} stale={account.state.can_sign_in} />
+                <UsageBars windows={account.windows} stale={account.state.can_sign_in} />
               </Td>
               <Td align="right" className="text-subtle-foreground">
                 {account.models_count}
@@ -73,7 +73,7 @@ export function AccountsList({ rows, onOpen }: { rows: AccountSummary[]; onOpen:
             </span>
             {!account.state.can_sign_in && account.windows.some((window) => window.used !== null || window.passed) ? (
               <span className="mt-1 block w-full">
-                <Remaining windows={account.windows} stale={account.state.can_sign_in} />
+                <UsageBars windows={account.windows} stale={account.state.can_sign_in} />
               </span>
             ) : null}
           </button>

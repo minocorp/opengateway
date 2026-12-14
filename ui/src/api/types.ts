@@ -15,7 +15,7 @@ export interface ActionResult {
 export interface QuotaLine {
   key: string;
   label: string;
-  left: number | null;
+  used: number | null;
   reset_at: number | null;
   points: [number, number | null][];
 }
