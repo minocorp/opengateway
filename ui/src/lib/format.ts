@@ -1,131 +1,109 @@
+const DAY = 86_400;
+
+export function count(value: number): string {
+  return Math.round(value).toLocaleString("en-US");
+}
+
 export function compact(value: number): string {
   const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  const units: [number, string][] = [
+    [1e9, "B"],
+    [1e6, "M"],
+    [1e3, "k"],
+  ];
+  for (const [size, unit] of units) {
+    if (abs >= size) {
+      const scaled = value / size;
+      return `${scaled >= 100 ? Math.round(scaled) : scaled.toFixed(1)}${unit}`;
+    }
+  }
   return String(Math.round(value));
 }
 
-export function count(value: number): string {
-  return Math.round(value).toLocaleString();
+export function percent(ratio: number | null | undefined, digits = 0): string {
+  if (ratio === null || ratio === undefined) return "—";
+  return `${(Math.max(0, Math.min(1, ratio)) * 100).toFixed(digits)}%`;
 }
 
-export function percent(ratio: number): string {
-  const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
-  return `${pct}%`;
-}
-
-export function duration(ms: number | null | undefined): string {
+export function seconds(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "—";
-  if (ms <= 0) return "0ms";
   if (ms < 1000) return `${Math.round(ms)}ms`;
-  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
-  if (ms < 60_000) return `${Math.round(ms / 1000)}s`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(2)}s`;
   const m = Math.floor(ms / 60_000);
-  const s = Math.floor((ms % 60_000) / 1000);
-  return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${m}m ${String(Math.floor((ms % 60_000) / 1000)).padStart(2, "0")}s`;
 }
 
-export function remaining(secs: number): string {
-  if (secs <= 0) return "now";
-  if (secs < 60) return `${Math.round(secs)}s`;
+export function axisSeconds(ms: number): string {
+  if (ms === 0) return "0";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${Number((ms / 1000).toFixed(1))}s`;
+}
+
+export function span(secs: number): string {
+  if (secs < 60) return `${Math.max(0, Math.round(secs))}s`;
   const m = Math.floor(secs / 60);
   if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);
-  const remM = m % 60;
-  if (h < 24) return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+  if (h < 24) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
   const d = Math.floor(h / 24);
-  const remH = h % 24;
-  return remH > 0 ? `${d}d ${remH}h` : `${d}d`;
+  return h % 24 ? `${d}d ${h % 24}h` : `${d}d`;
 }
 
-export function ago(ts: number, nowSec: number): string {
-  const diff = Math.max(0, nowSec - ts);
-  if (diff < 5) return "just now";
-  if (diff < 60) return `${diff}s ago`;
-  const m = Math.floor(diff / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  return `${d}d ago`;
+export function ago(ts: number, now: number): string {
+  const diff = Math.max(0, now - ts);
+  if (diff < 60) return "Just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < DAY) return `${Math.floor(diff / 3600)}h ago`;
+  if (diff < 2 * DAY) return "Yesterday";
+  return `${Math.floor(diff / DAY)}d ago`;
 }
 
-export function clockTime(ts: number): string {
-  const d = new Date(ts * 1000);
-  return d.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
+const clockFormat = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const secondsFormat = new Intl.DateTimeFormat("en-GB", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+const dayFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const weekdayFormat = new Intl.DateTimeFormat("en-US", { weekday: "short" });
+
+export function clock(ts: number): string {
+  return clockFormat.format(ts * 1000);
 }
 
-export function shortTime(ts: number): string {
-  const d = new Date(ts * 1000);
-  return d.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+export function clockSeconds(ts: number): string {
+  return secondsFormat.format(ts * 1000);
 }
 
-export function shortDate(ts: number): string {
-  const d = new Date(ts * 1000);
-  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+export function day(ts: number): string {
+  return dayFormat.format(ts * 1000);
 }
 
-export function shortDateTime(ts: number): string {
-  const d = new Date(ts * 1000);
-  return d.toLocaleString([], {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+export function dayClock(ts: number): string {
+  return `${day(ts)}, ${clock(ts)}`;
 }
 
-export function logTime(ts: number, nowSec: number): string {
-  const d = new Date(ts * 1000);
-  const n = new Date(nowSec * 1000);
-  if (
-    d.getFullYear() === n.getFullYear() &&
-    d.getMonth() === n.getMonth() &&
-    d.getDate() === n.getDate()
-  ) {
-    return clockTime(ts);
-  }
-  return shortDateTime(ts);
+export function dateTime(ts: number): string {
+  return `${day(ts)}, ${clockSeconds(ts)}`;
 }
 
-export function resetText(resetAt: number | null, passed: boolean, nowSec: number): string {
-  if (!resetAt) return "";
-  if (passed || resetAt <= nowSec) return "passed";
-  return `in ${remaining(resetAt - nowSec)}`;
+export function logTime(ts: number, now: number): string {
+  const sameDay = new Date(ts * 1000).toDateString() === new Date(now * 1000).toDateString();
+  return sameDay ? clockSeconds(ts) : `${day(ts)} ${clock(ts)}`;
 }
 
-export async function copyText(text: string): Promise<boolean> {
-  if (navigator.clipboard && window.isSecureContext) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  const area = document.createElement("textarea");
-  area.value = text;
-  area.style.position = "fixed";
-  area.style.opacity = "0";
-  document.body.appendChild(area);
-  area.select();
-  let ok = false;
-  try {
-    ok = document.execCommand("copy");
-  } catch {
-    ok = false;
-  }
-  document.body.removeChild(area);
-  return ok;
+export function resetTime(ts: number, now: number): string {
+  const ahead = ts - now;
+  if (ahead < DAY && new Date(ts * 1000).getDate() === new Date(now * 1000).getDate()) return clock(ts);
+  if (ahead < 7 * DAY) return `${weekdayFormat.format(ts * 1000)} ${clock(ts)}`;
+  return day(ts);
+}
+
+export function axisTime(ts: number, rangeSecs: number): string {
+  return rangeSecs <= DAY ? clock(ts) : day(ts);
+}
+
+export function tokens(value: number | null | undefined): string {
+  return value === null || value === undefined ? "—" : compact(value);
 }
