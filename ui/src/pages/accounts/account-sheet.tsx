@@ -220,7 +220,7 @@ function Quota({ detail, range, onRange }: { detail: AccountDetailBody; range: P
   const colors = windowColors(detail.quota.length);
   const from = detail.now - PERIOD_SECS[range];
   return (
-    <Block title="Remaining" actions={<PeriodTabs value={range} onChange={onRange} className="[&>button]:h-8 md:[&>button]:h-[26px]" />}>
+    <Block title="Usage" actions={<PeriodTabs value={range} onChange={onRange} className="[&>button]:h-8 md:[&>button]:h-[26px]" />}>
       <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${Math.max(2, detail.quota.length)}, minmax(0, 1fr))` }}>
         {detail.quota.map((line, index) => (
           <div key={line.key} className="flex min-w-0 flex-col gap-[3px]">
@@ -228,7 +228,7 @@ function Quota({ detail, range, onRange }: { detail: AccountDetailBody; range: P
               <span className="size-2 shrink-0 rounded-full" style={{ background: colors[index] }} />
               <span className="truncate">{line.label}</span>
             </span>
-            <span className="text-2xl leading-[1.15] font-semibold tracking-[-0.02em]">{percent(line.left)}</span>
+            <span className="text-2xl leading-[1.15] font-semibold tracking-[-0.02em]">{percent(line.used)}</span>
             <span className="h-4 font-mono text-[11px] text-muted-foreground">{line.reset_at ? resetTime(line.reset_at, detail.now) : ""}</span>
           </div>
         ))}

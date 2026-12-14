@@ -12,7 +12,7 @@ const POINTS: i64 = 192;
 pub(super) struct Line {
     pub(super) key: String,
     pub(super) label: String,
-    pub(super) left: Option<f64>,
+    pub(super) used: Option<f64>,
     pub(super) reset_at: Option<i64>,
     pub(super) points: Vec<(i64, Option<f64>)>,
 }
@@ -66,48 +66,47 @@ fn line(accounts: &[&Account], history: &[Sample], label: &str, from: i64, now: 
         .map(|at| {
             (
                 at,
-                average(tracks.iter().filter_map(|track| left_at(track, at))),
+                average(tracks.iter().filter_map(|track| used_at(track, at))),
             )
         })
         .collect();
-    let (left, reset_at) = current(accounts, label, now);
-    points.push((now, left));
+    let (used, reset_at) = current(accounts, label, now);
+    points.push((now, used));
     Line {
         key: label.to_owned(),
         label: window_label(label),
-        left,
+        used,
         reset_at,
         points,
     }
 }
 
-fn left_at(track: &[&Sample], at: i64) -> Option<f64> {
+fn used_at(track: &[&Sample], at: i64) -> Option<f64> {
     let sample = track.iter().rev().find(|sample| sample.at <= at)?;
     if sample.reset_at.is_some_and(|reset| reset <= at) {
-        return Some(1.0);
+        return Some(0.0);
     }
-    Some((1.0 - sample.used).clamp(0.0, 1.0))
+    Some(sample.used.clamp(0.0, 1.0))
 }
 
 fn current(accounts: &[&Account], label: &str, now: i64) -> (Option<f64>, Option<i64>) {
     let mut reset_at: Option<i64> = None;
-    let lefts = accounts.iter().filter_map(|account| {
+    let values = accounts.iter().filter_map(|account| {
         let window = account
             .usage
             .iter()
             .flat_map(|usage| &usage.windows)
             .find(|window| window.label == label)?;
         match window.reset_at {
-            Some(at) if at <= now => Some(1.0),
+            Some(at) if at <= now => Some(0.0),
             Some(at) => {
                 reset_at = Some(reset_at.map_or(at, |next| next.min(at)));
-                Some((1.0 - window.used).clamp(0.0, 1.0))
+                Some(window.used.clamp(0.0, 1.0))
             }
-            None => Some((1.0 - window.used).clamp(0.0, 1.0)),
+            None => Some(window.used.clamp(0.0, 1.0)),
         }
     });
-    let left = average(lefts);
-    (left, reset_at)
+    (average(values), reset_at)
 }
 
 fn average(values: impl Iterator<Item = f64>) -> Option<f64> {
@@ -131,13 +130,13 @@ mod tests {
     }
 
     #[test]
-    fn left_follows_the_last_reading_and_refills_after_reset() {
-        let items = [sample(10, 0.4, Some(50)), sample(80, 0.9, None)];
+    fn used_follows_the_last_reading_and_drops_after_reset() {
+        let items = [sample(10, 0.4, Some(50)), sample(80, 1.3, None)];
         let track: Vec<&Sample> = items.iter().collect();
-        assert_eq!(left_at(&track, 5), None);
-        assert_eq!(left_at(&track, 20), Some(0.6));
-        assert_eq!(left_at(&track, 60), Some(1.0));
-        assert!(left_at(&track, 90).is_some_and(|left| (left - 0.1).abs() < 1e-9));
+        assert_eq!(used_at(&track, 5), None);
+        assert_eq!(used_at(&track, 20), Some(0.4));
+        assert_eq!(used_at(&track, 60), Some(0.0));
+        assert_eq!(used_at(&track, 90), Some(1.0));
     }
 
     #[test]
