@@ -82,11 +82,7 @@ fn read_point(row: &Row<'_>) -> rusqlite::Result<Point> {
 
 impl Store {
     pub(crate) fn log_points(&self, since: i64) -> Result<Vec<Point>> {
-        self.points("l.ts >= ?1", since)
-    }
-
-    pub(crate) fn limit_points(&self, since: i64) -> Result<Vec<Point>> {
-        self.points("l.ts >= ?1 AND l.reason = 'limit'", since)
+        self.points(since)
     }
 
     pub(crate) fn log_points_for_account(
@@ -102,9 +98,9 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn points(&self, filter: &str, since: i64) -> Result<Vec<Point>> {
+    fn points(&self, since: i64) -> Result<Vec<Point>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {POINT_SELECT} {LOG_FROM} WHERE {filter} ORDER BY l.id"
+            "SELECT {POINT_SELECT} {LOG_FROM} WHERE l.ts >= ?1 ORDER BY l.id"
         ))?;
         let rows = stmt.query_map([since], read_point)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
