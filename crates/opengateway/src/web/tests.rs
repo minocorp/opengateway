@@ -224,7 +224,7 @@ async fn cross_origin_mutations_are_refused() {
 }
 
 #[tokio::test]
-async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
+async fn overview_traffic_logs_models_and_accounts_return_json() {
     let home = temp_home();
     let (account_id, _) = seed(&home);
     let router = app(&home);
@@ -233,30 +233,26 @@ async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
     let (status, _, body) = send(
         &router,
         Method::GET,
-        "/admin/api/overview",
+        "/admin/api/overview?range=24h",
         Some(&cookie),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let ov: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(ov["accounts_total"], 1);
-    assert_eq!(ov["accounts_ready"], 1);
-    assert_eq!(ov["summary"]["requests_24h"], 1);
-
-    let (status, _, body) = send(
-        &router,
-        Method::GET,
-        "/admin/api/quota?provider=anthropic&window=5h&range=2d",
-        Some(&cookie),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let quota: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(quota["selected_provider"], "anthropic");
-    assert_eq!(quota["accounts"].as_array().unwrap().len(), 1);
-    assert_eq!(quota["accounts"][0]["id"], account_id.as_str());
+    assert_eq!(ov["range"], "24h");
+    assert_eq!(ov["accounts"], 1);
+    assert_eq!(ov["usage"]["current"]["requests"], 1);
+    assert_eq!(ov["usage"]["previous"]["requests"], 0);
+    assert_eq!(ov["usage"]["models"][0]["model"], "claude-opus-4-6");
+    assert_eq!(ov["capacity"][0]["provider"], "anthropic");
+    let windows = ov["capacity"][0]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0]["key"], "5h");
+    let left = windows[0]["left"].as_f64().unwrap();
+    assert!((left - 0.58).abs() < 1e-9);
+    let points = windows[0]["points"].as_array().unwrap();
+    assert!((points.last().unwrap()[1].as_f64().unwrap() - 0.58).abs() < 1e-9);
 
     let (status, _, body) = send(
         &router,
@@ -320,6 +316,7 @@ async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
     assert_eq!(status, StatusCode::OK);
     let models: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(models["rows"][0]["next_auto"]["target"], "claude-max-1");
+    assert_eq!(models["rows"][0]["providers"][0], "Anthropic");
     assert_eq!(
         models["rows"][0]["next_auto"]["target_id"],
         account_id.as_str()
@@ -328,12 +325,15 @@ async fn overview_quota_traffic_logs_models_and_accounts_return_json() {
     let (status, _, body) = send(
         &router,
         Method::GET,
-        &format!("/admin/api/accounts/{account_id}"),
+        &format!("/admin/api/accounts/{account_id}?range=7d"),
         Some(&cookie),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["quota"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["quota"][1]["key"], "7d");
     assert!(!body.contains("secret-access"));
     assert!(!body.contains("secret-refresh"));
 }
@@ -674,7 +674,7 @@ async fn account_unblock_clears_untimed_limit() {
 }
 
 #[tokio::test]
-async fn quota_and_overview_surface_unread_devin_and_refresh_updates_db() {
+async fn quota_refresh_fills_overview_capacity() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -733,30 +733,7 @@ async fn quota_and_overview_surface_unread_devin_and_refresh_updates_db() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let overview: Value = serde_json::from_str(&body).unwrap();
-    let devin_pool = overview["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["provider"] == "devin")
-        .unwrap();
-    assert_eq!(devin_pool["quota_accounts"], 1);
-    assert_eq!(devin_pool["quota_unread"], 1);
-    assert_eq!(devin_pool["subs_count"], 1);
-
-    let (status, _, body) = send(
-        &router,
-        Method::GET,
-        "/admin/api/quota?provider=devin",
-        Some(&cookie),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let quota: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(quota["selected_provider"], "devin");
-    assert_eq!(quota["can_refresh"], true);
-    assert_eq!(quota["accounts"].as_array().unwrap().len(), 1);
-    assert_eq!(quota["accounts"][0]["quota_source"], "api");
+    assert_eq!(overview["capacity"], json!([]));
 
     let (status, _, body) = send(
         &router,
@@ -775,12 +752,14 @@ async fn quota_and_overview_surface_unread_devin_and_refresh_updates_db() {
     let (status, _, body) = send(
         &router,
         Method::GET,
-        "/admin/api/quota?provider=devin",
+        "/admin/api/overview",
         Some(&cookie),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let after: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(after["accounts"][0]["windows"].as_array().unwrap().len(), 3);
+    assert_eq!(after["capacity"][0]["provider"], "devin");
+    assert_eq!(after["capacity"][0]["accounts"], 1);
+    assert_eq!(after["capacity"][0]["windows"].as_array().unwrap().len(), 3);
 }
