@@ -109,7 +109,10 @@ loginctl enable-linger       # keep it running after you log out
 | | `key` | API key | pay as you go |
 | `moonshot` | `plan` | Kimi Code key | subscription |
 | | `key` | Open Platform key | pay as you go |
+| `opencode` | `plan` | OpenCode Go key (Console personal or service account key) | subscription |
 | `custom` | | any Messages, Responses or Chat endpoint | subscription |
+
+`opencode plan` accepts every client API (Messages, Responses, Chat) and relays it as is; OpenCode Console translates for models that speak another API. OpenGateway sends `x-opencode-session` with the client's session id, which Go requires. Leave **Use balance** off on the Go page for keys you add here: with it on, Go bills your balance past a limit instead of refusing, so OpenGateway never sees the limit and does not move to the next account.
 
 `--method` is optional on a terminal; OpenGateway lists the choices. Keys and tokens are read from a hidden prompt or stdin, never from arguments.
 

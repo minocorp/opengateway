@@ -9,8 +9,8 @@ use super::oauth;
 use super::usage;
 use super::{
     ANTHROPIC_BETA, CHATGPT_ACCOUNT_ID, CLAUDE_CLI_USER_AGENT, CODEX_ORIGINATOR, CODEX_USER_AGENT,
-    KIMI_CODE_USER_AGENT, Kind, Method, OAUTH_BETA, ORIGINATOR, Provider, ProviderError, Usage,
-    Window,
+    KIMI_CODE_USER_AGENT, Kind, Method, OAUTH_BETA, OPENGATEWAY_USER_AGENT, ORIGINATOR, Provider,
+    ProviderError, Usage, Window,
 };
 use crate::account::{Account, Secret};
 
@@ -19,6 +19,10 @@ const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const PLAN_USAGE_URL: &str = "https://api.kimi.ai/coding/v1/usages";
 const ZAI_USAGE_URL: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
 const BALANCE_URL: &str = "https://api.moonshot.ai/v1/users/me/balance";
+// https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/go.mdx
+const OPENCODE_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
+const OPENCODE_METERS: [(&str, &str); 3] =
+    [("rolling", "5h"), ("weekly", "7d"), ("monthly", "1mo")];
 const SUMMARY_LABEL: &str = "7d";
 const MILLIS_THRESHOLD: i64 = 10_000_000_000;
 
@@ -56,6 +60,9 @@ pub(crate) async fn query_usage(
         (Provider::Zai, Method::Plan) => {
             Some(fetch_zai_usage(http, ZAI_USAGE_URL, account.secret.bearer()).await)
         }
+        (Provider::Opencode, Method::Plan) => {
+            Some(fetch_opencode_usage(http, OPENCODE_USAGE_URL, account.secret.bearer()).await)
+        }
         (Provider::Devin, Method::Oauth | Method::Token) => {
             let Secret::Devin { api_key, .. } = &account.secret else {
                 return Some(Err(ProviderError::Invalid(
@@ -73,6 +80,7 @@ pub(crate) async fn query_usage(
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Opencode
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken
@@ -100,6 +108,7 @@ pub(crate) async fn query_balance(
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Opencode
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken
@@ -168,6 +177,17 @@ async fn fetch_zai_usage(
 ) -> Result<Usage, ProviderError> {
     let text = oauth::get_text(http, url, bearer_headers(key)?).await?;
     parse_zai_usage(&text)
+}
+
+async fn fetch_opencode_usage(
+    http: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<Usage, ProviderError> {
+    let mut headers = bearer_headers(key)?;
+    headers.insert(USER_AGENT, HeaderValue::from_static(OPENGATEWAY_USER_AGENT));
+    let text = oauth::get_text(http, url, headers).await?;
+    parse_opencode_usage(&text)
 }
 
 async fn fetch_balance(
@@ -635,6 +655,45 @@ fn window_label(window: &Duration) -> Option<String> {
     })
 }
 
+#[derive(Deserialize)]
+struct OpencodeUsagePayload {
+    usage: BTreeMap<String, OpencodeMeter>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpencodeMeter {
+    status: Option<String>,
+    percent: Option<f64>,
+    resets_at: Option<String>,
+}
+
+fn parse_opencode_usage(body: &str) -> Result<Usage, ProviderError> {
+    let payload: OpencodeUsagePayload = serde_json::from_str(body)?;
+    let windows: Vec<Window> = OPENCODE_METERS
+        .iter()
+        .filter_map(|(meter, label)| {
+            let meter = payload.usage.get(*meter)?;
+            let used = if meter.status.as_deref() == Some("rate-limited") {
+                1.0
+            } else {
+                (meter.percent.filter(|v| v.is_finite())? / 100.0).clamp(0.0, 1.0)
+            };
+            Some(Window {
+                label: (*label).to_owned(),
+                used,
+                reset_at: meter.resets_at.as_deref().and_then(parse_rfc3339),
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        return Err(ProviderError::Invalid(
+            "opencode usage response contained no limits".to_owned(),
+        ));
+    }
+    Ok(Usage { windows })
+}
+
 pub(super) fn parse_rfc3339(text: &str) -> Option<i64> {
     let (date, time) = text.split_once(['T', 't', ' '])?;
     let mut date = date.split('-');
@@ -848,6 +907,53 @@ mod tests {
         let lower = requests[0].to_lowercase();
         assert!(lower.contains("authorization: bearer sk-test"));
         assert!(lower.contains("user-agent: claude-code/1.0"));
+    }
+
+    #[test]
+    fn parses_opencode_go_meters() {
+        let body = r#"{
+          "usage": {
+            "rolling": { "status": "ok", "percent": 30, "resetsAt": "2026-11-21T15:00:00.000Z" },
+            "weekly": { "status": "rate-limited", "percent": 99, "resetsAt": "2026-11-23T00:00:00.000Z" },
+            "monthly": { "status": "ok", "percent": 50, "resetsAt": "2026-12-01T00:00:00.000Z" }
+          }
+        }"#;
+        let usage = parse_opencode_usage(body).unwrap();
+        let windows: Vec<_> = usage
+            .windows
+            .iter()
+            .map(|w| (w.label.as_str(), w.used, w.reset_at))
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                ("5h", 0.3, Some(1_795_273_200)),
+                ("7d", 1.0, Some(1_795_392_000)),
+                ("1mo", 0.5, Some(1_796_083_200)),
+            ]
+        );
+        assert!(parse_opencode_usage(r#"{"usage":{}}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn opencode_usage_request_sends_bearer_key_and_gateway_user_agent() {
+        let server = FakeServer::start(vec![Reply {
+            status: 200,
+            body: r#"{"usage":{"rolling":{"status":"ok","percent":0}}}"#.to_owned(),
+        }])
+        .await;
+        let usage = fetch_opencode_usage(
+            &reqwest::Client::new(),
+            &format!("{}/v1/usage", server.base_url),
+            "sk-test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage.windows.len(), 1);
+        let requests = server.requests().await;
+        let lower = requests[0].to_lowercase();
+        assert!(lower.contains("authorization: bearer sk-test"));
+        assert!(lower.contains("user-agent: opengateway/"));
     }
 
     #[test]

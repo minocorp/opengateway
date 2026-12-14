@@ -31,6 +31,7 @@ pub(crate) enum Provider {
     Devin,
     Zai,
     Moonshot,
+    Opencode,
     Custom,
 }
 
@@ -100,12 +101,13 @@ pub(crate) enum KindError {
 }
 
 impl Provider {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Devin,
         Self::Zai,
         Self::Moonshot,
+        Self::Opencode,
         Self::Custom,
     ];
 
@@ -116,6 +118,7 @@ impl Provider {
             Self::Devin => "devin",
             Self::Zai => "zai",
             Self::Moonshot => "moonshot",
+            Self::Opencode => "opencode",
             Self::Custom => "custom",
         }
     }
@@ -126,6 +129,7 @@ impl Provider {
             Self::OpenAi => &[Method::Siwc, Method::Codex, Method::Key],
             Self::Devin => &[Method::Oauth, Method::Token],
             Self::Zai | Self::Moonshot => &[Method::Plan, Method::Key],
+            Self::Opencode => &[Method::Plan],
             Self::Custom => &[Method::Custom],
         }
     }
@@ -226,13 +230,16 @@ impl Kind {
             }
             (Provider::Anthropic, Method::SetupToken) => QuotaSource::Passive,
             (Provider::Devin, Method::Oauth | Method::Token)
-            | (Provider::Moonshot | Provider::Zai, Method::Plan) => QuotaSource::Active,
+            | (Provider::Moonshot | Provider::Zai | Provider::Opencode, Method::Plan) => {
+                QuotaSource::Active
+            }
             (
                 Provider::Anthropic
                 | Provider::OpenAi
                 | Provider::Devin
                 | Provider::Zai
                 | Provider::Moonshot
+                | Provider::Opencode
                 | Provider::Custom,
                 Method::Oauth
                 | Method::SetupToken
@@ -256,7 +263,9 @@ impl Kind {
             (Provider::Anthropic, _) => &[Api::Messages],
             (Provider::OpenAi, Method::Key) => &[Api::Responses, Api::Chat],
             (Provider::OpenAi, _) => &[Api::Responses],
-            (Provider::Zai, Method::Plan) => &[Api::Messages, Api::Responses, Api::Chat],
+            (Provider::Zai, Method::Plan) | (Provider::Opencode, _) => {
+                &[Api::Messages, Api::Responses, Api::Chat]
+            }
             (Provider::Zai, _) => &[Api::Chat],
             (Provider::Moonshot, _) => &[Api::Messages, Api::Chat],
             (Provider::Devin | Provider::Custom, _) => &[],
@@ -272,6 +281,7 @@ impl Kind {
             (Provider::Zai, _) => "https://api.z.ai/api",
             (Provider::Moonshot, Method::Plan) => "https://api.kimi.ai/coding",
             (Provider::Moonshot, _) => "https://api.moonshot.ai",
+            (Provider::Opencode, _) => OPENCODE_GO_URL,
             (Provider::Custom, _) => "",
         }
     }
@@ -280,11 +290,15 @@ impl Kind {
         match (self.provider, self.method, api) {
             (Provider::OpenAi, _, Api::Responses) => "/responses",
             (Provider::OpenAi, _, Api::Chat) => "/chat/completions",
+            // OpenCode Go: https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/harnesses/index.mdx
             (Provider::Zai, Method::Plan, Api::Messages)
-            | (Provider::Moonshot, Method::Key, Api::Messages) => "/anthropic/v1/messages",
+            | (Provider::Moonshot, Method::Key, Api::Messages)
+            | (Provider::Opencode, _, Api::Messages) => "/anthropic/v1/messages",
             (Provider::Zai, Method::Plan, Api::Chat) => "/coding/paas/v4/chat/completions",
             (Provider::Zai, _, Api::Responses) => "/v1/responses",
             (Provider::Zai, _, Api::Chat) => "/paas/v4/chat/completions",
+            (Provider::Opencode, _, Api::Responses) => "/openai/v1/responses",
+            (Provider::Opencode, _, Api::Chat) => "/openai/v1/chat/completions",
             (_, _, api) => api.path(),
         }
     }
@@ -294,7 +308,7 @@ impl Kind {
             (Provider::Anthropic, _) => Some("/v1/models?limit=1000"),
             (Provider::OpenAi, _) => Some("/models"),
             (Provider::Devin, _) => Some(devin::CLI_MODEL_CONFIGS_PATH),
-            (Provider::Moonshot | Provider::Custom, _) => Some("/v1/models"),
+            (Provider::Moonshot | Provider::Opencode | Provider::Custom, _) => Some("/v1/models"),
             (Provider::Zai, _) => None,
         }
     }
@@ -321,7 +335,14 @@ impl Kind {
             }
             (Provider::Devin, _) => {}
             (Provider::Custom, _) if secret.is_empty() => {}
-            (Provider::OpenAi | Provider::Zai | Provider::Moonshot | Provider::Custom, _) => {
+            (
+                Provider::OpenAi
+                | Provider::Zai
+                | Provider::Moonshot
+                | Provider::Opencode
+                | Provider::Custom,
+                _,
+            ) => {
                 insert(headers, AUTHORIZATION, &format!("Bearer {secret}"));
             }
         }
@@ -342,13 +363,14 @@ impl Kind {
                 | Provider::OpenAi
                 | Provider::Zai
                 | Provider::Moonshot
+                | Provider::Opencode
                 | Provider::Custom,
                 _,
             ) => IdentityPolicy::PassThrough,
         }
     }
 
-    pub(crate) fn apply_request_headers(self, api: Api, headers: &mut HeaderMap) {
+    pub(crate) fn apply_request_headers(self, api: Api, affinity: &str, headers: &mut HeaderMap) {
         self.sanitize_headers(api, headers);
         match (self.provider, self.method) {
             (Provider::Anthropic, Method::Oauth | Method::SetupToken) if api == Api::Messages => {
@@ -378,6 +400,17 @@ impl Kind {
                     insert(headers, USER_AGENT, KIMI_CODE_USER_AGENT);
                 }
             }
+            // Go refuses coding-model requests without a stable per-conversation session id and
+            // asks clients to name themselves in User-Agent.
+            // https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/go.mdx
+            (Provider::Opencode, _) => {
+                if !headers.contains_key(X_OPENCODE_SESSION) {
+                    insert(headers, X_OPENCODE_SESSION, affinity);
+                }
+                if !headers.contains_key(USER_AGENT) {
+                    insert(headers, USER_AGENT, OPENGATEWAY_USER_AGENT);
+                }
+            }
             (
                 Provider::Anthropic
                 | Provider::OpenAi
@@ -390,8 +423,25 @@ impl Kind {
         }
     }
 
+    // OpenCode Console serves each API natively to the clients it validates (Claude Code, Codex)
+    // and reads their own session headers, so their vendor headers are forwarded as sent.
+    // https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/harnesses/index.mdx
+    fn forwards_client_headers(self) -> bool {
+        match self.provider {
+            Provider::Opencode => true,
+            Provider::Anthropic
+            | Provider::OpenAi
+            | Provider::Devin
+            | Provider::Zai
+            | Provider::Moonshot
+            | Provider::Custom => false,
+        }
+    }
+
     fn sanitize_headers(self, api: Api, headers: &mut HeaderMap) {
-        let drop_anthropic = api == Api::Messages && self.provider != Provider::Anthropic;
+        let native = self.forwards_client_headers();
+        let drop_anthropic =
+            api == Api::Messages && self.provider != Provider::Anthropic && !native;
         let drop_openai = api == Api::Responses && self.provider != Provider::OpenAi;
         if !drop_anthropic && !drop_openai {
             return;
@@ -407,8 +457,7 @@ impl Kind {
                         || lower.starts_with("x-claude-code-")))
                     || (drop_openai
                         && (lower == "chatgpt-account-id"
-                            || lower == "openai-beta"
-                            || lower == "originator"))
+                            || (!native && (lower == "openai-beta" || lower == "originator"))))
             })
             .cloned()
             .collect();
@@ -425,6 +474,9 @@ pub(super) const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 const CODEX_OPENAI_BETA: &str = "responses=experimental";
 pub(super) const CODEX_USER_AGENT: &str = "codex_cli_rs/0.0.0";
 pub(super) const KIMI_CODE_USER_AGENT: &str = "claude-code/1.0";
+pub(super) const OPENGATEWAY_USER_AGENT: &str = concat!("opengateway/", env!("CARGO_PKG_VERSION"));
+pub(super) const OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go";
+const X_OPENCODE_SESSION: HeaderName = HeaderName::from_static("x-opencode-session");
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const X_APP: HeaderName = HeaderName::from_static("x-app");
 pub(super) const ORIGINATOR: HeaderName = HeaderName::from_static("originator");
@@ -539,26 +591,94 @@ mod tests {
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
 
         let mut anthropic_headers = headers.clone();
-        kind(Provider::Anthropic, Method::Key)
-            .apply_request_headers(Api::Messages, &mut anthropic_headers);
+        kind(Provider::Anthropic, Method::Key).apply_request_headers(
+            Api::Messages,
+            "s",
+            &mut anthropic_headers,
+        );
         assert!(anthropic_headers.contains_key(ANTHROPIC_BETA));
         assert!(anthropic_headers.contains_key("x-stainless-lang"));
 
         let mut oauth_headers = HeaderMap::new();
-        kind(Provider::Anthropic, Method::Oauth)
-            .apply_request_headers(Api::Messages, &mut oauth_headers);
+        kind(Provider::Anthropic, Method::Oauth).apply_request_headers(
+            Api::Messages,
+            "s",
+            &mut oauth_headers,
+        );
         assert_eq!(oauth_headers[&ANTHROPIC_BETA], CLAUDE_CODE_BETA);
 
         let mut kimi_headers = HeaderMap::new();
-        kind(Provider::Moonshot, Method::Plan)
-            .apply_request_headers(Api::Messages, &mut kimi_headers);
+        kind(Provider::Moonshot, Method::Plan).apply_request_headers(
+            Api::Messages,
+            "s",
+            &mut kimi_headers,
+        );
         assert_eq!(kimi_headers[USER_AGENT], KIMI_CODE_USER_AGENT);
 
-        kind(Provider::Zai, Method::Plan).apply_request_headers(Api::Messages, &mut headers);
+        kind(Provider::Zai, Method::Plan).apply_request_headers(Api::Messages, "s", &mut headers);
         assert!(!headers.contains_key(ANTHROPIC_BETA));
         assert!(!headers.contains_key("x-stainless-lang"));
         assert!(!headers.contains_key("x-claude-code-session-id"));
         assert!(headers.contains_key("anthropic-version"));
+    }
+
+    #[test]
+    fn opencode_go_serves_every_api_under_the_go_base() {
+        let go = kind(Provider::Opencode, Method::Plan);
+        assert_eq!(go.apis(), [Api::Messages, Api::Responses, Api::Chat]);
+        assert_eq!(go.base_url(), "https://opencode.ai/inference/go");
+        assert_eq!(go.path(Api::Messages), "/anthropic/v1/messages");
+        assert_eq!(go.path(Api::Responses), "/openai/v1/responses");
+        assert_eq!(go.path(Api::Chat), "/openai/v1/chat/completions");
+        assert_eq!(go.models_path(), Some("/v1/models"));
+        assert_eq!(go.billing(), Billing::Sub);
+        assert!(!go.refreshes());
+        assert!(Kind::new(Provider::Opencode, Method::Key).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(X_API_KEY, HeaderValue::from_static("client-key"));
+        go.apply_auth("sk-go", None, &mut headers);
+        assert_eq!(headers[AUTHORIZATION], "Bearer sk-go");
+        assert!(headers.get(X_API_KEY).is_none());
+    }
+
+    #[test]
+    fn opencode_go_adds_session_and_user_agent_without_overriding_the_client() {
+        let go = kind(Provider::Opencode, Method::Plan);
+        let mut bare = HeaderMap::new();
+        go.apply_request_headers(Api::Chat, "og-abc", &mut bare);
+        assert_eq!(bare[X_OPENCODE_SESSION], "og-abc");
+        assert_eq!(bare[USER_AGENT], OPENGATEWAY_USER_AGENT);
+
+        let mut client = HeaderMap::new();
+        client.insert(X_OPENCODE_SESSION, HeaderValue::from_static("ses_client"));
+        client.insert(USER_AGENT, HeaderValue::from_static("claude-cli/2.1.341"));
+        go.apply_request_headers(Api::Messages, "og-abc", &mut client);
+        assert_eq!(client[X_OPENCODE_SESSION], "ses_client");
+        assert_eq!(client[USER_AGENT], "claude-cli/2.1.341");
+    }
+
+    #[test]
+    fn opencode_go_keeps_native_client_headers_but_not_chatgpt_account() {
+        let go = kind(Provider::Opencode, Method::Plan);
+        let mut messages = HeaderMap::new();
+        messages.insert(
+            ANTHROPIC_BETA,
+            HeaderValue::from_static("context-management-2025-06-27"),
+        );
+        messages.insert("x-claude-code-session-id", HeaderValue::from_static("s1"));
+        messages.insert("x-stainless-lang", HeaderValue::from_static("js"));
+        go.apply_request_headers(Api::Messages, "s1", &mut messages);
+        assert!(messages.contains_key(ANTHROPIC_BETA));
+        assert!(messages.contains_key("x-claude-code-session-id"));
+        assert!(messages.contains_key("x-stainless-lang"));
+
+        let mut responses = HeaderMap::new();
+        responses.insert(ORIGINATOR, HeaderValue::from_static("codex_cli_rs"));
+        responses.insert(CHATGPT_ACCOUNT_ID, HeaderValue::from_static("acct"));
+        go.apply_request_headers(Api::Responses, "s1", &mut responses);
+        assert!(responses.contains_key(ORIGINATOR));
+        assert!(!responses.contains_key(CHATGPT_ACCOUNT_ID));
     }
 
     #[test]
@@ -593,6 +713,10 @@ mod tests {
         );
         assert_eq!(
             kind(Provider::Zai, Method::Plan).quota_source(),
+            QuotaSource::Active
+        );
+        assert_eq!(
+            kind(Provider::Opencode, Method::Plan).quota_source(),
             QuotaSource::Active
         );
         assert_eq!(

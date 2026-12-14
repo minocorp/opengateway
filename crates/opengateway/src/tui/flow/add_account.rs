@@ -19,12 +19,13 @@ use crate::tui::theme::Theme;
 use crate::tui::widget::dialog;
 use crate::tui::widget::text_field::TextField;
 
-const SERVICES: [(&str, &str, Provider); 6] = [
+const SERVICES: [(&str, &str, Provider); 7] = [
     ("Claude", "Anthropic", Provider::Anthropic),
     ("ChatGPT / OpenAI", "", Provider::OpenAi),
     ("Devin", "Cognition", Provider::Devin),
     ("GLM", "Z.ai", Provider::Zai),
     ("Kimi", "Moonshot", Provider::Moonshot),
+    ("OpenCode Go", "OpenCode", Provider::Opencode),
     (
         "Other endpoint",
         "Ollama, LM Studio, vLLM, any compatible API",
@@ -550,7 +551,8 @@ impl AddAccount {
         match self.step {
             Step::Credential | Step::Done => 12,
             Step::Method => 10,
-            Step::Service | Step::Endpoint => 13,
+            Step::Service => 14,
+            Step::Endpoint => 13,
             Step::Login => self.login_height(),
             Step::Saving => 8,
         }

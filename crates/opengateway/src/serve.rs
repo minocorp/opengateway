@@ -28,7 +28,7 @@ use crate::ops::{self, key};
 use crate::provider::{self, Limit, ProviderError, Usage};
 use crate::rewrite::Rewrites;
 use crate::select::{self, NoCandidate, Query, Reason};
-use crate::session::Sessions;
+use crate::session::{self, Sessions};
 use crate::store::{self, LogRow, Store};
 
 const DEFAULT_PIN_TTL: i64 = 300;
@@ -37,9 +37,10 @@ const POOL_LIMIT: usize = 8;
 const QUOTA_QUEUE_LIMIT: usize = 64;
 const TRAFFIC_QUOTA_COOLDOWN_SECS: i64 = 180;
 const LIMIT_QUOTA_COOLDOWN_SECS: i64 = 15;
-const SESSION_HEADERS: [&str; 5] = [
+const SESSION_HEADERS: [&str; 6] = [
     "x-claude-code-session-id",
     "session-id",
+    "x-opencode-session",
     "x-opencode-session-id",
     "x-session-affinity",
     "x-session-id",
@@ -680,6 +681,7 @@ async fn generate(
         }
     };
     let session = session_key(headers).or_else(|| peeked.cache_key.clone());
+    let affinity = session::affinity(session.as_deref(), &key_id);
     let base = LogRow {
         ts: now,
         key_id: Some(key_id),
@@ -813,6 +815,7 @@ async fn generate(
             model,
             effort_override: spec.effort,
             session: session.as_deref(),
+            affinity: &affinity,
         };
         match forward::forward(app, &inbound, &target, trace).await {
             Outcome::Done(response) => return response,

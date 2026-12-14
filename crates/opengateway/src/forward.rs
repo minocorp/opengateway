@@ -35,6 +35,7 @@ pub(crate) struct Target<'a> {
     pub(crate) model: &'a str,
     pub(crate) effort_override: Option<Effort>,
     pub(crate) session: Option<&'a str>,
+    pub(crate) affinity: &'a str,
 }
 
 pub(crate) struct Inbound<'a> {
@@ -450,7 +451,9 @@ fn prepare_api(
         }
         (encoded.body, notes, adapted.wrapped_custom_tools)
     };
-    account.kind.apply_request_headers(upstream, &mut headers);
+    account
+        .kind
+        .apply_request_headers(upstream, target.affinity, &mut headers);
     rule.apply_headers(&mut headers);
     account.kind.apply_auth(
         account.secret.bearer(),
@@ -1440,6 +1443,7 @@ mod tests {
             model: "claude-opus-4-6",
             effort_override: None,
             session: Some("sess-1"),
+            affinity: "sess-1",
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1501,6 +1505,7 @@ mod tests {
             model: "glm-5.3",
             effort_override: None,
             session: None,
+            affinity: "og-test",
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1508,6 +1513,88 @@ mod tests {
         assert!(prepared.headers.get("anthropic-beta").is_none());
         assert!(prepared.headers.get("x-stainless-lang").is_none());
         assert_eq!(prepared.headers["anthropic-version"], "2023-06-01");
+    }
+
+    #[test]
+    fn prepare_api_relays_each_api_to_opencode_go_byte_for_byte_with_session() {
+        let account = Account {
+            id: AccountId::from_stored("acc_go".to_owned()),
+            name: "opencode-plan-1".to_owned(),
+            kind: Kind::new(Provider::Opencode, Method::Plan).unwrap(),
+            secret: Secret::Key {
+                key: "sk-go".to_owned(),
+            },
+            state: State::Active,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at: 0,
+        };
+        let caps = Capabilities::default();
+        let cases = [
+            (
+                Api::Messages,
+                "/v1/messages",
+                r#"{"model":"glm-5.3","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}"#,
+                "https://opencode.ai/inference/go/anthropic/v1/messages",
+            ),
+            (
+                Api::Chat,
+                "/v1/chat/completions",
+                r#"{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}]}"#,
+                "https://opencode.ai/inference/go/openai/v1/chat/completions",
+            ),
+            (
+                Api::Responses,
+                "/v1/responses",
+                r#"{"model":"glm-5.3","input":"hi"}"#,
+                "https://opencode.ai/inference/go/openai/v1/responses",
+            ),
+        ];
+        for (api, path, raw, url) in cases {
+            let body = Bytes::from(raw);
+            let peek = proto::passthrough::peek(api, &body).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-claude-code-session-id",
+                HeaderValue::from_static("sess-1"),
+            );
+            headers.insert(
+                "anthropic-beta",
+                HeaderValue::from_static("context-management-2025-06-27"),
+            );
+            headers.insert("x-api-key", HeaderValue::from_static("gateway-key"));
+            let inbound = Inbound {
+                api,
+                path,
+                headers: &headers,
+                body: &body,
+                peek: &peek,
+            };
+            let target = Target {
+                account: &account,
+                caps: &caps,
+                model: "glm-5.3",
+                effort_override: None,
+                session: Some("sess-1"),
+                affinity: "sess-1",
+            };
+
+            let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
+            assert!(prepared.relay, "{path}");
+            assert_eq!(prepared.url, url);
+            assert_eq!(prepared.body, body);
+            assert_eq!(prepared.headers["x-opencode-session"], "sess-1");
+            assert_eq!(prepared.headers["x-claude-code-session-id"], "sess-1");
+            assert_eq!(
+                prepared.headers["anthropic-beta"],
+                "context-management-2025-06-27"
+            );
+            assert_eq!(prepared.headers["authorization"], "Bearer sk-go");
+            assert!(prepared.headers.get("x-api-key").is_none());
+        }
     }
 
     #[test]
@@ -1560,6 +1647,7 @@ mod tests {
             model: "claude-opus-4-6",
             effort_override: None,
             session: None,
+            affinity: "og-test",
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1622,6 +1710,7 @@ mod tests {
             model: "gpt-6.1-sol",
             effort_override: None,
             session: None,
+            affinity: "og-test",
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();

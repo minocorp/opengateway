@@ -34,6 +34,9 @@ const OPENAI_QUOTA_CODES: [&str; 5] = [
     "organization_usage_limit_exceeded",
 ];
 
+const GO_USAGE_LIMIT: &str = "GoUsageLimitError";
+const GO_BALANCE: &str = "go_balance";
+
 const ZAI_QUOTA_CODES: [&str; 8] = [
     "1308", "1310", "1316", "1317", "1318", "1319", "1320", "1321",
 ];
@@ -121,7 +124,21 @@ pub(crate) fn limit_signal(
                     account(reset_at)
                 })
         }
-        (Provider::Zai | Provider::Moonshot | Provider::Custom, _) => None,
+        // Go refuses with GoUsageLimitError at a 5-hour, weekly or monthly limit, and with 402
+        // when Use balance is on but the balance it falls back to is empty.
+        // https://github.com/anomalyco/opencode/blob/dev/packages/schema/src/go-refusal.ts
+        (Provider::Opencode, Method::Plan) => {
+            let go_limit = status == 429 && text("type") == Some(GO_USAGE_LIMIT);
+            let balance_empty = status == 402
+                && body
+                    .and_then(|b| b.pointer("/metadata/source"))
+                    .and_then(Value::as_str)
+                    == Some(GO_BALANCE);
+            (go_limit || balance_empty)
+                .then_some(())
+                .and_then(|()| account(None))
+        }
+        (Provider::Zai | Provider::Moonshot | Provider::Opencode | Provider::Custom, _) => None,
     }
 }
 
@@ -231,6 +248,48 @@ mod tests {
         assert!(limit_signal(zai, 429, &HeaderMap::new(), Some(&string)).is_some());
         assert!(limit_signal(zai, 429, &HeaderMap::new(), Some(&number)).is_some());
         assert!(limit_signal(zai, 429, &HeaderMap::new(), Some(&transient)).is_none());
+    }
+
+    #[test]
+    fn opencode_go_limit_and_empty_fallback_balance_block_the_account() {
+        let go = kind(Provider::Opencode, Method::Plan);
+        let limited = json!({
+            "type": "error",
+            "error": {"type": "GoUsageLimitError", "message": "OpenCode Go usage limit reached"},
+            "metadata": {"workspace": "wrk_1", "limitName": "weekly", "product": "go"}
+        });
+        let limit = limit_signal(go, 429, &HeaderMap::new(), Some(&limited)).unwrap();
+        assert_eq!(limit.scope, Scope::Account);
+        assert_eq!(limit.reset_at, None);
+
+        let balance = json!({
+            "type": "error",
+            "error": {"type": "CreditsError", "message": "Insufficient balance"},
+            "metadata": {"source": "go_balance"}
+        });
+        assert!(limit_signal(go, 402, &HeaderMap::new(), Some(&balance)).is_some());
+    }
+
+    #[test]
+    fn opencode_go_entitlement_and_rate_limits_are_not_usage_limits() {
+        let go = kind(Provider::Opencode, Method::Plan);
+        let entitlement = json!({
+            "type": "error",
+            "error": {"type": "EntitlementError", "message": "OpenCode Go subscription required."}
+        });
+        let rate =
+            json!({"type": "error", "error": {"type": "RateLimitError", "message": "slow down"}});
+        let api_balance =
+            json!({"error": {"type": "CreditsError"}, "metadata": {"source": "balance"}});
+        assert_eq!(
+            limit_signal(go, 403, &HeaderMap::new(), Some(&entitlement)),
+            None
+        );
+        assert_eq!(limit_signal(go, 429, &HeaderMap::new(), Some(&rate)), None);
+        assert_eq!(
+            limit_signal(go, 402, &HeaderMap::new(), Some(&api_balance)),
+            None
+        );
     }
 
     #[test]
