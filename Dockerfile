@@ -2,7 +2,7 @@
 
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0 AS xx
 
-FROM --platform=$BUILDPLATFORM node:24-alpine AS ui
+FROM --platform=$BUILDPLATFORM node:25-alpine AS ui
 RUN corepack enable && corepack prepare pnpm@11.25.0 --activate
 WORKDIR /src/ui
 COPY ui/package.json ui/pnpm-lock.yaml ui/pnpm-workspace.yaml ./
@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
 COPY ui/ ./
 RUN pnpm build
 
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS build
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS build
 COPY --from=xx / /
 RUN apk add --no-cache clang gcc lld musl-dev rustup
 ENV PATH=/root/.cargo/bin:$PATH
