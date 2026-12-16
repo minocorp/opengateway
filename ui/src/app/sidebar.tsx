@@ -9,6 +9,8 @@ import { cn } from "@/lib/utils";
 
 import { NAV } from "./nav";
 
+const SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
+
 export function Brand() {
   return (
     <div className="flex items-center gap-2.5 px-1.5 py-1">
@@ -48,7 +50,7 @@ export function Sidebar({ touch, onNavigate, onSearch }: { touch?: boolean; onNa
           >
             <SearchIcon className="size-3.5" />
             Search
-            <kbd className="ml-auto font-mono text-[11px]">⌘K</kbd>
+            <kbd className="ml-auto font-sans text-[11px]">{SHORTCUT}</kbd>
           </button>
         </>
       )}
