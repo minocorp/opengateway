@@ -12,7 +12,7 @@ export function ChartFrame({
   slots,
   tip,
   children,
-  grid = [0.5],
+  grid,
 }: {
   height: number;
   label: string;
@@ -32,15 +32,16 @@ export function ChartFrame({
     setHover(Math.floor(ratio * slots));
   };
   const hoverLeft = hover === null || !slots ? 0 : ((hover + 0.5) / slots) * 100;
+  const steps = Math.max(1, (yLabels?.length ?? 0) - 1);
+  const lines = grid ?? (yLabels ? yLabels.slice(0, -1).map((_, index) => index / steps) : [0.5]);
   return (
     <div className="flex gap-2.5">
       {yLabels ? (
-        <div
-          className="-mt-1.5 hidden w-[34px] shrink-0 flex-col justify-between text-right font-mono text-[11px] text-muted-foreground md:flex"
-          style={{ height }}
-        >
+        <div className="relative hidden w-[34px] shrink-0 text-[11px] leading-none text-muted-foreground tabular-nums md:block" style={{ height }}>
           {yLabels.map((text, index) => (
-            <span key={index}>{text}</span>
+            <span key={index} className="absolute right-0 -translate-y-1/2" style={{ top: `${(index / steps) * 100}%` }}>
+              {text}
+            </span>
           ))}
         </div>
       ) : null}
@@ -59,10 +60,10 @@ export function ChartFrame({
             className="block w-full"
             style={{ height }}
           >
-            {grid.map((at) => (
+            {lines.map((at) => (
               <path
                 key={at}
-                d={`M0 ${(height * at).toFixed(1)}H${VIEW_WIDTH}`}
+                d={`M0 ${Math.max(0.5, height * at).toFixed(1)}H${VIEW_WIDTH}`}
                 className="stroke-grid"
                 vectorEffect="non-scaling-stroke"
               />
@@ -89,7 +90,7 @@ export function ChartFrame({
             </>
           ) : null}
         </div>
-        <div className="flex justify-between font-mono text-[11px] text-muted-foreground">
+        <div className="flex justify-between text-[11px] text-muted-foreground tabular-nums">
           {xLabels.map((text, index) => (
             <span key={index}>{text}</span>
           ))}

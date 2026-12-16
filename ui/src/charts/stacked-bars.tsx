@@ -42,7 +42,6 @@ export function StackedBars({
       yLabels={[format(max), format(max / 2), "0"]}
       slots={count}
       tip={tip}
-      grid={[0.25, 0.5, 0.75]}
     >
       {rects.map((rect) => (
         <rect key={rect.key} x={rect.x} y={rect.y} width={width} height={rect.h} fill={rect.color} />
