@@ -27,7 +27,7 @@ export function CapacityCard({ pool, from, now }: { pool: ProviderCapacity; from
               <span className="truncate">{line.label}</span>
             </span>
             <span className="text-2xl leading-[1.15] font-semibold tracking-[-0.02em]">{percent(line.used)}</span>
-            <span className="h-4 font-mono text-[11px] text-muted-foreground">
+            <span className="h-4 text-[11px] text-muted-foreground tabular-nums">
               {line.reset_at ? resetTime(line.reset_at, now) : ""}
             </span>
           </div>
