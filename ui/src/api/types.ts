@@ -1,6 +1,7 @@
 export type Tone = "ok" | "warn" | "bad" | "idle";
 export type Period = "24h" | "7d" | "30d";
 export type Billing = "subscription" | "pay_as_you_go";
+export type ProviderId = "anthropic" | "openai" | "devin" | "zai" | "moonshot" | "opencode" | "custom";
 
 export interface AuthStatus {
   has_token: boolean;
@@ -21,7 +22,7 @@ export interface QuotaLine {
 }
 
 export interface ProviderCapacity {
-  provider: string;
+  provider: ProviderId;
   title: string;
   accounts: number;
   limited: number;
@@ -198,7 +199,7 @@ export type SignInMode = "flow" | "paste" | "none";
 export interface AccountSummary {
   id: string;
   name: string;
-  provider: string;
+  provider: ProviderId;
   provider_title: string;
   kind: string;
   billing: Billing;
@@ -224,7 +225,7 @@ export interface AccountDetailBody {
   now: number;
   id: string;
   name: string;
-  provider: string;
+  provider: ProviderId;
   provider_title: string;
   kind: string;
   billing: Billing;
@@ -263,7 +264,7 @@ export interface MethodOption {
 }
 
 export interface MethodsBody {
-  providers: { provider: string; title: string; methods: MethodOption[] }[];
+  providers: { provider: ProviderId; title: string; methods: MethodOption[] }[];
   apis: { id: string; label: string }[];
 }
 

@@ -10,6 +10,7 @@ import type { AccountDetailBody, AccountState, Period } from "@/api/types";
 import { QuotaChart, windowColors } from "@/charts/quota-chart";
 import { KeyValue, KeyValueGrid } from "@/components/key-value";
 import { PERIOD_SECS, PeriodTabs } from "@/components/period-tabs";
+import { ProviderIcon } from "@/components/provider-icon";
 import { AccountStatus } from "@/components/status";
 import { useAction } from "@/components/use-action";
 import { ConfirmDialog } from "@/components/ui/alert-dialog";
@@ -104,7 +105,12 @@ function AccountDetail({
     <>
       <SheetBody>
         <KeyValueGrid>
-          <KeyValue label="Provider">{detail.provider_title}</KeyValue>
+          <KeyValue label="Provider">
+            <span className="flex items-center gap-2">
+              <ProviderIcon provider={detail.provider} />
+              {detail.provider_title}
+            </span>
+          </KeyValue>
           <KeyValue label="Type">{detail.kind}</KeyValue>
           <KeyValue label="Added">{dayClock(detail.created_at)}</KeyValue>
           <KeyValue label="Usage read">{detail.read_at ? ago(detail.read_at, detail.now) : "—"}</KeyValue>

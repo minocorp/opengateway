@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { BoxIcon, KeyRoundIcon, UsersIcon } from "lucide-react";
+import { BoxIcon, KeyRoundIcon } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 
 import { accounts, keys, models } from "@/api/queries";
+import { ProviderIcon } from "@/components/provider-icon";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 
 import { NAV } from "./nav";
@@ -46,7 +47,7 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
                       value={`account ${account.name} ${account.provider_title}`}
                       onSelect={() => go(() => navigate({ to: "/accounts", search: { account: account.id } }))}
                     >
-                      <UsersIcon />
+                      <ProviderIcon provider={account.provider} />
                       <span className="text-foreground">{account.name}</span>
                       <span className="ml-auto text-xs text-muted-foreground">{account.provider_title}</span>
                     </CommandItem>

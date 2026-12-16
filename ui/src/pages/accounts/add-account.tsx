@@ -5,6 +5,7 @@ import { addAccount, type NewAccount } from "@/api/actions";
 import { errorMessage } from "@/api/client";
 import { methods as methodsQuery } from "@/api/queries";
 import type { MethodOption } from "@/api/types";
+import { ProviderIcon } from "@/components/provider-icon";
 import { useAction } from "@/components/use-action";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -99,8 +100,9 @@ export function AddAccountDialog({
                         <label
                           key={entry.provider}
                           className={cn(
-                            "flex h-11 cursor-pointer items-center rounded-[10px] border px-3.5 font-semibold has-focus-visible:outline-1 has-focus-visible:outline-offset-2 has-focus-visible:outline-(--focus)",
+                            "flex h-11 cursor-pointer items-center gap-2.5 rounded-[10px] border px-3.5 font-semibold has-focus-visible:outline-1 has-focus-visible:outline-offset-2 has-focus-visible:outline-(--focus)",
                             entry.provider === current.provider ? "border-foreground" : "hover:bg-muted",
+                            entry.provider === "custom" && "col-span-full",
                           )}
                         >
                           <input
@@ -114,6 +116,7 @@ export function AddAccountDialog({
                             }}
                             className="sr-only"
                           />
+                          <ProviderIcon provider={entry.provider} />
                           {entry.title}
                         </label>
                       ))}
