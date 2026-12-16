@@ -290,7 +290,7 @@ impl App {
         .map_err(|error| store::Error::Invalid(error.to_string()))?
     }
 
-    async fn refreshed(&self, account: Account, force: bool) -> Result<Account, String> {
+    async fn refreshed(&self, account: Account, force: bool) -> Result<Account, RefreshError> {
         let kind = account.kind;
         let now = clock::now();
         if !kind.refreshes() || (!force && !provider::needs_refresh(kind, &account.secret, now)) {
@@ -303,8 +303,10 @@ impl App {
         let current = self
             .db(move |store| store.account_secret(&id))
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("{} removed during refresh", account.name))?;
+            .map_err(|error| RefreshError::Failed(error.to_string()))?
+            .ok_or_else(|| {
+                RefreshError::Unusable(format!("{} removed during refresh", account.name))
+            })?;
 
         if current != account.secret && (!force || !provider::needs_refresh(kind, &current, now)) {
             return Ok(Account {
@@ -320,8 +322,10 @@ impl App {
                 let saved = self
                     .db(move |store| store.compare_and_swap_secret(&id, &expected, &fresh))
                     .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("{} removed during refresh", account.name))?;
+                    .map_err(|error| RefreshError::Failed(error.to_string()))?
+                    .ok_or_else(|| {
+                        RefreshError::Unusable(format!("{} removed during refresh", account.name))
+                    })?;
                 Ok(Account {
                     secret: saved,
                     ..account
@@ -336,9 +340,29 @@ impl App {
                     },
                 )
                 .await;
-                Err(format!("{} inactive: {reason}", account.name))
+                Err(RefreshError::Unusable(format!(
+                    "{} inactive: {reason}",
+                    account.name
+                )))
             }
-            Err(error) => Err(format!("{} refresh failed: {error}", account.name)),
+            Err(error) => Err(RefreshError::Failed(format!(
+                "{} refresh failed: {error}",
+                account.name
+            ))),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RefreshError {
+    Unusable(String),
+    Failed(String),
+}
+
+impl RefreshError {
+    fn into_reason(self) -> String {
+        match self {
+            Self::Unusable(reason) | Self::Failed(reason) => reason,
         }
     }
 }
@@ -466,7 +490,7 @@ async fn refresh_quota_once(app: &App, account_id: &AccountId) {
     let account = match app.refreshed(account, false).await {
         Ok(account) => account,
         Err(error) => {
-            app.record_usage_error(account_id, error);
+            app.record_usage_error(account_id, error.into_reason());
             return;
         }
     };
@@ -481,7 +505,7 @@ async fn refresh_quota_once(app: &App, account_id: &AccountId) {
                     Some(result) => result.map_err(|err| err.to_string()),
                     None => return,
                 },
-                Err(error) => Err(error),
+                Err(error) => Err(error.into_reason()),
             }
         }
         Err(error) => Err(error.to_string()),
@@ -805,10 +829,18 @@ async fn generate(
         };
         let account = match app.refreshed(account, false).await {
             Ok(account) => account,
-            Err(reason) => {
+            Err(RefreshError::Unusable(reason)) => {
                 skip.push(choice.account.clone());
                 moved_because = Some(reason);
                 continue;
+            }
+            Err(RefreshError::Failed(reason)) => {
+                let row = LogRow {
+                    account_id: Some(choice.account.clone()),
+                    ..base
+                };
+                let body = ErrorBody::new(502, ErrorKind::Server, reason);
+                return reject(app, api, &body, row, started);
             }
         };
         let upstream = forward::upstream_for(&account, api);
@@ -847,9 +879,21 @@ async fn generate(
             Outcome::Done(response) => return response,
             Outcome::Unauthorized if !retried_auth.contains(&account.id) => {
                 retried_auth.push(account.id.clone());
-                if let Err(reason) = app.refreshed(account.clone(), true).await {
-                    skip.push(account.id.clone());
-                    moved_because = Some(reason);
+                match app.refreshed(account.clone(), true).await {
+                    Ok(_) => {}
+                    Err(RefreshError::Unusable(reason)) => {
+                        skip.push(account.id.clone());
+                        moved_because = Some(reason);
+                    }
+                    Err(RefreshError::Failed(reason)) => {
+                        let row = LogRow {
+                            account_id: Some(account.id.clone()),
+                            account: Some(account.name.clone()),
+                            ..base
+                        };
+                        let body = ErrorBody::new(502, ErrorKind::Server, reason);
+                        return reject(app, api, &body, row, started);
+                    }
                 }
             }
             Outcome::Unauthorized => {
@@ -1117,6 +1161,11 @@ mod tests {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
+    async fn closed_port_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
     #[tokio::test]
     async fn accepts_request_bodies_larger_than_two_megabytes() {
         let home = temp_home("large-body");
@@ -1142,6 +1191,40 @@ mod tests {
         let (status, error) = error_of(send(&app, request).await).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(error["error"]["type"], "invalid_request_error");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn returns_a_transient_refresh_failure_without_moving_accounts() {
+        let home = temp_home("refresh-failure");
+        let devin = test_account(
+            "devin-1",
+            Kind::new(Provider::Devin, Method::Oauth).unwrap(),
+            Secret::Devin {
+                api_key: "devin-session-token$test".to_owned(),
+                user_jwt: "jwt".to_owned(),
+                expires_at: 0,
+                server_url: Some(closed_port_url().await),
+            },
+            0,
+        );
+        let custom = test_account(
+            "custom-1",
+            Kind::new(Provider::Custom, Method::Custom).unwrap(),
+            Secret::Custom {
+                url: closed_port_url().await,
+                api: "messages".to_owned(),
+                key: None,
+            },
+            1,
+        );
+        let (app, _writes) = test_app(&home, &[devin, custom]);
+        let body = r#"{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
+
+        let (status, error) = error_of(send(&app, post_messages(body)).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("devin-1 refresh failed"), "{message}");
         std::fs::remove_dir_all(&home).ok();
     }
 
