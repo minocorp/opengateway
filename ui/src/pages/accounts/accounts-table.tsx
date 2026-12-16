@@ -12,11 +12,11 @@ export function AccountsTable({ rows, selected, onOpen }: { rows: AccountSummary
       <Table className="min-w-[860px]">
         <thead>
           <tr>
-            <Th className="w-[19%]">Account</Th>
-            <Th className="w-[11%]">Provider</Th>
-            <Th className="w-[13%]">Type</Th>
-            <Th className="w-[12%]">Status</Th>
-            <Th className="w-[31%]">Usage</Th>
+            <Th className="w-[18%]">Account</Th>
+            <Th className="w-[10%]">Provider</Th>
+            <Th className="w-[17%]">Type</Th>
+            <Th className="w-[11%]">Status</Th>
+            <Th className="w-[30%]">Usage</Th>
             <Th align="right" className="w-[8%]">Models</Th>
             <Th className="w-[6%]">
               <span className="sr-only">Open</span>
@@ -35,9 +35,15 @@ export function AccountsTable({ rows, selected, onOpen }: { rows: AccountSummary
               }}
               className="cursor-pointer outline-none focus-visible:[&>td]:bg-muted"
             >
-              <Td className="max-w-0 truncate font-medium">{account.name}</Td>
+              <Td className="max-w-0 truncate font-medium" title={account.name}>
+                {account.name}
+              </Td>
               <Td>{account.provider_title}</Td>
-              <Td className="max-w-0 truncate text-subtle-foreground">{account.kind}</Td>
+              <Td className="max-w-0 text-subtle-foreground">
+                <span className="line-clamp-2 whitespace-normal" title={account.kind}>
+                  {account.kind}
+                </span>
+              </Td>
               <Td>
                 <AccountStatus state={account.state} />
               </Td>
