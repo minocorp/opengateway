@@ -50,7 +50,7 @@ export function TokensChart({ body }: { body: OverviewBody }) {
   const last = buckets[buckets.length - 1];
   const short = body.range === "24h";
   return (
-    <Panel title="Tokens">
+    <Panel title="Tokens" className="h-full">
       <StackedArea
         label="Tokens over the selected period"
         height={mobile ? 150 : 220}
@@ -81,7 +81,7 @@ export function TokensChart({ body }: { body: OverviewBody }) {
 
 export function TopModels({ models }: { models: OverviewBody["usage"]["models"] }) {
   return (
-    <TableFrame className="overflow-hidden">
+    <TableFrame className="h-full overflow-hidden">
       <h3 className="px-3.5 pt-[18px] pb-2 text-sm font-semibold">Top models</h3>
       {models.length ? (
         <Table>

@@ -64,7 +64,7 @@ export function OverviewPage() {
           ) : null}
           <Section title="Usage">
             <UsageStats current={body.usage.current} previous={body.usage.previous} />
-            <div className="flex flex-col gap-3 md:flex-row md:flex-wrap md:items-start md:gap-4">
+            <div className="flex flex-col gap-3 md:flex-row md:flex-wrap md:gap-4">
               <div className="min-w-0 md:flex-[2_1_560px]">
                 <TokensChart body={body} />
               </div>
