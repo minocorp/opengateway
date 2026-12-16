@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State as AxumState};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use axum::routing::{get, post};
 use proto::Api;
@@ -32,6 +33,9 @@ use crate::session::{self, Sessions};
 use crate::store::{self, LogRow, Store};
 
 const DEFAULT_PIN_TTL: i64 = 300;
+// The largest request the Claude API accepts, so the gateway is never the narrower limit.
+// https://platform.claude.com/docs/en/api/overview#request-size-limits
+const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 const POOL_LIMIT: usize = 8;
 const QUOTA_QUEUE_LIMIT: usize = 64;
@@ -386,21 +390,7 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         log_events,
         shutdown_rx,
     );
-    let router = Router::new()
-        .route("/v1/messages", post(messages))
-        .route("/v1/messages/count_tokens", post(count_tokens))
-        .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(chat))
-        .route("/v1/models", get(models))
-        .route("/v1/models/{id}", get(model))
-        .route("/codex/models", get(codex_models))
-        .route("/healthz", get(async || "ok"))
-        .route(
-            "/admin/",
-            get(async || axum::response::Redirect::to("/admin")),
-        )
-        .with_state(app)
-        .nest("/admin", admin);
+    let router = api_routes().with_state(app).nest("/admin", admin);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(listen, "OpenGateway listening");
     axum::serve(listener, router)
@@ -415,6 +405,23 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         tracing::warn!("database writer panicked");
     }
     Ok(())
+}
+
+fn api_routes() -> Router<App> {
+    Router::new()
+        .route("/v1/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/v1/responses", post(responses))
+        .route("/v1/chat/completions", post(chat))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model))
+        .route("/codex/models", get(codex_models))
+        .route("/healthz", get(async || "ok"))
+        .route(
+            "/admin/",
+            get(async || axum::response::Redirect::to("/admin")),
+        )
 }
 
 async fn quota_loop(
@@ -562,22 +569,22 @@ fn write_loop(
 async fn messages(
     AxumState(app): AxumState<App>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
-    generate(&app, Api::Messages, Api::Messages.path(), &headers, &body).await
+    generate(&app, Api::Messages, Api::Messages.path(), &headers, body).await
 }
 
 async fn count_tokens(
     AxumState(app): AxumState<App>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
     generate(
         &app,
         Api::Messages,
         "/v1/messages/count_tokens",
         &headers,
-        &body,
+        body,
     )
     .await
 }
@@ -585,13 +592,17 @@ async fn count_tokens(
 async fn responses(
     AxumState(app): AxumState<App>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
-    generate(&app, Api::Responses, Api::Responses.path(), &headers, &body).await
+    generate(&app, Api::Responses, Api::Responses.path(), &headers, body).await
 }
 
-async fn chat(AxumState(app): AxumState<App>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    generate(&app, Api::Chat, Api::Chat.path(), &headers, &body).await
+async fn chat(
+    AxumState(app): AxumState<App>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response<Body> {
+    generate(&app, Api::Chat, Api::Chat.path(), &headers, body).await
 }
 
 async fn models(AxumState(app): AxumState<App>, headers: HeaderMap) -> Response<Body> {
@@ -672,14 +683,18 @@ async fn generate(
     api: Api,
     path: &str,
     headers: &HeaderMap,
-    body: &Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
     let started = Instant::now();
     let now = clock::now();
     let Some((key_id, key_name)) = authenticate(app, headers).await else {
         return error_response(api, &unauthorized(), &blank_trace());
     };
-    let peeked = match peek(api, body) {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return error_response(api, &body_rejected(&rejection), &blank_trace()),
+    };
+    let peeked = match peek(api, &body) {
         Ok(peeked) => peeked,
         Err(error) => {
             let body = ErrorBody::new(400, ErrorKind::InvalidRequest, error.to_string());
@@ -735,7 +750,7 @@ async fn generate(
         api,
         path,
         headers,
-        body,
+        body: &body,
         peek: &peeked,
     };
     let mut skip: Vec<AccountId> = Vec::new();
@@ -903,6 +918,19 @@ fn no_candidate(api: Api, model: &str, failure: Option<&NoCandidate>) -> ErrorBo
     }
 }
 
+fn body_rejected(rejection: &BytesRejection) -> ErrorBody {
+    let status = rejection.status();
+    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        format!(
+            "request body is larger than {} MiB",
+            MAX_REQUEST_BYTES / (1024 * 1024)
+        )
+    } else {
+        rejection.body_text()
+    };
+    ErrorBody::new(status.as_u16(), ErrorKind::InvalidRequest, message)
+}
+
 fn reject(app: &App, api: Api, body: &ErrorBody, base: LogRow, started: Instant) -> Response<Body> {
     let reason = if body.message.starts_with("capability_rejected:") {
         "capability"
@@ -983,9 +1011,105 @@ fn api_name(api: Api) -> &'static str {
 mod tests {
     use super::*;
     use crate::account::Secret;
+    use crate::catalog::Capabilities;
+    use crate::id::Name;
     use crate::provider::{Kind, Method, Provider};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tower::ServiceExt as _;
+
+    const TEST_KEY: &str = "og_test";
+
+    fn temp_home(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "opengateway-serve-{label}-{}-{}",
+            std::process::id(),
+            AccountId::generate().unwrap()
+        ))
+    }
+
+    fn test_app(home: &Path, accounts: &[Account]) -> (App, mpsc::Receiver<Write>) {
+        let db = crate::home::database(home).unwrap();
+        let mut store = Store::open(&db).unwrap();
+        store
+            .insert_key(
+                &KeyId::generate().unwrap(),
+                &Name::parse("test").unwrap(),
+                &key::hash(TEST_KEY),
+                0,
+            )
+            .unwrap();
+        for account in accounts {
+            store.insert_account(account).unwrap();
+            store
+                .replace_catalog(&account.id, &[("m".to_owned(), Capabilities::default())], 0)
+                .unwrap();
+        }
+        let (writes, receiver) = mpsc::channel(64);
+        let (quota_tx, _) = mpsc::channel(8);
+        let app = App(Arc::new(Inner {
+            pool: Arc::new(StorePool::new(db)),
+            http: reqwest::Client::new(),
+            calls: reqwest::Client::new(),
+            sessions: Sessions::default(),
+            writes,
+            quota: QuotaQueue::new(quota_tx),
+            rewrites: Rewrites::default(),
+        }));
+        (app, receiver)
+    }
+
+    fn post_messages(body: impl Into<Body>) -> http::Request<Body> {
+        http::Request::post("/v1/messages")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_KEY}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.into())
+            .unwrap()
+    }
+
+    async fn send(app: &App, request: http::Request<Body>) -> Response<Body> {
+        api_routes()
+            .with_state(app.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    async fn error_of(response: Response<Body>) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn accepts_request_bodies_larger_than_two_megabytes() {
+        let home = temp_home("large-body");
+        let (app, _writes) = test_app(&home, &[]);
+        let body = serde_json::json!({
+            "model": "missing",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "a".repeat(3 * 1024 * 1024)}],
+        });
+
+        let (status, error) = error_of(send(&app, post_messages(body.to_string())).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["type"], "not_found_error");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_request_bodies_with_an_api_error() {
+        let home = temp_home("oversized-body");
+        let (app, _writes) = test_app(&home, &[]);
+
+        let request = post_messages(vec![b' '; MAX_REQUEST_BYTES + 1]);
+        let (status, error) = error_of(send(&app, request).await).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     #[test]
     fn quota_queue_enforces_in_flight_and_cooldown() {
