@@ -147,7 +147,7 @@ env_key = "OPENGATEWAY_API_KEY"
 model_catalog_url = "http://100.64.0.2:8787/codex/models"
 ```
 
-Codex sends hosted tools (`web_search`, `multi_agent`) that only OpenAI understands. For other models, add `~/.codex/no-web-search.config.toml` and run `codex -p no-web-search -m <model>`:
+Codex sends hosted tools (`web_search`, `multi_agent`) that only OpenAI understands. OpenGateway drops them, with a note, when it translates a request to another API. Upstreams that speak Responses themselves (OpenCode Go, custom endpoints) get them as sent, so for their models add `~/.codex/no-web-search.config.toml` and run `codex -p no-web-search -m <model>`:
 
 ```toml
 model_provider = "opengateway"
@@ -169,6 +169,8 @@ Use the upstream model id, optionally with a billing suffix:
 | `gpt-6.1-sol:sub` | subscription accounts only |
 | `gpt-6.1-sol:api` | API key accounts only |
 
+Put a reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) before the billing suffix to set it for clients that cannot, as in `gpt-6.1-sol:high` or `gpt-6.1-sol:high:sub`. A request whose body asks for a different effort is rejected.
+
 For each request, OpenGateway keeps the account already used by the conversation. Otherwise it picks subscriptions before API keys, and among those the account whose usage window resets soonest. Clients identify conversations with their own session headers; requests without one are not pinned.
 
 Model capabilities come from the upstreams' model lists. Fill gaps in `~/.opengateway/catalog.override.toml`, keyed by provider or account name, then run `opengateway model refresh`:
@@ -183,7 +185,7 @@ max_output = 32000
 
 ```
 opengateway serve [--listen <addr>]            # default 127.0.0.1:8787; GET /healthz needs no key
-opengateway account add | login | list | show | rename | remove
+opengateway account add | login | list | show | rename | unblock | usage | remove
 opengateway key create | list | revoke
 opengateway model refresh | list | show
 opengateway log [--follow] [--filter "account:x status:429"]
@@ -197,8 +199,7 @@ Running `opengateway` with no command opens the management TUI. It shows account
 
 Where a terminal is awkward, as in Kubernetes, open `http://<OpenGateway address>/admin` in a browser. It is on the same port as the API.
 
-- **Overview** shows account readiness, active issues with one-click fixes, 24-hour token composition, provider pools, and where the next request for each model will go.
-- **Quota** charts pooled remaining capacity across accounts, per-account burn curves or tables with pace projections and reset lines, and unused quota left before recent resets. OpenGateway saves a reading whenever a response reports a change, so history starts once you run this version.
+- **Overview** charts each provider's pooled quota with its reset times, and token usage for the chosen period against the one before, with the top models. OpenGateway saves a quota reading whenever a response reports a change, so history starts once you run this version.
 - **Traffic** breaks requests and tokens down by model, account, key or API, with cache hit rate, latency percentile bands (`p25`/`p50`/`p95`/`p99`) and a weekday-by-hour heatmap.
 - **Logs** streams live requests with the same search as `opengateway log --filter`, a slide-over inspector per request, and a full session waterfall page showing cache reads and mid-session account switches.
 - **Accounts**, **Models** and **Keys** let you add accounts and sign in to them, rename or remove them, inspect per-billing routing (`:sub` / `:api`), refresh usage and model lists, and create or revoke client keys.
