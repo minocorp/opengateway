@@ -96,21 +96,26 @@ export function AddAccountDialog({
                     <legend className="mb-2 font-medium">Provider</legend>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                       {providers.map((entry) => (
-                        <button
+                        <label
                           key={entry.provider}
-                          type="button"
-                          aria-pressed={entry.provider === current.provider}
-                          onClick={() => {
-                            setProvider(entry.provider);
-                            setMethodKey("");
-                          }}
                           className={cn(
-                            "flex h-11 items-center rounded-[10px] border px-3.5 text-left font-semibold",
+                            "flex h-11 cursor-pointer items-center rounded-[10px] border px-3.5 font-semibold has-focus-visible:outline-1 has-focus-visible:outline-offset-2 has-focus-visible:outline-(--focus)",
                             entry.provider === current.provider ? "border-foreground" : "hover:bg-muted",
                           )}
                         >
+                          <input
+                            type="radio"
+                            name="provider"
+                            value={entry.provider}
+                            checked={entry.provider === current.provider}
+                            onChange={() => {
+                              setProvider(entry.provider);
+                              setMethodKey("");
+                            }}
+                            className="sr-only"
+                          />
                           {entry.title}
-                        </button>
+                        </label>
                       ))}
                     </div>
                   </fieldset>
