@@ -91,7 +91,7 @@ fn out(text: &str) {
 }
 
 fn http() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().build()?)
+    Ok(crate::provider::call_client()?)
 }
 
 pub(crate) async fn account(home: &Path, command: AccountCommand) -> anyhow::Result<()> {

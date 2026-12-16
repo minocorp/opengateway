@@ -146,12 +146,12 @@ pub(crate) struct Jobs {
 }
 
 impl Jobs {
-    pub(crate) fn new(home: PathBuf, tx: mpsc::Sender<Action>) -> Self {
+    pub(crate) fn new(home: PathBuf, tx: mpsc::Sender<Action>, http: reqwest::Client) -> Self {
         Self {
             set: JoinSet::new(),
             tx,
             home,
-            http: reqwest::Client::new(),
+            http,
             reload: Arc::new(Notify::new()),
             next: 0,
         }

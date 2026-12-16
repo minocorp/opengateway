@@ -52,6 +52,7 @@ pub(crate) struct App(Arc<Inner>);
 struct Inner {
     pool: Arc<StorePool>,
     http: reqwest::Client,
+    calls: reqwest::Client,
     sessions: Sessions,
     writes: mpsc::Sender<Write>,
     quota: QuotaQueue,
@@ -186,6 +187,10 @@ impl App {
         &self.0.http
     }
 
+    fn calls(&self) -> &reqwest::Client {
+        &self.0.calls
+    }
+
     pub(crate) fn rewrites(&self) -> &Rewrites {
         &self.0.rewrites
     }
@@ -304,7 +309,7 @@ impl App {
             });
         }
 
-        match provider::refresh(self.http(), kind, &current).await {
+        match provider::refresh(self.calls(), kind, &current).await {
             Ok(fresh) => {
                 let id = account.id.clone();
                 let expected = current;
@@ -349,7 +354,8 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
     });
     let app = App(Arc::new(Inner {
         pool: Arc::new(StorePool::new(db)),
-        http: reqwest::Client::builder().build()?,
+        http: provider::forward_client()?,
+        calls: provider::call_client()?,
         sessions: Sessions::default(),
         writes,
         quota: QuotaQueue::new(quota_tx),
@@ -376,7 +382,7 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
     });
     let admin = crate::web::router_with_events(
         home.to_owned(),
-        app.http().clone(),
+        app.calls().clone(),
         log_events,
         shutdown_rx,
     );
@@ -457,14 +463,14 @@ async fn refresh_quota_once(app: &App, account_id: &AccountId) {
             return;
         }
     };
-    let Some(first) = provider::query_usage(app.http(), &account).await else {
+    let Some(first) = provider::query_usage(app.calls(), &account).await else {
         return;
     };
     let outcome = match first {
         Ok(usage) => Ok(usage),
         Err(ref error) if ops::is_unauthorized(error) && account.kind.refreshes() => {
             match app.refreshed(account, true).await {
-                Ok(fresh) => match provider::query_usage(app.http(), &fresh).await {
+                Ok(fresh) => match provider::query_usage(app.calls(), &fresh).await {
                     Some(result) => result.map_err(|err| err.to_string()),
                     None => return,
                 },
@@ -1062,6 +1068,7 @@ mod tests {
         let app = App(Arc::new(Inner {
             pool: Arc::new(StorePool::new(db.clone())),
             http: reqwest::Client::new(),
+            calls: reqwest::Client::new(),
             sessions: Sessions::default(),
             writes,
             quota: QuotaQueue::new(quota_tx),

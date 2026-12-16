@@ -420,7 +420,7 @@ impl Drop for Screen {
 
 pub(crate) async fn run(home: &Path) -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::channel(CHANNEL_DEPTH);
-    let jobs = Jobs::new(home.to_path_buf(), tx);
+    let jobs = Jobs::new(home.to_path_buf(), tx, crate::provider::call_client()?);
     let theme = Theme::detect();
     Theme::set_selection_tint(theme.is_colored().then(selection_tint).flatten());
     let mut app = App::new(jobs, theme, TimeZone::system());

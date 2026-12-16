@@ -226,7 +226,7 @@ struct Harness {
 impl Harness {
     fn new(snapshot: Snapshot) -> Self {
         let (tx, rx) = mpsc::channel(8);
-        let jobs = Jobs::new(PathBuf::from("/nonexistent"), tx);
+        let jobs = Jobs::new(PathBuf::from("/nonexistent"), tx, reqwest::Client::new());
         let mut app = App::new(jobs, Theme::new(false), TimeZone::UTC);
         app.apply(snapshot);
         app.sync_views();
@@ -1048,7 +1048,7 @@ fn problems_always_carry_a_word_or_glyph() {
 async fn key_flow_creates_through_the_store() {
     let dir = std::env::temp_dir().join(format!("opengateway-tui-flow-{}", std::process::id()));
     let (tx, mut rx) = mpsc::channel(8);
-    let mut jobs = Jobs::new(dir.clone(), tx);
+    let mut jobs = Jobs::new(dir.clone(), tx, reqwest::Client::new());
     jobs.start(Effect::CreateKey {
         name: crate::id::Name::parse("laptop").unwrap(),
         base_url: "http://x".to_owned(),
@@ -1086,7 +1086,7 @@ async fn account_jobs_rename_and_remove_through_the_store() {
     .await
     .unwrap();
     let (tx, mut rx) = mpsc::channel(8);
-    let mut jobs = Jobs::new(dir.clone(), tx);
+    let mut jobs = Jobs::new(dir.clone(), tx, reqwest::Client::new());
     jobs.start(Effect::Rename {
         id: added.id.clone(),
         old: "old".to_owned(),

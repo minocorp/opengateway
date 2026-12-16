@@ -10,6 +10,7 @@ mod usage;
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use http::HeaderMap;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
@@ -23,6 +24,23 @@ pub(crate) use models::list_models;
 pub(crate) use quota::{Balance, can_query_usage, query_balance, query_usage};
 pub(crate) use refresh::{needs_refresh, refresh};
 pub(crate) use usage::{Usage, Window, usage_from_headers};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn forward_client() -> reqwest::Result<reqwest::Client> {
+    client_builder().build()
+}
+
+pub(crate) fn call_client() -> reqwest::Result<reqwest::Client> {
+    client_builder().timeout(CALL_TIMEOUT).build()
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Provider {
