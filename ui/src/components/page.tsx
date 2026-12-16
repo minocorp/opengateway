@@ -1,5 +1,5 @@
 import { MenuIcon, PanelLeftIcon } from "lucide-react";
-import { createContext, type ReactNode, useContext } from "react";
+import { createContext, type ReactNode, type RefObject, useContext } from "react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -7,11 +7,13 @@ import { cn } from "@/lib/utils";
 export interface ShellControls {
   toggleSidebar: () => void;
   openNavigation: () => void;
+  scroller: RefObject<HTMLElement | null>;
 }
 
 export const ShellContext = createContext<ShellControls>({
   toggleSidebar: () => undefined,
   openNavigation: () => undefined,
+  scroller: { current: null },
 });
 
 export function Page({

@@ -1,15 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { useWindowVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { TextIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { type LogFilters, useLogStream } from "@/api/log-stream";
 import { accounts, keys, models } from "@/api/queries";
 import type { LogItem } from "@/api/types";
 import { Empty, ErrorState } from "@/components/empty";
 import { Facet } from "@/components/facet";
-import { Page } from "@/components/page";
+import { Page, ShellContext } from "@/components/page";
 import { SearchInput } from "@/components/search-input";
 import { Dot, HttpStatus } from "@/components/status";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -46,18 +46,27 @@ export function LogsPage() {
   const set = (patch: Partial<typeof search>) => void navigate({ search: (prev) => ({ ...prev, ...patch }), replace: true });
   const now = Math.floor(Date.now() / 1000);
 
-  const virtualizer = useWindowVirtualizer({
+  const { scroller } = useContext(ShellContext);
+  const list = useRef<HTMLElement | null>(null);
+  const setList = (node: HTMLElement | null) => {
+    list.current = node;
+  };
+  const [margin, setMargin] = useState(0);
+  useLayoutEffect(() => setMargin(list.current?.offsetTop ?? 0));
+  const virtualizer = useVirtualizer({
     count: stream.rows.length,
+    getScrollElement: () => scroller.current,
     estimateSize: () => (mobile ? 65 : 46),
     overscan: 12,
+    scrollMargin: margin,
   });
   const items = virtualizer.getVirtualItems();
   const lastIndex = items[items.length - 1]?.index ?? 0;
   useEffect(() => {
     if (stream.hasMore && lastIndex >= stream.rows.length - 20) stream.loadMore();
   }, [lastIndex, stream]);
-  const before = items[0]?.start ?? 0;
-  const after = virtualizer.getTotalSize() - (items[items.length - 1]?.end ?? 0);
+  const before = (items[0]?.start ?? margin) - margin;
+  const after = virtualizer.getTotalSize() - ((items[items.length - 1]?.end ?? margin) - margin);
   const open = (id: number) => set({ request: id });
 
   const liveButton = (
@@ -96,7 +105,7 @@ export function LogsPage() {
       ) : !stream.rows.length ? (
         <Empty icon={TextIcon} title="No requests" />
       ) : mobile ? (
-        <ul style={{ paddingTop: before, paddingBottom: after }}>
+        <ul ref={setList} style={{ paddingTop: before, paddingBottom: after }}>
           {items.map((virtual) => {
             const row = stream.rows[virtual.index];
             if (!row) return null;
@@ -120,7 +129,7 @@ export function LogsPage() {
           })}
         </ul>
       ) : (
-        <div className="overflow-x-auto rounded-xl border bg-background shadow-xs">
+        <div ref={setList} className="overflow-x-auto rounded-xl border bg-background shadow-xs">
           <table className="w-full min-w-[760px] table-fixed border-separate border-spacing-0">
             <thead>
               <tr>
