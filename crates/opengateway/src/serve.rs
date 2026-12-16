@@ -1028,6 +1028,22 @@ mod tests {
         ))
     }
 
+    fn test_account(name: &str, kind: Kind, secret: Secret, created_at: i64) -> Account {
+        Account {
+            id: AccountId::generate().unwrap(),
+            name: name.to_owned(),
+            kind,
+            secret,
+            state: State::Active,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at,
+        }
+    }
+
     fn test_app(home: &Path, accounts: &[Account]) -> (App, mpsc::Receiver<Write>) {
         let db = crate::home::database(home).unwrap();
         let mut store = Store::open(&db).unwrap();
@@ -1108,6 +1124,47 @@ mod tests {
         let (status, error) = error_of(send(&app, request).await).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(error["error"]["type"], "invalid_request_error");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn aborts_the_client_body_when_the_upstream_stream_breaks() {
+        let home = temp_home("broken-stream");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 1000\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream
+                .write_all(b"event: ping\ndata: {\"type\":\"ping\"}\n\n")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let custom = test_account(
+            "custom-1",
+            Kind::new(Provider::Custom, Method::Custom).unwrap(),
+            Secret::Custom {
+                url,
+                api: "messages".to_owned(),
+                key: None,
+            },
+            0,
+        );
+        let (app, _writes) = test_app(&home, &[custom]);
+        let body = r#"{"model":"m","max_tokens":1,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+
+        let response = send(&app, post_messages(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
         std::fs::remove_dir_all(&home).ok();
     }
 
