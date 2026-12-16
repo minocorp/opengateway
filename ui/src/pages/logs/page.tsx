@@ -65,7 +65,7 @@ export function LogsPage() {
       type="button"
       aria-pressed={live}
       onClick={() => setLive((value) => !value)}
-      className="inline-flex h-9 items-center gap-2 rounded-full border bg-background px-3 font-medium shadow-xs outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 md:h-8 md:rounded-md"
+      className="inline-flex h-9 items-center gap-2 rounded-full border bg-background px-3 font-medium shadow-xs md:h-8 md:rounded-md"
     >
       <Dot className={cn("size-[7px]", live ? "bg-ok" : "bg-muted-foreground")} />
       {live ? "Live" : "Paused"}

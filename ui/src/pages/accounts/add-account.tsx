@@ -105,8 +105,8 @@ export function AddAccountDialog({
                             setMethodKey("");
                           }}
                           className={cn(
-                            "flex h-11 items-center rounded-[10px] border px-3.5 text-left font-semibold outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                            entry.provider === current.provider ? "border-foreground ring-1 ring-foreground" : "hover:bg-muted",
+                            "flex h-11 items-center rounded-[10px] border px-3.5 text-left font-semibold",
+                            entry.provider === current.provider ? "border-foreground" : "hover:bg-muted",
                           )}
                         >
                           {entry.title}

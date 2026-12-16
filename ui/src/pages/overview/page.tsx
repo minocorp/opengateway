@@ -55,7 +55,7 @@ export function OverviewPage() {
             <Section title="Capacity">
               <div className="grid grid-cols-1 gap-3 md:grid-cols-[repeat(auto-fill,minmax(250px,1fr))] md:gap-4">
                 {body.capacity.map((pool) => (
-                  <Link key={pool.provider} to="/accounts" search={{ provider: pool.provider }} className="block h-full rounded-xl outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+                  <Link key={pool.provider} to="/accounts" search={{ provider: pool.provider }} className="block h-full rounded-xl">
                     <CapacityCard pool={pool} from={body.now - PERIOD_SECS[body.range]} now={body.now} />
                   </Link>
                 ))}

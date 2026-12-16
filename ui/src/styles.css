@@ -26,6 +26,7 @@
   --border: #e4e4e7;
   --input: #e4e4e7;
   --ring: #a1a1aa;
+  --focus: #71717a;
   --link: #2563eb;
   --sidebar: #fafafa;
   --sidebar-accent: #efeff1;
@@ -72,7 +73,8 @@
   --destructive: #f87171;
   --border: #27272a;
   --input: #27272a;
-  --ring: #52525b;
+  --ring: #71717a;
+  --focus: #a1a1aa;
   --link: #60a5fa;
   --sidebar: #131316;
   --sidebar-accent: #232328;
@@ -141,7 +143,12 @@
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border;
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--focus);
+    outline-offset: 2px;
   }
 
   html {

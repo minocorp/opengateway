@@ -36,7 +36,7 @@ export function Segmented<T extends string>({
           key={option.value}
           value={option.value}
           className={cn(
-            "inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-md px-2.5 whitespace-nowrap text-subtle-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=on]:bg-background data-[state=on]:font-medium data-[state=on]:text-foreground data-[state=on]:shadow-sm",
+            "inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-md px-2.5 whitespace-nowrap text-subtle-foreground data-[state=on]:bg-background data-[state=on]:font-medium data-[state=on]:text-foreground data-[state=on]:shadow-sm",
             size === "touch" ? "h-9" : "h-[26px]",
           )}
         >

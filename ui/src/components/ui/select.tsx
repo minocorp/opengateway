@@ -21,7 +21,7 @@ export function Select<T extends string>({
       <Primitive.Trigger
         aria-label={label}
         className={cn(
-          "inline-flex h-8 items-center justify-between gap-2 rounded-md border bg-background px-2.5 font-medium shadow-xs outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
+          "inline-flex h-8 items-center justify-between gap-2 rounded-md border bg-background px-2.5 font-medium shadow-xs",
           className,
         )}
       >
