@@ -291,6 +291,9 @@ pub(crate) fn detail_lines(info: &ModelInfo, env: &Env<'_>, width: usize) -> Vec
                 theme.warn(),
             ));
         }
+        Err(NoCandidate::Unavailable) => {
+            lines.push(Line::styled("  Every account is inactive", theme.error()));
+        }
         Err(NoCandidate::UnknownModel | NoCandidate::Unsupported(_)) => {
             lines.push(Line::styled("  No account can take it", theme.error()));
         }
@@ -317,6 +320,7 @@ pub(crate) fn detail_lines(info: &ModelInfo, env: &Env<'_>, width: usize) -> Vec
                 format!("limited, {}", clock.until(at))
             }
             Err(NoCandidate::Limited { reset_at: None }) => "limited".to_owned(),
+            Err(NoCandidate::Unavailable) => "inactive".to_owned(),
             Err(NoCandidate::UnknownModel | NoCandidate::Unsupported(_)) => "none".to_owned(),
         }
     };

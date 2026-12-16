@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State as AxumState};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use axum::routing::{get, post};
 use proto::Api;
@@ -32,6 +33,9 @@ use crate::session::{self, Sessions};
 use crate::store::{self, LogRow, Store};
 
 const DEFAULT_PIN_TTL: i64 = 300;
+// The largest request the Claude API accepts, so the gateway is never the narrower limit.
+// https://platform.claude.com/docs/en/api/overview#request-size-limits
+const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 const POOL_LIMIT: usize = 8;
 const QUOTA_QUEUE_LIMIT: usize = 64;
@@ -52,6 +56,7 @@ pub(crate) struct App(Arc<Inner>);
 struct Inner {
     pool: Arc<StorePool>,
     http: reqwest::Client,
+    calls: reqwest::Client,
     sessions: Sessions,
     writes: mpsc::Sender<Write>,
     quota: QuotaQueue,
@@ -186,6 +191,10 @@ impl App {
         &self.0.http
     }
 
+    fn calls(&self) -> &reqwest::Client {
+        &self.0.calls
+    }
+
     pub(crate) fn rewrites(&self) -> &Rewrites {
         &self.0.rewrites
     }
@@ -281,7 +290,7 @@ impl App {
         .map_err(|error| store::Error::Invalid(error.to_string()))?
     }
 
-    async fn refreshed(&self, account: Account, force: bool) -> Result<Account, String> {
+    async fn refreshed(&self, account: Account, force: bool) -> Result<Account, RefreshError> {
         let kind = account.kind;
         let now = clock::now();
         if !kind.refreshes() || (!force && !provider::needs_refresh(kind, &account.secret, now)) {
@@ -294,8 +303,10 @@ impl App {
         let current = self
             .db(move |store| store.account_secret(&id))
             .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("{} removed during refresh", account.name))?;
+            .map_err(|error| RefreshError::Failed(error.to_string()))?
+            .ok_or_else(|| {
+                RefreshError::Unusable(format!("{} removed during refresh", account.name))
+            })?;
 
         if current != account.secret && (!force || !provider::needs_refresh(kind, &current, now)) {
             return Ok(Account {
@@ -304,15 +315,17 @@ impl App {
             });
         }
 
-        match provider::refresh(self.http(), kind, &current).await {
+        match provider::refresh(self.calls(), kind, &current).await {
             Ok(fresh) => {
                 let id = account.id.clone();
                 let expected = current;
                 let saved = self
                     .db(move |store| store.compare_and_swap_secret(&id, &expected, &fresh))
                     .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("{} removed during refresh", account.name))?;
+                    .map_err(|error| RefreshError::Failed(error.to_string()))?
+                    .ok_or_else(|| {
+                        RefreshError::Unusable(format!("{} removed during refresh", account.name))
+                    })?;
                 Ok(Account {
                     secret: saved,
                     ..account
@@ -327,9 +340,29 @@ impl App {
                     },
                 )
                 .await;
-                Err(format!("{} inactive: {reason}", account.name))
+                Err(RefreshError::Unusable(format!(
+                    "{} inactive: {reason}",
+                    account.name
+                )))
             }
-            Err(error) => Err(format!("{} refresh failed: {error}", account.name)),
+            Err(error) => Err(RefreshError::Failed(format!(
+                "{} refresh failed: {error}",
+                account.name
+            ))),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RefreshError {
+    Unusable(String),
+    Failed(String),
+}
+
+impl RefreshError {
+    fn into_reason(self) -> String {
+        match self {
+            Self::Unusable(reason) | Self::Failed(reason) => reason,
         }
     }
 }
@@ -349,7 +382,8 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
     });
     let app = App(Arc::new(Inner {
         pool: Arc::new(StorePool::new(db)),
-        http: reqwest::Client::builder().build()?,
+        http: provider::forward_client()?,
+        calls: provider::call_client()?,
         sessions: Sessions::default(),
         writes,
         quota: QuotaQueue::new(quota_tx),
@@ -376,25 +410,11 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
     });
     let admin = crate::web::router_with_events(
         home.to_owned(),
-        app.http().clone(),
+        app.calls().clone(),
         log_events,
         shutdown_rx,
     );
-    let router = Router::new()
-        .route("/v1/messages", post(messages))
-        .route("/v1/messages/count_tokens", post(count_tokens))
-        .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(chat))
-        .route("/v1/models", get(models))
-        .route("/v1/models/{id}", get(model))
-        .route("/codex/models", get(codex_models))
-        .route("/healthz", get(async || "ok"))
-        .route(
-            "/admin/",
-            get(async || axum::response::Redirect::to("/admin")),
-        )
-        .with_state(app)
-        .nest("/admin", admin);
+    let router = api_routes().with_state(app).nest("/admin", admin);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(listen, "OpenGateway listening");
     axum::serve(listener, router)
@@ -409,6 +429,23 @@ pub(crate) async fn run(home: &Path, listen: &str) -> anyhow::Result<()> {
         tracing::warn!("database writer panicked");
     }
     Ok(())
+}
+
+fn api_routes() -> Router<App> {
+    Router::new()
+        .route("/v1/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/v1/responses", post(responses))
+        .route("/v1/chat/completions", post(chat))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model))
+        .route("/codex/models", get(codex_models))
+        .route("/healthz", get(async || "ok"))
+        .route(
+            "/admin/",
+            get(async || axum::response::Redirect::to("/admin")),
+        )
 }
 
 async fn quota_loop(
@@ -453,22 +490,22 @@ async fn refresh_quota_once(app: &App, account_id: &AccountId) {
     let account = match app.refreshed(account, false).await {
         Ok(account) => account,
         Err(error) => {
-            app.record_usage_error(account_id, error);
+            app.record_usage_error(account_id, error.into_reason());
             return;
         }
     };
-    let Some(first) = provider::query_usage(app.http(), &account).await else {
+    let Some(first) = provider::query_usage(app.calls(), &account).await else {
         return;
     };
     let outcome = match first {
         Ok(usage) => Ok(usage),
         Err(ref error) if ops::is_unauthorized(error) && account.kind.refreshes() => {
             match app.refreshed(account, true).await {
-                Ok(fresh) => match provider::query_usage(app.http(), &fresh).await {
+                Ok(fresh) => match provider::query_usage(app.calls(), &fresh).await {
                     Some(result) => result.map_err(|err| err.to_string()),
                     None => return,
                 },
-                Err(error) => Err(error),
+                Err(error) => Err(error.into_reason()),
             }
         }
         Err(error) => Err(error.to_string()),
@@ -556,22 +593,22 @@ fn write_loop(
 async fn messages(
     AxumState(app): AxumState<App>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
-    generate(&app, Api::Messages, Api::Messages.path(), &headers, &body).await
+    generate(&app, Api::Messages, Api::Messages.path(), &headers, body).await
 }
 
 async fn count_tokens(
     AxumState(app): AxumState<App>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
     generate(
         &app,
         Api::Messages,
         "/v1/messages/count_tokens",
         &headers,
-        &body,
+        body,
     )
     .await
 }
@@ -579,13 +616,17 @@ async fn count_tokens(
 async fn responses(
     AxumState(app): AxumState<App>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
-    generate(&app, Api::Responses, Api::Responses.path(), &headers, &body).await
+    generate(&app, Api::Responses, Api::Responses.path(), &headers, body).await
 }
 
-async fn chat(AxumState(app): AxumState<App>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    generate(&app, Api::Chat, Api::Chat.path(), &headers, &body).await
+async fn chat(
+    AxumState(app): AxumState<App>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response<Body> {
+    generate(&app, Api::Chat, Api::Chat.path(), &headers, body).await
 }
 
 async fn models(AxumState(app): AxumState<App>, headers: HeaderMap) -> Response<Body> {
@@ -666,14 +707,18 @@ async fn generate(
     api: Api,
     path: &str,
     headers: &HeaderMap,
-    body: &Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
     let started = Instant::now();
     let now = clock::now();
     let Some((key_id, key_name)) = authenticate(app, headers).await else {
         return error_response(api, &unauthorized(), &blank_trace());
     };
-    let peeked = match peek(api, body) {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return error_response(api, &body_rejected(&rejection), &blank_trace()),
+    };
+    let peeked = match peek(api, &body) {
         Ok(peeked) => peeked,
         Err(error) => {
             let body = ErrorBody::new(400, ErrorKind::InvalidRequest, error.to_string());
@@ -729,7 +774,7 @@ async fn generate(
         api,
         path,
         headers,
-        body,
+        body: &body,
         peek: &peeked,
     };
     let mut skip: Vec<AccountId> = Vec::new();
@@ -765,7 +810,12 @@ async fn generate(
                 }
             });
         let Some(choice) = choice else {
-            let body = no_candidate(api, &peeked.model, failure.as_ref());
+            let body = no_candidate(
+                api,
+                &peeked.model,
+                failure.as_ref(),
+                moved_because.as_deref(),
+            );
             return reject(app, api, &body, base, started);
         };
         let Some(account) = accounts.iter().find(|a| a.id == choice.account).cloned() else {
@@ -779,10 +829,18 @@ async fn generate(
         };
         let account = match app.refreshed(account, false).await {
             Ok(account) => account,
-            Err(reason) => {
+            Err(RefreshError::Unusable(reason)) => {
                 skip.push(choice.account.clone());
                 moved_because = Some(reason);
                 continue;
+            }
+            Err(RefreshError::Failed(reason)) => {
+                let row = LogRow {
+                    account_id: Some(choice.account.clone()),
+                    ..base
+                };
+                let body = ErrorBody::new(502, ErrorKind::Server, reason);
+                return reject(app, api, &body, row, started);
             }
         };
         let upstream = forward::upstream_for(&account, api);
@@ -821,9 +879,21 @@ async fn generate(
             Outcome::Done(response) => return response,
             Outcome::Unauthorized if !retried_auth.contains(&account.id) => {
                 retried_auth.push(account.id.clone());
-                if let Err(reason) = app.refreshed(account.clone(), true).await {
-                    skip.push(account.id.clone());
-                    moved_because = Some(reason);
+                match app.refreshed(account.clone(), true).await {
+                    Ok(_) => {}
+                    Err(RefreshError::Unusable(reason)) => {
+                        skip.push(account.id.clone());
+                        moved_because = Some(reason);
+                    }
+                    Err(RefreshError::Failed(reason)) => {
+                        let row = LogRow {
+                            account_id: Some(account.id.clone()),
+                            account: Some(account.name.clone()),
+                            ..base
+                        };
+                        let body = ErrorBody::new(502, ErrorKind::Server, reason);
+                        return reject(app, api, &body, row, started);
+                    }
                 }
             }
             Outcome::Unauthorized => {
@@ -870,7 +940,12 @@ fn reason_text(reason: &Reason, because: Option<&str>, accounts: &[Account], now
     }
 }
 
-fn no_candidate(api: Api, model: &str, failure: Option<&NoCandidate>) -> ErrorBody {
+fn no_candidate(
+    api: Api,
+    model: &str,
+    failure: Option<&NoCandidate>,
+    because: Option<&str>,
+) -> ErrorBody {
     match failure {
         Some(NoCandidate::Limited { reset_at }) => {
             let reset_at = *reset_at;
@@ -886,6 +961,14 @@ fn no_candidate(api: Api, model: &str, failure: Option<&NoCandidate>) -> ErrorBo
                 ..ErrorBody::new(429, ErrorKind::UsageLimit, message)
             }
         }
+        Some(NoCandidate::Unavailable) => ErrorBody::new(
+            503,
+            ErrorKind::Server,
+            format!(
+                "no usable account for {model}: {}",
+                because.unwrap_or("every account serving it is inactive")
+            ),
+        ),
         Some(NoCandidate::Unsupported(feature)) => {
             ErrorBody::rejected(&catalog::rejection(*feature), api)
         }
@@ -895,6 +978,19 @@ fn no_candidate(api: Api, model: &str, failure: Option<&NoCandidate>) -> ErrorBo
             format!("model not found: {model}"),
         ),
     }
+}
+
+fn body_rejected(rejection: &BytesRejection) -> ErrorBody {
+    let status = rejection.status();
+    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        format!(
+            "request body is larger than {} MiB",
+            MAX_REQUEST_BYTES / (1024 * 1024)
+        )
+    } else {
+        rejection.body_text()
+    };
+    ErrorBody::new(status.as_u16(), ErrorKind::InvalidRequest, message)
 }
 
 fn reject(app: &App, api: Api, body: &ErrorBody, base: LogRow, started: Instant) -> Response<Body> {
@@ -977,9 +1073,201 @@ fn api_name(api: Api) -> &'static str {
 mod tests {
     use super::*;
     use crate::account::Secret;
+    use crate::catalog::Capabilities;
+    use crate::id::Name;
     use crate::provider::{Kind, Method, Provider};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tower::ServiceExt as _;
+
+    const TEST_KEY: &str = "og_test";
+
+    fn temp_home(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "opengateway-serve-{label}-{}-{}",
+            std::process::id(),
+            AccountId::generate().unwrap()
+        ))
+    }
+
+    fn test_account(name: &str, kind: Kind, secret: Secret, created_at: i64) -> Account {
+        Account {
+            id: AccountId::generate().unwrap(),
+            name: name.to_owned(),
+            kind,
+            secret,
+            state: State::Active,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at,
+        }
+    }
+
+    fn test_app(home: &Path, accounts: &[Account]) -> (App, mpsc::Receiver<Write>) {
+        let db = crate::home::database(home).unwrap();
+        let mut store = Store::open(&db).unwrap();
+        store
+            .insert_key(
+                &KeyId::generate().unwrap(),
+                &Name::parse("test").unwrap(),
+                &key::hash(TEST_KEY),
+                0,
+            )
+            .unwrap();
+        for account in accounts {
+            store.insert_account(account).unwrap();
+            store
+                .replace_catalog(&account.id, &[("m".to_owned(), Capabilities::default())], 0)
+                .unwrap();
+        }
+        let (writes, receiver) = mpsc::channel(64);
+        let (quota_tx, _) = mpsc::channel(8);
+        let app = App(Arc::new(Inner {
+            pool: Arc::new(StorePool::new(db)),
+            http: reqwest::Client::new(),
+            calls: reqwest::Client::new(),
+            sessions: Sessions::default(),
+            writes,
+            quota: QuotaQueue::new(quota_tx),
+            rewrites: Rewrites::default(),
+        }));
+        (app, receiver)
+    }
+
+    fn post_messages(body: impl Into<Body>) -> http::Request<Body> {
+        http::Request::post("/v1/messages")
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_KEY}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.into())
+            .unwrap()
+    }
+
+    async fn send(app: &App, request: http::Request<Body>) -> Response<Body> {
+        api_routes()
+            .with_state(app.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    async fn error_of(response: Response<Body>) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn closed_port_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    #[tokio::test]
+    async fn accepts_request_bodies_larger_than_two_megabytes() {
+        let home = temp_home("large-body");
+        let (app, _writes) = test_app(&home, &[]);
+        let body = serde_json::json!({
+            "model": "missing",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "a".repeat(3 * 1024 * 1024)}],
+        });
+
+        let (status, error) = error_of(send(&app, post_messages(body.to_string())).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error["error"]["type"], "not_found_error");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_request_bodies_with_an_api_error() {
+        let home = temp_home("oversized-body");
+        let (app, _writes) = test_app(&home, &[]);
+
+        let request = post_messages(vec![b' '; MAX_REQUEST_BYTES + 1]);
+        let (status, error) = error_of(send(&app, request).await).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn returns_a_transient_refresh_failure_without_moving_accounts() {
+        let home = temp_home("refresh-failure");
+        let devin = test_account(
+            "devin-1",
+            Kind::new(Provider::Devin, Method::Oauth).unwrap(),
+            Secret::Devin {
+                api_key: "devin-session-token$test".to_owned(),
+                user_jwt: "jwt".to_owned(),
+                expires_at: 0,
+                server_url: Some(closed_port_url().await),
+            },
+            0,
+        );
+        let custom = test_account(
+            "custom-1",
+            Kind::new(Provider::Custom, Method::Custom).unwrap(),
+            Secret::Custom {
+                url: closed_port_url().await,
+                api: "messages".to_owned(),
+                key: None,
+            },
+            1,
+        );
+        let (app, _writes) = test_app(&home, &[devin, custom]);
+        let body = r#"{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
+
+        let (status, error) = error_of(send(&app, post_messages(body)).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("devin-1 refresh failed"), "{message}");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn aborts_the_client_body_when_the_upstream_stream_breaks() {
+        let home = temp_home("broken-stream");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 1000\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream
+                .write_all(b"event: ping\ndata: {\"type\":\"ping\"}\n\n")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let custom = test_account(
+            "custom-1",
+            Kind::new(Provider::Custom, Method::Custom).unwrap(),
+            Secret::Custom {
+                url,
+                api: "messages".to_owned(),
+                key: None,
+            },
+            0,
+        );
+        let (app, _writes) = test_app(&home, &[custom]);
+        let body = r#"{"model":"m","max_tokens":1,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+
+        let response = send(&app, post_messages(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     #[test]
     fn quota_queue_enforces_in_flight_and_cooldown() {
@@ -1062,6 +1350,7 @@ mod tests {
         let app = App(Arc::new(Inner {
             pool: Arc::new(StorePool::new(db.clone())),
             http: reqwest::Client::new(),
+            calls: reqwest::Client::new(),
             sessions: Sessions::default(),
             writes,
             quota: QuotaQueue::new(quota_tx),

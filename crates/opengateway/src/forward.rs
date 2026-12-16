@@ -743,7 +743,7 @@ fn passthrough(
                 Some(Err(error)) => {
                     finisher.failure = Some(error.to_string());
                     finisher.finish();
-                    None
+                    Some((Err(std::io::Error::other(error)), (upstream, finisher)))
                 }
                 None => {
                     finisher.finish();

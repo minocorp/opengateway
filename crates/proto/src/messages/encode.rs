@@ -91,12 +91,11 @@ pub fn encode_request(request: &Request, options: &EncodeOptions) -> EncodeResul
 }
 
 fn encode_thinking(request: &Request) -> Option<ThinkingOut> {
-    match request.thinking {
-        Some(Thinking::Adaptive) => Some(ThinkingOut::Adaptive),
-        Some(Thinking::Enabled { budget_tokens }) => Some(ThinkingOut::Enabled { budget_tokens }),
-        Some(Thinking::Disabled) => Some(ThinkingOut::Disabled),
-        None => request.reasoning_summary.then_some(ThinkingOut::Adaptive),
-    }
+    request.thinking.map(|thinking| match thinking {
+        Thinking::Adaptive => ThinkingOut::Adaptive,
+        Thinking::Enabled { budget_tokens } => ThinkingOut::Enabled { budget_tokens },
+        Thinking::Disabled => ThinkingOut::Disabled,
+    })
 }
 
 fn encode_tools(tools: &[Tool]) -> Result<Vec<ToolOut<'_>>, Rejection> {

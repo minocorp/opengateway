@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use proto::features::{Feature, Features};
 use proto::ir::Effort;
 
-use crate::account::Account;
+use crate::account::{Account, State};
 use crate::catalog::Catalog;
 use crate::id::AccountId;
 use crate::provider::Billing;
@@ -61,6 +61,7 @@ pub(crate) struct Choice {
 pub(crate) enum NoCandidate {
     UnknownModel,
     Limited { reset_at: Option<i64> },
+    Unavailable,
     Unsupported(Feature),
 }
 
@@ -94,8 +95,15 @@ pub(crate) fn select(
         .filter(|a| !query.skip.contains(&a.id))
         .collect();
     if usable.is_empty() {
-        return Err(NoCandidate::Limited {
-            reset_at: earliest_block_reset(&serving, query.now),
+        let limited = serving
+            .iter()
+            .any(|a| matches!(a.state, State::Active) && !a.is_usable_for(query.model, query.now));
+        return Err(if limited {
+            NoCandidate::Limited {
+                reset_at: earliest_block_reset(&serving, query.now),
+            }
+        } else {
+            NoCandidate::Unavailable
         });
     }
     let mut capable: Vec<&Account> = usable
@@ -381,6 +389,23 @@ mod tests {
                 reset_at: Some(300)
             }
         );
+    }
+
+    #[test]
+    fn reports_unavailable_when_every_serving_account_is_inactive() {
+        let mut a = account("a", Method::Oauth, None, 0);
+        a.state = State::Inactive {
+            reason: "refresh failed".to_owned(),
+        };
+        let accounts = vec![a];
+        let features = Features::default();
+        let err = select(
+            query(&features, None, &[]),
+            &accounts,
+            &catalog(&accounts, "m"),
+        )
+        .unwrap_err();
+        assert_eq!(err, NoCandidate::Unavailable);
     }
 
     #[test]

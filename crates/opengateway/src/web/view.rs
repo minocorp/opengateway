@@ -183,6 +183,13 @@ pub(super) fn route(result: Result<Choice, NoCandidate>, accounts: &[Account]) -
             message: "All accounts limited".to_owned(),
             reset_at,
         },
+        Err(NoCandidate::Unavailable) => RouteInfo {
+            target_id: None,
+            target: None,
+            blocked: true,
+            message: "All accounts inactive".to_owned(),
+            reset_at: None,
+        },
         Err(NoCandidate::UnknownModel | NoCandidate::Unsupported(_)) => RouteInfo {
             target_id: None,
             target: None,

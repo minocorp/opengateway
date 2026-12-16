@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -114,6 +116,24 @@ pub(super) const LOG_SELECT: &str = "
     l.duration_ms
 ";
 
+// Upstream credentials are stored in plain text. SQLite creates the -wal and -shm files with the
+// permissions of the database file, so restricting it before WAL mode starts covers all three.
+// https://sqlite.org/src/file?name=src/os_unix.c (findCreateFileMode)
+fn restrict_permissions(db: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        let path = PathBuf::from(name);
+        match std::fs::set_permissions(&path, Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "could not restrict database permissions");
+            }
+        }
+    }
+}
+
 pub(super) const LOG_FROM: &str = "
     FROM log l
     LEFT JOIN keys k ON k.id = l.key_id
@@ -123,6 +143,7 @@ pub(super) const LOG_FROM: &str = "
 impl Store {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut conn = Connection::open(path)?;
+        restrict_permissions(path);
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -925,6 +946,20 @@ mod tests {
 
     fn store() -> Store {
         Store::open(&db_path()).unwrap()
+    }
+
+    #[test]
+    fn restricts_database_files_to_the_owner() {
+        let path = db_path();
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        let store = Store::open(&path).unwrap();
+        store.insert_account(&account("a")).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(Path::new(&wal)), 0o600);
     }
 
     fn account(name: &str) -> Account {
