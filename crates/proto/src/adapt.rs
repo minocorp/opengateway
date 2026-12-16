@@ -321,6 +321,9 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
             for part in std::mem::take(&mut request.system) {
                 match part {
                     Part::Text(text) if text.trim() == CLAUDE_CODE_IDENTITY => {
+                        if kept_identity || text != CLAUDE_CODE_IDENTITY {
+                            changed = true;
+                        }
                         kept_identity = true;
                     }
                     Part::Text(text) if text.trim().is_empty() => {
@@ -815,6 +818,12 @@ fn wire_thinking(upstream: UpstreamKind) -> &'static [ThinkingKind] {
 }
 
 fn adapt_thinking(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
+    if request.thinking.is_none()
+        && request.reasoning_summary
+        && target.upstream == UpstreamKind::Messages
+    {
+        request.thinking = Some(Thinking::Adaptive);
+    }
     let Some(thinking) = request.thinking else {
         return;
     };
@@ -1410,5 +1419,45 @@ mod tests {
                 Note::SamplingDropped,
             ]
         );
+    }
+
+    #[test]
+    fn maps_reasoning_summary_to_adaptive_thinking_for_messages() {
+        let mut req = base_request();
+        req.reasoning_summary = true;
+
+        let adapted = adapt(&mut req, &base_target(UpstreamKind::Messages));
+        assert_eq!(req.thinking, Some(Thinking::Adaptive));
+        assert_eq!(adapted.notes, []);
+    }
+
+    #[test]
+    fn drops_reasoning_summary_with_a_note_when_messages_target_lacks_adaptive() {
+        let mut req = base_request();
+        req.reasoning_summary = true;
+        let mut target = base_target(UpstreamKind::Messages);
+        target.supported_thinking = Some(vec![ThinkingKind::Enabled, ThinkingKind::Disabled]);
+
+        let adapted = adapt(&mut req, &target);
+        assert_eq!(req.thinking, None);
+        assert_eq!(adapted.notes, vec![Note::ThinkingDropped]);
+    }
+
+    #[test]
+    fn notes_duplicate_claude_code_identity_blocks() {
+        let mut req = base_request();
+        req.system = vec![
+            Part::Text(CLAUDE_CODE_IDENTITY.to_owned()),
+            Part::Text(format!(" {CLAUDE_CODE_IDENTITY}\n")),
+        ];
+        let mut target = base_target(UpstreamKind::Messages);
+        target.identity = IdentityPolicy::RequireClaudeCode;
+
+        let adapted = adapt(&mut req, &target);
+        assert_eq!(
+            req.system,
+            vec![Part::Text(CLAUDE_CODE_IDENTITY.to_owned())]
+        );
+        assert_eq!(adapted.notes, vec![Note::SystemPromptNormalized]);
     }
 }

@@ -529,7 +529,7 @@ fn snapshot_encoded_media_and_redacted_reasoning() {
         text_message(Role::Assistant, "done"),
     ]);
     request.tools.clear();
-    request.reasoning_summary = true;
+    request.thinking = Some(Thinking::Adaptive);
     request.stream = false;
     assert_snapshot!("encoded_media_and_redacted_reasoning", encode(&request));
 }
