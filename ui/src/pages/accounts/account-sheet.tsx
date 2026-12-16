@@ -6,7 +6,7 @@ import { type FormEvent, type ReactNode, useState } from "react";
 import { refreshAccountModels, refreshUsage, removeAccount, rename, signInAgain, unblock } from "@/api/actions";
 import { errorMessage } from "@/api/client";
 import { account as accountQuery } from "@/api/queries";
-import type { AccountDetailBody, Period } from "@/api/types";
+import type { AccountDetailBody, AccountState, Period } from "@/api/types";
 import { QuotaChart, windowColors } from "@/charts/quota-chart";
 import { KeyValue, KeyValueGrid } from "@/components/key-value";
 import { PERIOD_SECS, PeriodTabs } from "@/components/period-tabs";
@@ -22,7 +22,8 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetBody, SheetContent, SheetFooter, SheetHeader } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { timeLabels } from "@/lib/axis";
-import { ago, clock, clockSeconds, count, dayClock, percent, resetTime, seconds } from "@/lib/format";
+import { ago, clock, clockSeconds, count, dayClock, percent, resetTime, seconds, span } from "@/lib/format";
+import { cn } from "@/lib/utils";
 
 import { SignInDialog } from "./sign-in";
 
@@ -108,7 +109,7 @@ function AccountDetail({
           <KeyValue label="Added">{dayClock(detail.created_at)}</KeyValue>
           <KeyValue label="Usage read">{detail.read_at ? ago(detail.read_at, detail.now) : "—"}</KeyValue>
         </KeyValueGrid>
-        {detail.state.tone !== "ok" ? <p className="rounded-[10px] bg-muted px-3.5 py-3 text-subtle-foreground">{detail.state.text}</p> : null}
+        {detail.state.tone !== "ok" ? <StateNote state={detail.state} now={detail.now} /> : null}
         {detail.usage_error ? <p className="rounded-[10px] bg-warn-soft px-3.5 py-3 text-warn">{detail.usage_error}</p> : null}
         {detail.quota.length ? <Quota detail={detail} range={range} onRange={onRange} /> : null}
         <Block title="Last 24 hours">
@@ -242,6 +243,23 @@ function Quota({ detail, range, onRange }: { detail: AccountDetailBody; range: P
         when={(ts) => (range === "24h" ? clock(ts) : dayClock(ts))}
       />
     </Block>
+  );
+}
+
+const NOTE_TONE: Record<AccountState["tone"], string> = {
+  ok: "bg-ok-soft text-ok",
+  warn: "bg-warn-soft text-warn",
+  bad: "bg-bad-soft text-bad",
+  idle: "bg-muted text-subtle-foreground",
+};
+
+function StateNote({ state, now }: { state: AccountState; now: number }) {
+  const until = state.reset_at && state.reset_at > now ? ` until ${resetTime(state.reset_at, now)} (${span(state.reset_at - now)})` : "";
+  return (
+    <p className={cn("rounded-[10px] px-3.5 py-3", NOTE_TONE[state.tone])}>
+      {state.text}
+      {until}
+    </p>
   );
 }
 
