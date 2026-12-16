@@ -5,6 +5,7 @@ import { addAccount, type NewAccount } from "@/api/actions";
 import { errorMessage } from "@/api/client";
 import { methods as methodsQuery } from "@/api/queries";
 import type { MethodOption } from "@/api/types";
+import { ProviderIcon } from "@/components/provider-icon";
 import { useAction } from "@/components/use-action";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -96,21 +97,28 @@ export function AddAccountDialog({
                     <legend className="mb-2 font-medium">Provider</legend>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                       {providers.map((entry) => (
-                        <button
+                        <label
                           key={entry.provider}
-                          type="button"
-                          aria-pressed={entry.provider === current.provider}
-                          onClick={() => {
-                            setProvider(entry.provider);
-                            setMethodKey("");
-                          }}
                           className={cn(
-                            "flex h-11 items-center rounded-[10px] border px-3.5 text-left font-semibold outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                            entry.provider === current.provider ? "border-foreground ring-1 ring-foreground" : "hover:bg-muted",
+                            "flex h-11 cursor-pointer items-center gap-2.5 rounded-[10px] border px-3.5 font-semibold has-focus-visible:outline-1 has-focus-visible:outline-offset-2 has-focus-visible:outline-(--focus)",
+                            entry.provider === current.provider ? "border-foreground" : "hover:bg-muted",
+                            entry.provider === "custom" && "col-span-full",
                           )}
                         >
+                          <input
+                            type="radio"
+                            name="provider"
+                            value={entry.provider}
+                            checked={entry.provider === current.provider}
+                            onChange={() => {
+                              setProvider(entry.provider);
+                              setMethodKey("");
+                            }}
+                            className="sr-only"
+                          />
+                          <ProviderIcon provider={entry.provider} />
                           {entry.title}
-                        </button>
+                        </label>
                       ))}
                     </div>
                   </fieldset>

@@ -35,7 +35,7 @@ export function DialogHeader({ children, className }: { children: ReactNode; cla
       <DialogPrimitive.Title className="text-base font-semibold">{children}</DialogPrimitive.Title>
       <DialogPrimitive.Close
         aria-label="Close"
-        className="ml-auto inline-flex size-8 items-center justify-center rounded-md text-subtle-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        className="ml-auto inline-flex size-8 items-center justify-center rounded-md text-subtle-foreground hover:bg-accent"
       >
         <XIcon className="size-4" />
       </DialogPrimitive.Close>

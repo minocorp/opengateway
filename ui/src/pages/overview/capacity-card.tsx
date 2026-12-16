@@ -1,5 +1,6 @@
 import type { ProviderCapacity } from "@/api/types";
 import { QuotaChart, windowColors } from "@/charts/quota-chart";
+import { ProviderIcon } from "@/components/provider-icon";
 import { Badge } from "@/components/ui/badge";
 import { timeLabels } from "@/lib/axis";
 import { clock, dayClock, percent, resetTime } from "@/lib/format";
@@ -10,7 +11,10 @@ export function CapacityCard({ pool, from, now }: { pool: ProviderCapacity; from
   return (
     <section className="flex h-full min-w-0 flex-col gap-3.5 rounded-xl border bg-background p-4 shadow-xs">
       <div className="flex min-h-[22px] flex-wrap items-center gap-x-2 gap-y-1">
-        <h3 className="font-semibold">{pool.title}</h3>
+        <h3 className="flex items-center gap-2 font-semibold">
+          <ProviderIcon provider={pool.provider} />
+          {pool.title}
+        </h3>
         <span className="text-xs text-muted-foreground">
           {pool.accounts} {pool.accounts === 1 ? "account" : "accounts"}
         </span>
@@ -27,7 +31,7 @@ export function CapacityCard({ pool, from, now }: { pool: ProviderCapacity; from
               <span className="truncate">{line.label}</span>
             </span>
             <span className="text-2xl leading-[1.15] font-semibold tracking-[-0.02em]">{percent(line.used)}</span>
-            <span className="h-4 font-mono text-[11px] text-muted-foreground">
+            <span className="h-4 text-[11px] text-muted-foreground tabular-nums">
               {line.reset_at ? resetTime(line.reset_at, now) : ""}
             </span>
           </div>

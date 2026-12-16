@@ -9,6 +9,8 @@ import { cn } from "@/lib/utils";
 
 import { NAV } from "./nav";
 
+const SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K" : "Ctrl K";
+
 export function Brand() {
   return (
     <div className="flex items-center gap-2.5 px-1.5 py-1">
@@ -29,7 +31,7 @@ export function Sidebar({ touch, onNavigate, onSearch }: { touch?: boolean; onNa
     ...accounts(),
     select: (body) => body.accounts.filter((account) => account.state.tone === "bad" || account.state.tone === "warn").length,
   }).data;
-  const row = cn("flex items-center gap-2.5 rounded-[7px] px-2 text-subtle-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 hover:bg-sidebar-accent hover:text-foreground", touch ? "h-11" : "h-8");
+  const row = cn("flex items-center gap-2.5 rounded-[7px] px-2 text-subtle-foreground hover:bg-sidebar-accent hover:text-foreground", touch ? "h-11" : "h-8");
   const icon = touch ? "size-[18px]" : "size-4";
   const logout = async () => {
     await signOut().catch(() => undefined);
@@ -44,11 +46,11 @@ export function Sidebar({ touch, onNavigate, onSearch }: { touch?: boolean; onNa
           <button
             type="button"
             onClick={onSearch}
-            className="flex h-8 items-center gap-2 rounded-md border bg-background px-2 text-muted-foreground shadow-xs outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
+            className="flex h-8 items-center gap-2 rounded-md border bg-background px-2 text-muted-foreground shadow-xs hover:text-foreground"
           >
             <SearchIcon className="size-3.5" />
             Search
-            <kbd className="ml-auto font-mono text-[11px]">⌘K</kbd>
+            <kbd className="ml-auto font-sans text-[11px]">{SHORTCUT}</kbd>
           </button>
         </>
       )}

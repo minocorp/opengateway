@@ -39,7 +39,7 @@ export function SheetHeader({ children, title }: { children?: ReactNode; title: 
       {children}
       <SheetPrimitive.Close
         aria-label="Close"
-        className="ml-auto inline-flex size-9 shrink-0 items-center justify-center rounded-md text-subtle-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        className="ml-auto inline-flex size-9 shrink-0 items-center justify-center rounded-md text-subtle-foreground hover:bg-accent"
       >
         <XIcon className="size-4" />
       </SheetPrimitive.Close>

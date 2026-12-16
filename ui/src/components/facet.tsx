@@ -27,7 +27,7 @@ export function Facet({
       )}
     >
       <Popover.Root open={open} onOpenChange={setOpen}>
-        <Popover.Trigger className="inline-flex h-full items-center gap-1.5 rounded-[inherit] px-2.5 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+        <Popover.Trigger className="inline-flex h-full items-center gap-1.5 rounded-[inherit] px-2.5">
           {value ? null : <PlusIcon className="size-3.5" />}
           {label}
           {value ? (

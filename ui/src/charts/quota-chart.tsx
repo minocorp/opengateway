@@ -41,7 +41,7 @@ export function QuotaChart({
       label="Quota used"
       xLabels={xLabels}
       slots={slots}
-      grid={[0.005, 0.5]}
+      grid={[0, 0.5]}
       tip={(index) => {
         const at = first?.points[index]?.[0];
         return (

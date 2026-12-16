@@ -24,7 +24,7 @@ export function SearchInput({
   return (
     <label
       className={cn(
-        "flex h-11 min-w-0 items-center gap-2 rounded-[10px] border bg-background px-2.5 text-muted-foreground shadow-xs focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/30 md:h-8 md:w-[240px] md:rounded-md",
+        "flex h-11 min-w-0 items-center gap-2 rounded-[10px] border bg-background px-2.5 text-muted-foreground shadow-xs transition-[border-color] focus-within:border-ring md:h-8 md:w-[240px] md:rounded-md",
         className,
       )}
     >
