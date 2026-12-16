@@ -79,6 +79,7 @@ export function makeRouter(client: QueryClient) {
     context: { client },
     defaultPreload: "intent",
     scrollRestoration: true,
+    getScrollRestorationKey: (location) => location.pathname,
     scrollToTopSelectors: ['[data-scroll-restoration-id="content"]'],
     defaultNotFoundComponent: () => null,
   });
