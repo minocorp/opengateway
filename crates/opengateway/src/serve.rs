@@ -786,7 +786,12 @@ async fn generate(
                 }
             });
         let Some(choice) = choice else {
-            let body = no_candidate(api, &peeked.model, failure.as_ref());
+            let body = no_candidate(
+                api,
+                &peeked.model,
+                failure.as_ref(),
+                moved_because.as_deref(),
+            );
             return reject(app, api, &body, base, started);
         };
         let Some(account) = accounts.iter().find(|a| a.id == choice.account).cloned() else {
@@ -891,7 +896,12 @@ fn reason_text(reason: &Reason, because: Option<&str>, accounts: &[Account], now
     }
 }
 
-fn no_candidate(api: Api, model: &str, failure: Option<&NoCandidate>) -> ErrorBody {
+fn no_candidate(
+    api: Api,
+    model: &str,
+    failure: Option<&NoCandidate>,
+    because: Option<&str>,
+) -> ErrorBody {
     match failure {
         Some(NoCandidate::Limited { reset_at }) => {
             let reset_at = *reset_at;
@@ -907,6 +917,14 @@ fn no_candidate(api: Api, model: &str, failure: Option<&NoCandidate>) -> ErrorBo
                 ..ErrorBody::new(429, ErrorKind::UsageLimit, message)
             }
         }
+        Some(NoCandidate::Unavailable) => ErrorBody::new(
+            503,
+            ErrorKind::Server,
+            format!(
+                "no usable account for {model}: {}",
+                because.unwrap_or("every account serving it is inactive")
+            ),
+        ),
         Some(NoCandidate::Unsupported(feature)) => {
             ErrorBody::rejected(&catalog::rejection(*feature), api)
         }
