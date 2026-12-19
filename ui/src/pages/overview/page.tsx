@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { PlusIcon, UsersIcon } from "lucide-react";
+import { ChartLineIcon, PlusIcon, UsersIcon } from "lucide-react";
 
 import { errorMessage } from "@/api/client";
 import { overview } from "@/api/queries";
@@ -62,17 +62,21 @@ export function OverviewPage() {
               </div>
             </Section>
           ) : null}
-          <Section title="Usage">
-            <UsageStats current={body.usage.current} previous={body.usage.previous} />
-            <div className="flex flex-col gap-3 md:flex-row md:flex-wrap md:gap-4">
-              <div className="min-w-0 md:flex-[2_1_560px]">
-                <TokensChart body={body} />
+          {body.usage.current.requests ? (
+            <Section title="Usage">
+              <UsageStats current={body.usage.current} previous={body.usage.previous} />
+              <div className="flex flex-col gap-3 md:flex-row md:flex-wrap md:gap-4">
+                <div className="min-w-0 md:flex-[2_1_560px]">
+                  <TokensChart body={body} />
+                </div>
+                <div className="min-w-0 md:flex-[1_1_300px]">
+                  <TopModels models={body.usage.models} />
+                </div>
               </div>
-              <div className="min-w-0 md:flex-[1_1_300px]">
-                <TopModels models={body.usage.models} />
-              </div>
-            </div>
-          </Section>
+            </Section>
+          ) : (
+            <Empty icon={ChartLineIcon} title="No requests in this period" />
+          )}
         </>
       )}
     </Page>
