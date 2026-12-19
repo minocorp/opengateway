@@ -1,3 +1,5 @@
+mod schema;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -161,6 +163,7 @@ pub fn adapt(request: &mut Request, target: &Target) -> Adapted {
     adapt_tools(request, target, &mut notes);
     adapt_tool_descriptions(request, target, &mut notes);
     let wrapped_custom_tools = adapt_custom_tools(request, target, &mut notes);
+    adapt_tool_schemas(request, target, &mut notes);
     adapt_effort(request, target, &mut notes);
     adapt_thinking(request, target, &mut notes);
     adapt_params(request, target, &mut notes);
@@ -754,6 +757,39 @@ fn adapt_custom_tools(
         notes.push(Note::CustomToolsWrapped);
     }
     wrapped
+}
+
+// Devin hands tool schemas to Gemini models as a Gemini Schema, whose `type` is one value, and
+// answers invalid_argument when a JSON Schema type array reaches one.
+// https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta (schemas.Schema.properties.type)
+fn wire_single_schema_types(upstream: UpstreamKind) -> bool {
+    match upstream {
+        UpstreamKind::Devin => true,
+        UpstreamKind::Messages | UpstreamKind::Responses | UpstreamKind::Chat => false,
+    }
+}
+
+fn adapt_tool_schemas(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
+    if !wire_single_schema_types(target.upstream) {
+        return;
+    }
+    let mut changed = false;
+    for tool in &mut request.tools {
+        let parameters = match tool {
+            Tool::Function { parameters, .. } => parameters,
+            Tool::Custom { .. } | Tool::Hosted { .. } => continue,
+        };
+        let Some(split) = schema::split_type_arrays(parameters.as_str()) else {
+            continue;
+        };
+        if let Ok(raw) = RawJson::parse(split) {
+            *parameters = raw;
+            changed = true;
+        }
+    }
+    if changed {
+        notes.push(Note::ToolSchemasNormalized);
+    }
 }
 
 fn wire_efforts(upstream: UpstreamKind) -> &'static [Effort] {
@@ -1492,5 +1528,50 @@ mod tests {
             vec![Part::Text(CLAUDE_CODE_IDENTITY.to_owned())]
         );
         assert_eq!(adapted.notes, vec![Note::SystemPromptNormalized]);
+    }
+
+    #[test]
+    fn splits_tool_schema_type_arrays_only_for_devin() {
+        let nullable = r#"{"type":"object","properties":{"due":{"type":["string","null"]}}}"#;
+        let plain = r#"{"type": "object", "properties": {"q": {"type": "string"}}}"#;
+        let tool = |name: &str, schema: &str| Tool::Function {
+            name: name.to_owned(),
+            description: None,
+            parameters: RawJson::parse(schema.to_owned()).unwrap(),
+            strict: None,
+        };
+        let mut req = base_request();
+        req.system = vec![Part::Text("Be concise.".to_owned())];
+        req.tools = vec![tool("save", nullable), tool("search", plain)];
+
+        let mut devin = req.clone();
+        let adapted = adapt(&mut devin, &base_target(UpstreamKind::Devin));
+        assert_eq!(adapted.notes, vec![Note::ToolSchemasNormalized]);
+        let schemas: Vec<&str> = devin
+            .tools
+            .iter()
+            .map(|tool| match tool {
+                Tool::Function { parameters, .. } => parameters.as_str(),
+                Tool::Custom { .. } | Tool::Hosted { .. } => "",
+            })
+            .collect();
+        assert_eq!(
+            schemas,
+            [
+                r#"{"type":"object","properties":{"due":{"anyOf":[{"type":"string"},{"type":"null"}]}}}"#,
+                plain,
+            ]
+        );
+
+        for upstream in [
+            UpstreamKind::Messages,
+            UpstreamKind::Responses,
+            UpstreamKind::Chat,
+        ] {
+            let mut other = req.clone();
+            let adapted = adapt(&mut other, &base_target(upstream));
+            assert!(adapted.notes.is_empty(), "{upstream:?}");
+            assert_eq!(other.tools, req.tools, "{upstream:?}");
+        }
     }
 }
