@@ -970,6 +970,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paste_code_reports_a_refused_code_instead_of_expired_credentials() {
+        let server = FakeServer::start(vec![Reply {
+            status: 400,
+            body: r#"{"error":"invalid_grant","error_description":"Invalid 'code' in request."}"#
+                .to_owned(),
+        }])
+        .await;
+        let token_url = format!("{}/v1/oauth/token", server.base_url);
+        let session =
+            start_paste_code(&reqwest::Client::new(), ANTHROPIC_AUTHORIZE_URL, &token_url).unwrap();
+        let Flow::PasteCode(flow) = &session.flow else {
+            panic!("expected paste flow");
+        };
+        let pasted = format!("thecode#{}", flow.state);
+
+        let error = session.complete(async { Some(pasted) }).await.unwrap_err();
+        assert!(matches!(error, ProviderError::Status { status: 400, .. }));
+        assert_eq!(
+            error.to_string(),
+            "upstream returned status 400: invalid_grant: Invalid 'code' in request."
+        );
+    }
+
+    #[tokio::test]
     async fn paste_code_exchanges_and_rejects_foreign_state() {
         let server = FakeServer::start(vec![Reply {
             status: 200,

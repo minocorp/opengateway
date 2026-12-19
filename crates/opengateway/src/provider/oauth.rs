@@ -112,7 +112,7 @@ pub(super) fn error_code(body: &str) -> Option<String> {
         .or_else(|| value.get("code").and_then(text))
 }
 
-pub(super) fn is_expired_code(code: &str) -> bool {
+fn is_expired_code(code: &str) -> bool {
     EXPIRED_CODES
         .iter()
         .any(|expired| expired.eq_ignore_ascii_case(code))
@@ -123,6 +123,34 @@ pub(super) async fn post(
     url: &str,
     body: Body<'_>,
 ) -> Result<String, ProviderError> {
+    read_success(send(http, url, body).await?).await
+}
+
+// invalid_grant covers both a refused authorization code and a dead refresh token, so only a
+// refresh grant reads these codes as expired credentials.
+// https://www.rfc-editor.org/rfc/rfc6749#section-5.2
+pub(super) async fn refresh_grant(
+    http: &reqwest::Client,
+    url: &str,
+    body: Body<'_>,
+) -> Result<String, ProviderError> {
+    let response = send(http, url, body).await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if status.is_success() {
+        return Ok(text);
+    }
+    if error_code(&text).is_some_and(|code| is_expired_code(&code)) {
+        return Err(ProviderError::Expired);
+    }
+    Err(status_error(status.as_u16(), &text))
+}
+
+async fn send(
+    http: &reqwest::Client,
+    url: &str,
+    body: Body<'_>,
+) -> Result<reqwest::Response, ProviderError> {
     let request = http.post(url);
     let request = match body {
         Body::Form(pairs) => request
@@ -130,7 +158,7 @@ pub(super) async fn post(
             .body(form_body(pairs)),
         Body::Json(value) => request.json(value),
     };
-    read_success(request.send().await?).await
+    Ok(request.send().await?)
 }
 
 pub(super) async fn read_success(response: reqwest::Response) -> Result<String, ProviderError> {
@@ -142,12 +170,7 @@ pub(super) async fn read_success(response: reqwest::Response) -> Result<String, 
     Err(status_error(status.as_u16(), &body))
 }
 
-pub(super) fn status_error(status: u16, body: &str) -> ProviderError {
-    if let Some(code) = error_code(body)
-        && is_expired_code(&code)
-    {
-        return ProviderError::Expired;
-    }
+fn status_error(status: u16, body: &str) -> ProviderError {
     ProviderError::Status {
         status,
         body_excerpt: token_error_excerpt(body),
@@ -279,11 +302,20 @@ mod tests {
     }
 
     #[test]
-    fn expired_codes_map_to_expired() {
-        let error = status_error(400, r#"{"error":"invalid_grant"}"#);
-        assert!(matches!(error, ProviderError::Expired));
-        let error = status_error(500, r#"{"error":"server_error"}"#);
-        assert!(matches!(error, ProviderError::Status { status: 500, .. }));
+    fn token_errors_keep_the_oauth_error() {
+        let error = status_error(
+            400,
+            r#"{"error":"invalid_grant","error_description":"Invalid 'code' in request."}"#,
+        );
+        let ProviderError::Status {
+            status,
+            body_excerpt,
+        } = error
+        else {
+            panic!("expected status error");
+        };
+        assert_eq!(status, 400);
+        assert_eq!(body_excerpt, "invalid_grant: Invalid 'code' in request.");
     }
 
     #[test]
