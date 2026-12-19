@@ -1,10 +1,11 @@
 export const VIEW_WIDTH = 1000;
 
 export function niceMax(value: number): number {
-  if (value <= 0) return 1;
-  const exponent = 10 ** Math.floor(Math.log10(value));
-  const step = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((candidate) => candidate * exponent >= value) ?? 10;
-  return step * exponent;
+  const half = Math.max(1, value / 2);
+  const exponent = 10 ** Math.floor(Math.log10(half));
+  const steps = exponent < 10 ? [1, 2, 3, 4, 5, 6, 8, 10] : [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+  const step = steps.find((candidate) => candidate * exponent >= half) ?? 10;
+  return 2 * step * exponent;
 }
 
 export function linear(domain: [number, number], range: [number, number]) {
