@@ -4,6 +4,7 @@ import { type FormEvent, useState } from "react";
 import { signIn } from "@/api/actions";
 import { errorMessage } from "@/api/client";
 import { authStatus } from "@/api/queries";
+import { Logo } from "@/components/logo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -31,11 +32,7 @@ export function Login() {
     <div className="flex min-h-dvh items-center justify-center p-6">
       <form onSubmit={(event) => void submit(event)} className="flex w-full max-w-[360px] flex-col gap-5">
         <div className="flex flex-col items-center gap-3.5 text-center">
-          <div className="flex size-10 items-center justify-center rounded-[10px] bg-foreground text-sidebar">
-            <svg viewBox="0 0 24 24" className="size-[22px]" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M4 12h6M14 12h6M10 7l4 5-4 5" />
-            </svg>
-          </div>
+          <Logo className="size-8" />
           <h1 className="text-xl font-semibold">Sign in to OpenGateway</h1>
         </div>
         <div className="flex flex-col gap-3.5 rounded-2xl border bg-background p-5 shadow-xs">

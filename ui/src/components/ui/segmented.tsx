@@ -29,7 +29,7 @@ export function Segmented<T extends string>({
       value={value}
       aria-label={label}
       onValueChange={(next) => next && onChange(next as T)}
-      className={cn("flex gap-0.5 overflow-x-auto rounded-lg bg-muted p-[3px] [scrollbar-width:none]", className)}
+      className={cn("flex gap-0.5 overflow-x-auto rounded-lg bg-canvas p-[3px] [scrollbar-width:none]", className)}
     >
       {options.map((option) => (
         <ToggleGroup.Item

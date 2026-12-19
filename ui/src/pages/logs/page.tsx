@@ -129,7 +129,7 @@ export function LogsPage() {
           })}
         </ul>
       ) : (
-        <div ref={setList} className="overflow-x-auto rounded-xl border bg-background shadow-xs">
+        <div ref={setList} className="overflow-x-auto rounded-xl border bg-background">
           <table className="w-full min-w-[760px] table-fixed border-separate border-spacing-0">
             <thead>
               <tr>

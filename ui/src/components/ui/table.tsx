@@ -3,7 +3,7 @@ import type { ComponentProps } from "react";
 import { cn } from "@/lib/utils";
 
 export function TableFrame({ className, ...props }: ComponentProps<"div">) {
-  return <div className={cn("overflow-x-auto rounded-xl border bg-background shadow-xs", className)} {...props} />;
+  return <div className={cn("overflow-x-auto rounded-xl border bg-background", className)} {...props} />;
 }
 
 export function Table({ className, ...props }: ComponentProps<"table">) {

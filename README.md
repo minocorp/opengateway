@@ -19,7 +19,7 @@ pi, …       ─┘                               └─ Ollama, LM Studio, vLL
 
 ## Design rules
 
-- **Preserve when compatible, adapt deterministically when needed.** Same-API requests to a compatible upstream pass through byte for byte except credentials, vendor-private headers and `model`. When client and upstream differ—or when an upstream rejects client-specific identity preambles or lacks a soft capability—OpenGateway adapts the request deterministically so prompt caches stay warm.
+- **Preserve when compatible, adapt deterministically when needed.** Same-API requests to a compatible upstream pass through byte for byte except credentials, vendor-private headers and `model`. Otherwise OpenGateway adapts the request: it translates between APIs, removes client identity preambles an upstream rejects and drops soft capabilities an upstream lacks. Adaptation is deterministic, so prompt caches stay warm.
 - **Visible decisions.** Every response carries `x-opengateway-account` and `x-opengateway-reason`, any adaptation is reported in `x-opengateway-note`, and every request is logged.
 - **Moves on only when an account can't serve.** When an upstream reports a usage limit, or an account's credentials expire or are still rejected after a refresh, OpenGateway retries on the next account. Every other error goes back to the client, which retries.
 - **No idle background traffic.** OpenGateway sends no keep-alives, idle polling or retries. It contacts upstreams on its own only when you ask (model or quota refresh) or to lazily read quota (throttled) after forwarded traffic on pull-only subscription accounts.
@@ -199,7 +199,7 @@ Running `opengateway` with no command opens the management TUI. It shows account
 
 Where a terminal is awkward, as in Kubernetes, open `http://<OpenGateway address>/admin` in a browser. It is on the same port as the API.
 
-- **Overview** charts each provider's pooled quota with its reset times, and token usage for the chosen period against the one before, with the top models. OpenGateway saves a quota reading whenever a response reports a change, so history starts once you run this version.
+- **Overview** charts each provider's pooled quota with its reset times, and token usage for the chosen period against the one before, with the top models. Quota history starts with the first reading; OpenGateway saves one whenever a response reports a change.
 - **Traffic** breaks requests and tokens down by model, account, key or API, with cache hit rate, latency percentile bands (`p25`/`p50`/`p95`/`p99`) and a weekday-by-hour heatmap.
 - **Logs** streams live requests with the same search as `opengateway log --filter`, a slide-over inspector per request, and a full session waterfall page showing cache reads and mid-session account switches.
 - **Accounts**, **Models** and **Keys** let you add accounts and sign in to them, rename or remove them, inspect per-billing routing (`:sub` / `:api`), refresh usage and model lists, and create or revoke client keys.

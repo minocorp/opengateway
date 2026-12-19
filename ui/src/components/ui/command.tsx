@@ -39,7 +39,7 @@ export function CommandItem({ className, ...props }: ComponentProps<typeof Primi
   return (
     <Primitive.Item
       className={cn(
-        "flex h-[38px] cursor-default items-center gap-2.5 rounded-lg px-2.5 text-subtle-foreground outline-none select-none data-[selected=true]:bg-muted data-[selected=true]:text-foreground [&_svg]:size-4",
+        "flex h-[38px] cursor-default items-center gap-2.5 rounded-lg px-2.5 text-subtle-foreground outline-none select-none data-[selected=true]:bg-accent data-[selected=true]:text-foreground [&_svg]:size-4",
         className,
       )}
       {...props}
