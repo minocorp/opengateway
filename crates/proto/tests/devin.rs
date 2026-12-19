@@ -1,3 +1,8 @@
+#![expect(
+    clippy::expect_used,
+    reason = "shared test helpers sit outside #[test] functions, where clippy.toml does not exempt expect"
+)]
+
 use std::fs;
 
 use proto::adapt::{IdentityPolicy, Target, UpstreamKind, adapt};
@@ -496,14 +501,13 @@ fn error_trailer_emits_error_event() {
     ));
 }
 
-#[test]
-fn claude_code_mcp_tool_schema_loses_type_arrays_for_devin() {
-    let body = fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/claude/mcp-1.body.json"
+fn adapt_mcp_fixture_for_devin(fixture: &str, mcp_tool: &str) -> String {
+    let body = fs::read(format!(
+        "{}/tests/fixtures/claude/{fixture}.body.json",
+        env!("CARGO_MANIFEST_DIR")
     ))
-    .unwrap();
-    let request = decode_request(&body).unwrap();
+    .expect("fixture exists");
+    let request = decode_request(&body).expect("fixture decodes");
     let target = Target {
         upstream: UpstreamKind::Devin,
         identity: IdentityPolicy::StripClientIdentity,
@@ -538,11 +542,11 @@ fn claude_code_mcp_tool_schema_loses_type_arrays_for_devin() {
     let before = schemas(&request);
     let after = schemas(&adapted);
     assert_eq!(before.len(), after.len());
+    let mut fitted = None;
     for ((name, old), (_, new)) in before.iter().zip(&after) {
-        if name == "mcp__planner__save_tasks" {
-            assert!(old.contains(r#""type":["#));
-            assert!(!new.contains(r#""type":["#));
-            insta::assert_snapshot!("devin_mcp_tool_schema", new);
+        if name == mcp_tool {
+            assert_ne!(old, new);
+            fitted = Some(new.clone());
         } else {
             assert_eq!(old, new, "{name}");
         }
@@ -551,4 +555,18 @@ fn claude_code_mcp_tool_schema_loses_type_arrays_for_devin() {
     let mut again = request.clone();
     adapt(&mut again, &target);
     assert_eq!(again.tools, adapted.tools);
+    fitted.expect("fixture carries the mcp tool")
+}
+
+#[test]
+fn claude_code_mcp_tool_schema_loses_type_arrays_for_devin() {
+    let schema = adapt_mcp_fixture_for_devin("mcp-1", "mcp__planner__save_tasks");
+    assert!(!schema.contains(r#""type":["#));
+    insta::assert_snapshot!("devin_mcp_tool_schema", schema);
+}
+
+#[test]
+fn claude_code_mcp_tool_schema_gets_explicit_types_for_devin() {
+    let schema = adapt_mcp_fixture_for_devin("mcp-2", "mcp__charts__draw_chart");
+    insta::assert_snapshot!("devin_mcp_tool_schema_explicit_types", schema);
 }
