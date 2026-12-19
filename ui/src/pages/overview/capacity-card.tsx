@@ -9,7 +9,7 @@ export function CapacityCard({ pool, from, now }: { pool: ProviderCapacity; from
   const colors = windowColors(pool.windows.length);
   const short = now - from <= 2 * 86_400;
   return (
-    <section className="flex h-full min-w-0 flex-col gap-3.5 rounded-xl border bg-background p-4 shadow-xs">
+    <section className="flex h-full min-w-0 flex-col gap-3.5 rounded-xl border bg-background p-4">
       <div className="flex min-h-[22px] flex-wrap items-center gap-x-2 gap-y-1">
         <h3 className="flex items-center gap-2 font-semibold">
           <ProviderIcon provider={pool.provider} />

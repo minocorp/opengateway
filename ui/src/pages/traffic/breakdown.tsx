@@ -50,7 +50,7 @@ export function Breakdown({ rows, name }: { rows: BreakdownRow[]; name: string }
           </tbody>
         </Table>
       </TableFrame>
-      <ul className="divide-y overflow-hidden rounded-xl border bg-background shadow-xs md:hidden">
+      <ul className="divide-y overflow-hidden rounded-xl border bg-background md:hidden">
         {rows.map((row) => (
           <li key={`${row.id ?? ""}${row.name}`} className="flex flex-col gap-2 px-3.5 py-3">
             <div className="flex items-center gap-2">

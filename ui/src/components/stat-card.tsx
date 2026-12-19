@@ -23,7 +23,7 @@ export function StatCard({
   trend?: Trend;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-2 rounded-xl border bg-background p-3.5 shadow-xs md:px-[18px] md:py-4">
+    <div className="flex min-w-0 flex-col gap-2 rounded-xl border bg-background p-3.5 md:px-[18px] md:py-4">
       <span className="text-xs font-medium text-subtle-foreground">{label}</span>
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <span className="text-[22px] leading-[1.1] font-semibold tracking-[-0.02em] md:text-[26px]">{value}</span>
