@@ -6,11 +6,13 @@ No request in this directory was sent to a real API.
 
 - `<scenario>-<n>.body.json`: the exact body bytes the client sent, for byte-exact passthrough tests.
 - `<scenario>-<n>.request.json`: `{method, path, headers, body}`. `body` is the parsed `.body.json`; the two always match. `authorization`, `x-api-key`, `cookie` and `host` are removed and `content-length` matches the sanitized body.
-- Scenarios: `plain` (one request), `tool` (a tool round trip, two requests).
+- Scenarios: `plain` (one request), `tool` (a tool round trip, two requests), `mcp` (one request with an MCP tool).
   - claude `tool-1` is the request before a Bash `tool_use` (`echo hi`); `tool-2` carries the `tool_result`.
   - codex `tool-1`/`tool-2` have the same shape (`exec_command` function_call, then function_call_output).
+  - claude `mcp-1` is the retry Claude Code sends after a `capability_rejected: beta_header:advanced-tool-use-2025-11-20` answer, so every tool is inline. `mcp__planner__save_tasks` comes from a stdlib Python MCP server whose schema uses JSON Schema type arrays (`["string","null"]`, `["integer","string"]`, `["string"]`).
 - How they were made: a stdlib Python fake upstream on 127.0.0.1 recorded raw bodies and answered with minimal SSE.
   - Claude Code 2.1.325: `claude -p` under `env -i`, an empty `CLAUDE_CONFIG_DIR`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN=dummy`, `HTTPS_PROXY=http://127.0.0.1:9`, `--allowedTools Bash`.
+  - Claude Code 2.1.353 (`mcp-1`): `claude -p` with an empty `CLAUDE_CONFIG_DIR`, `--settings` setting the same variables plus `NO_PROXY=127.0.0.1,localhost`, and `--mcp-config` with `--strict-mcp-config`. The fake upstream answered requests carrying `defer_loading` tools with the rejection above.
   - Codex 0.162.1: an empty `CODEX_HOME`, a custom provider (`wire_api = "responses"`, `env_key`), `codex exec` in a git directory, model `gpt-5`.
 - Sanitization (applied to bodies and headers alike, so body bytes differ from the raw capture):
   - temporary paths became `/home/user/project`, `/home/user/.claude`, `/home/user/.codex`, project slug `-home-user-project`

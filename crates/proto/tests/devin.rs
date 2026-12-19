@@ -1,3 +1,6 @@
+use std::fs;
+
+use proto::adapt::{IdentityPolicy, Target, UpstreamKind, adapt};
 use proto::collect::Collector;
 use proto::devin::{
     ConnectError, Frame, FrameParser, Metadata, StreamDecoder,
@@ -5,11 +8,13 @@ use proto::devin::{
     encode_get_cli_model_configs_request, encode_get_user_jwt_request, encode_request,
 };
 use proto::error::ErrorKind;
+use proto::features::Features;
 use proto::ir::{
     Document, Effort, Event, Item, Media, Origin, Part, Reasoning, Request, Role, Speed,
     StopReason, StructuredOutput, Thinking, Tool, ToolCall, ToolChoice, ToolKind, ToolResult,
     Usage,
 };
+use proto::messages::decode_request;
 use proto::raw::RawJson;
 use proto::reject::Rejection;
 use proto::{EncodeOptions, Note};
@@ -419,6 +424,31 @@ fn decodes_user_jwt_and_cli_model_configs() {
 }
 
 #[test]
+fn stream_decoder_reports_tool_use_when_tool_calls_end_with_a_plain_stop() {
+    let stop_after_tool_call = |code: u64| {
+        let mut call = Vec::new();
+        push_string(&mut call, 1, "call_1");
+        push_string(&mut call, 2, "save_tasks");
+        push_string(&mut call, 3, r#"{"tasks":[]}"#);
+        let mut chunk = Vec::new();
+        push_string(&mut chunk, 1, "msg-1");
+        push_bytes(&mut chunk, 6, &call);
+        push_varint(&mut chunk, 5, code);
+        let mut decoder = StreamDecoder::new("gemini-4-carbon");
+        let mut collector = Collector::default();
+        for frame in [Frame::Message(chunk), Frame::EndStream(None)] {
+            for event in decoder.push(frame).unwrap() {
+                collector.push(&event);
+            }
+        }
+        collector.finish().unwrap().stop
+    };
+    assert_eq!(stop_after_tool_call(1), StopReason::ToolUse);
+    assert_eq!(stop_after_tool_call(10), StopReason::ToolUse);
+    assert_eq!(stop_after_tool_call(3), StopReason::MaxTokens);
+}
+
+#[test]
 fn stream_decoder_keeps_canonical_model_and_signature_only_reasoning() {
     let mut chunk = Vec::new();
     push_string(&mut chunk, 1, "msg-1");
@@ -464,4 +494,61 @@ fn error_trailer_emits_error_event() {
         events.as_slice(),
         [Event::Error(err)] if err.status == 401 && err.kind == ErrorKind::Authentication
     ));
+}
+
+#[test]
+fn claude_code_mcp_tool_schema_loses_type_arrays_for_devin() {
+    let body = fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/claude/mcp-1.body.json"
+    ))
+    .unwrap();
+    let request = decode_request(&body).unwrap();
+    let target = Target {
+        upstream: UpstreamKind::Devin,
+        identity: IdentityPolicy::StripClientIdentity,
+        system_replace: Vec::new(),
+        system_prepend: None,
+        tool_replace: Vec::new(),
+        supported_efforts: None,
+        supported_thinking: None,
+        unsupported: Features::default(),
+        drop_hosted_tools: true,
+        wrap_custom_tools: true,
+        max_output: None,
+    };
+    let schemas = |request: &Request| -> Vec<(String, String)> {
+        request
+            .tools
+            .iter()
+            .map(|tool| match tool {
+                Tool::Function {
+                    name, parameters, ..
+                } => (name.clone(), parameters.as_str().to_owned()),
+                Tool::Custom { name, .. } => (name.clone(), String::new()),
+                Tool::Hosted { kind } => (kind.clone(), String::new()),
+            })
+            .collect()
+    };
+
+    let mut adapted = request.clone();
+    let notes = adapt(&mut adapted, &target).notes;
+    assert!(notes.contains(&Note::ToolSchemasNormalized));
+
+    let before = schemas(&request);
+    let after = schemas(&adapted);
+    assert_eq!(before.len(), after.len());
+    for ((name, old), (_, new)) in before.iter().zip(&after) {
+        if name == "mcp__planner__save_tasks" {
+            assert!(old.contains(r#""type":["#));
+            assert!(!new.contains(r#""type":["#));
+            insta::assert_snapshot!("devin_mcp_tool_schema", new);
+        } else {
+            assert_eq!(old, new, "{name}");
+        }
+    }
+
+    let mut again = request.clone();
+    adapt(&mut again, &target);
+    assert_eq!(again.tools, adapted.tools);
 }
