@@ -26,6 +26,7 @@ fn peek_view(peek: &Peek) -> Value {
         "previous_response": peek.previous_response,
         "cache_ttl": peek.cache_ttl,
         "features": peek.features.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
+        "claude_code_identity": peek.claude_code_identity,
     })
 }
 
@@ -134,6 +135,41 @@ fn messages_features_follow_the_ir_meaning() {
         assert!(found.contains(&feature), "{feature:?}");
     }
     assert_eq!(found.len(), 12);
+}
+
+fn claude_code_identity(body: &Value) -> bool {
+    peek(Api::Messages, body.to_string().as_bytes())
+        .expect("peeks")
+        .claude_code_identity
+}
+
+#[test]
+fn messages_claude_code_identity_is_an_exact_system_block_of_its_own() {
+    let cli = "You are Claude Code, Anthropic's official CLI for Claude.";
+    let sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+    let with_system = |system: Value| json!({"model": "m", "system": system, "messages": []});
+    let text = |text: &str| json!({"type": "text", "text": text});
+
+    assert!(claude_code_identity(&with_system(json!(cli))));
+    assert!(claude_code_identity(&with_system(json!([
+        text("x-anthropic-billing-header: cc_version=2.1.353; cc_entrypoint=cli;"),
+        text(cli),
+        text("You are an interactive agent."),
+    ]))));
+    assert!(claude_code_identity(&with_system(json!([text(sdk)]))));
+    assert!(!claude_code_identity(&with_system(json!(format!(
+        "{cli}\n\nWork carefully."
+    )))));
+    assert!(!claude_code_identity(&with_system(json!([text(
+        &format!(" {cli}")
+    )]))));
+    assert!(!claude_code_identity(&with_system(json!(
+        "You are a helpful assistant."
+    ))));
+    assert!(!claude_code_identity(&json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": [text(cli)]}]
+    })));
 }
 
 #[test]

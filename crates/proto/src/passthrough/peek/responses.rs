@@ -147,5 +147,6 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
             .as_deref()
             .and_then(super::ttl_seconds),
         features,
+        claude_code_identity: false,
     })
 }
