@@ -21,7 +21,7 @@ export function SheetContent({
           "fixed inset-y-0 z-50 flex flex-col bg-background shadow-2xl outline-none data-[state=open]:animate-in data-[state=open]:duration-200 data-[state=closed]:animate-out data-[state=closed]:duration-150",
           side === "right"
             ? "right-0 w-full border-l sm:w-[480px] data-[state=open]:slide-in-from-right data-[state=closed]:slide-out-to-right"
-            : "left-0 w-[300px] max-w-[85vw] bg-sidebar data-[state=open]:slide-in-from-left data-[state=closed]:slide-out-to-left",
+            : "left-0 w-[300px] max-w-[85vw] bg-canvas data-[state=open]:slide-in-from-left data-[state=closed]:slide-out-to-left",
           className,
         )}
         {...props}

@@ -28,7 +28,7 @@
   --ring: #a1a1aa;
   --focus: #71717a;
   --link: #2563eb;
-  --sidebar: #fafafa;
+  --canvas: #fafafa;
   --sidebar-accent: #efeff1;
   --grid: #f1f1f3;
   --scrim: rgb(9 9 11 / 0.32);
@@ -76,7 +76,7 @@
   --ring: #71717a;
   --focus: #a1a1aa;
   --link: #60a5fa;
-  --sidebar: #131316;
+  --canvas: #131316;
   --sidebar-accent: #232328;
   --grid: #1c1c20;
   --scrim: rgb(0 0 0 / 0.6);
@@ -124,7 +124,7 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-link: var(--link);
-  --color-sidebar: var(--sidebar);
+  --color-canvas: var(--canvas);
   --color-sidebar-accent: var(--sidebar-accent);
   --color-grid: var(--grid);
   --color-scrim: var(--scrim);
@@ -156,7 +156,7 @@
   }
 
   body {
-    @apply bg-sidebar text-foreground font-sans antialiased;
+    @apply bg-canvas text-foreground font-sans antialiased;
     font-size: 13px;
     line-height: 1.45;
     font-variant-numeric: tabular-nums;
