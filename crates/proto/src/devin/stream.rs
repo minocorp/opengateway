@@ -81,11 +81,12 @@ impl StreamDecoder {
         if let Some(usage) = self.usage.take() {
             events.push(Event::Usage(usage));
         }
-        let stop = self.stop_reason.unwrap_or(if self.tool_calls.is_empty() {
-            StopReason::EndTurn
-        } else {
-            StopReason::ToolUse
-        });
+        let called_tools = !self.tool_calls.is_empty();
+        let stop = match self.stop_reason {
+            Some(StopReason::EndTurn) | None if called_tools => StopReason::ToolUse,
+            Some(stop) => stop,
+            None => StopReason::EndTurn,
+        };
         events.push(Event::Stop(stop));
         events
     }

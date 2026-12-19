@@ -424,6 +424,31 @@ fn decodes_user_jwt_and_cli_model_configs() {
 }
 
 #[test]
+fn stream_decoder_reports_tool_use_when_tool_calls_end_with_a_plain_stop() {
+    let stop_after_tool_call = |code: u64| {
+        let mut call = Vec::new();
+        push_string(&mut call, 1, "call_1");
+        push_string(&mut call, 2, "save_tasks");
+        push_string(&mut call, 3, r#"{"tasks":[]}"#);
+        let mut chunk = Vec::new();
+        push_string(&mut chunk, 1, "msg-1");
+        push_bytes(&mut chunk, 6, &call);
+        push_varint(&mut chunk, 5, code);
+        let mut decoder = StreamDecoder::new("gemini-4-carbon");
+        let mut collector = Collector::default();
+        for frame in [Frame::Message(chunk), Frame::EndStream(None)] {
+            for event in decoder.push(frame).unwrap() {
+                collector.push(&event);
+            }
+        }
+        collector.finish().unwrap().stop
+    };
+    assert_eq!(stop_after_tool_call(1), StopReason::ToolUse);
+    assert_eq!(stop_after_tool_call(10), StopReason::ToolUse);
+    assert_eq!(stop_after_tool_call(3), StopReason::MaxTokens);
+}
+
+#[test]
 fn stream_decoder_keeps_canonical_model_and_signature_only_reasoning() {
     let mut chunk = Vec::new();
     push_string(&mut chunk, 1, "msg-1");
