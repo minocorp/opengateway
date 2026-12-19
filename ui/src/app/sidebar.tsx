@@ -4,6 +4,7 @@ import { LogOutIcon, MoonIcon, SearchIcon, SunIcon } from "lucide-react";
 
 import { signOut } from "@/api/actions";
 import { accounts, authStatus } from "@/api/queries";
+import { Logo } from "@/components/logo";
 import { toggleTheme, useTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
@@ -13,12 +14,8 @@ const SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K" : "Ctrl K"
 
 export function Brand() {
   return (
-    <div className="flex items-center gap-2.5 px-1.5 py-1">
-      <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-foreground text-sidebar">
-        <svg viewBox="0 0 24 24" className="size-4" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M4 12h6M14 12h6M10 7l4 5-4 5" />
-        </svg>
-      </div>
+    <div className="flex h-9 items-center gap-2.5 px-2">
+      <Logo className="size-4" />
       <span className="text-sm font-semibold">OpenGateway</span>
     </div>
   );
