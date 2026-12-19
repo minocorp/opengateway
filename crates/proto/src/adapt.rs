@@ -759,10 +759,11 @@ fn adapt_custom_tools(
     wrapped
 }
 
-// Devin hands tool schemas to Gemini models as a Gemini Schema, whose `type` is one value, and
-// answers invalid_argument when a JSON Schema type array reaches one.
+// Devin hands tool schemas to Gemini models as a Gemini Schema, whose `type` is required and one
+// value. It answers invalid_argument for a type array, for an enum or a type-specific keyword
+// without a type, and for an array without items.
 // https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta (schemas.Schema.properties.type)
-fn wire_single_schema_types(upstream: UpstreamKind) -> bool {
+fn wire_explicit_schema_types(upstream: UpstreamKind) -> bool {
     match upstream {
         UpstreamKind::Devin => true,
         UpstreamKind::Messages | UpstreamKind::Responses | UpstreamKind::Chat => false,
@@ -770,7 +771,7 @@ fn wire_single_schema_types(upstream: UpstreamKind) -> bool {
 }
 
 fn adapt_tool_schemas(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
-    if !wire_single_schema_types(target.upstream) {
+    if !wire_explicit_schema_types(target.upstream) {
         return;
     }
     let mut changed = false;
@@ -779,10 +780,10 @@ fn adapt_tool_schemas(request: &mut Request, target: &Target, notes: &mut Vec<No
             Tool::Function { parameters, .. } => parameters,
             Tool::Custom { .. } | Tool::Hosted { .. } => continue,
         };
-        let Some(split) = schema::split_type_arrays(parameters.as_str()) else {
+        let Some(fitted) = schema::explicit_types(parameters.as_str()) else {
             continue;
         };
-        if let Ok(raw) = RawJson::parse(split) {
+        if let Ok(raw) = RawJson::parse(fitted) {
             *parameters = raw;
             changed = true;
         }
@@ -1531,8 +1532,8 @@ mod tests {
     }
 
     #[test]
-    fn splits_tool_schema_type_arrays_only_for_devin() {
-        let nullable = r#"{"type":"object","properties":{"due":{"type":["string","null"]}}}"#;
+    fn makes_tool_schema_types_explicit_only_for_devin() {
+        let loose = r#"{"type":"object","properties":{"due":{"type":["string","null"]},"form":{"enum":["line"]},"tags":{"type":"array"}}}"#;
         let plain = r#"{"type": "object", "properties": {"q": {"type": "string"}}}"#;
         let tool = |name: &str, schema: &str| Tool::Function {
             name: name.to_owned(),
@@ -1542,7 +1543,7 @@ mod tests {
         };
         let mut req = base_request();
         req.system = vec![Part::Text("Be concise.".to_owned())];
-        req.tools = vec![tool("save", nullable), tool("search", plain)];
+        req.tools = vec![tool("save", loose), tool("search", plain)];
 
         let mut devin = req.clone();
         let adapted = adapt(&mut devin, &base_target(UpstreamKind::Devin));
@@ -1558,7 +1559,7 @@ mod tests {
         assert_eq!(
             schemas,
             [
-                r#"{"type":"object","properties":{"due":{"anyOf":[{"type":"string"},{"type":"null"}]}}}"#,
+                r#"{"type":"object","properties":{"due":{"anyOf":[{"type":"string"},{"type":"null"}]},"form":{"type":"string","enum":["line"]},"tags":{"type":"array","items":{}}}}"#,
                 plain,
             ]
         );

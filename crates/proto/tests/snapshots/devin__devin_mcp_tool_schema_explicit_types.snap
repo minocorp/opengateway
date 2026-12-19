@@ -1,0 +1,5 @@
+---
+source: crates/proto/tests/devin.rs
+expression: schema
+---
+{"type":"object","properties":{"form":{"type":"string","enum":["line","bars"],"description":"Chart form."},"top":{"type":"integer","enum":[5,10,20]},"rows":{"type":"array","description":"Rows as given.","items":{}},"where":{"type":"array","maxItems":10,"items":{"type":"array","prefixItems":[{"type":"string"},{"type":"string","enum":["eq","lt","gt"]},{}],"items":{}}},"range":{"type":"object","properties":{"from":{"type":"string","format":"date"},"to":{"type":"string","format":"date"}},"required":["from"]},"label":{"type":"string","allOf":[{"pattern":"^[^\\n]*$"}]}},"required":["form"],"additionalProperties":false}
