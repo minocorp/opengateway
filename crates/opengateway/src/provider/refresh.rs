@@ -104,7 +104,7 @@ async fn refresh_anthropic(
         "refresh_token": refresh,
         "client_id": ANTHROPIC_CLIENT_ID,
     });
-    let text = oauth::post(http, url, Body::Json(&body)).await?;
+    let text = oauth::refresh_grant(http, url, Body::Json(&body)).await?;
     let token = oauth::parse_token(&text)?;
     Ok(Secret::Oauth {
         expires_at: oauth::expires_at(&token, oauth::unix_now())?,
@@ -121,7 +121,7 @@ async fn refresh_siwc(
     refresh: &str,
     client_id: &str,
 ) -> Result<Secret, ProviderError> {
-    let text = oauth::post(
+    let text = oauth::refresh_grant(
         http,
         url,
         Body::Form(&[
@@ -153,7 +153,7 @@ async fn refresh_codex(
         "grant_type": "refresh_token",
         "refresh_token": refresh,
     });
-    let text = oauth::post(http, url, Body::Json(&body)).await?;
+    let text = oauth::refresh_grant(http, url, Body::Json(&body)).await?;
     let token = oauth::parse_token(&text)?;
     let account_id = match token.id_token.as_deref() {
         Some(id_token) => oauth::chatgpt_account_id(id_token)?,

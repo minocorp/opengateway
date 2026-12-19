@@ -1,8 +1,11 @@
+use std::fmt;
+
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{Deserializer, IgnoredAny, Visitor};
 
 use super::Peek;
 use super::flexible::{Flexible, items};
+use crate::adapt::CLAUDE_CODE_IDENTITIES;
 use crate::codec::DecodeError;
 use crate::features::{Feature, Features, ThinkingKind};
 use crate::ir::Effort;
@@ -20,7 +23,7 @@ struct Request {
     output_config: Option<OutputConfig>,
     speed: Option<String>,
     cache_control: Option<CacheControl>,
-    system: Option<Flexible<Block>>,
+    system: Option<Flexible<Block, IdentityText>>,
     #[serde(default)]
     tools: Vec<Tool>,
     #[serde(default)]
@@ -60,8 +63,37 @@ struct Message {
 struct Block {
     #[serde(rename = "type")]
     kind: Option<String>,
+    text: Option<IdentityText>,
     content: Option<Flexible<Block>>,
     cache_control: Option<CacheControl>,
+}
+
+impl Block {
+    fn is_identity(&self) -> bool {
+        self.kind.as_deref() == Some("text") && self.text.as_ref().is_some_and(|text| text.0)
+    }
+}
+
+struct IdentityText(bool);
+
+impl<'de> Deserialize<'de> for IdentityText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(IdentityVisitor)
+    }
+}
+
+struct IdentityVisitor;
+
+impl Visitor<'_> for IdentityVisitor {
+    type Value = IdentityText;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(IdentityText(CLAUDE_CODE_IDENTITIES.contains(&value)))
+    }
 }
 
 #[derive(Default)]
@@ -138,6 +170,11 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
     {
         features.insert(Feature::MidConversationSystem);
     }
+    let claude_code_identity = match &request.system {
+        Some(Flexible::Text(text)) => text.0,
+        Some(Flexible::List(blocks)) => blocks.iter().any(Block::is_identity),
+        None => false,
+    };
     scan.control(request.cache_control.as_ref());
     scan.blocks(items(request.system.as_ref()));
     for tool in &request.tools {
@@ -153,5 +190,6 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
         previous_response: false,
         cache_ttl: scan.cache_ttl,
         features: scan.features,
+        claude_code_identity,
     })
 }

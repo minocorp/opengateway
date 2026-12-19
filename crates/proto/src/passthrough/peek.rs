@@ -15,6 +15,7 @@ pub struct Peek {
     pub previous_response: bool,
     pub cache_ttl: Option<u64>,
     pub features: Features,
+    pub claude_code_identity: bool,
 }
 
 pub fn peek(api: Api, body: &[u8]) -> Result<Peek, DecodeError> {

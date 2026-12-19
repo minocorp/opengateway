@@ -5,6 +5,7 @@ expression: peek_view(&peeked)
 {
   "cache_key": null,
   "cache_ttl": null,
+  "claude_code_identity": true,
   "features": [
     "Effort(Medium)",
     "Thinking(Adaptive)",

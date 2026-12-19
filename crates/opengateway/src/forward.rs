@@ -5,9 +5,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use proto::adapt::{
-    self, CustomToolUnwrapper, IdentityPolicy, UpstreamKind, unwrap_response_custom_tools,
-};
+use proto::adapt::{self, CustomToolUnwrapper, UpstreamKind, unwrap_response_custom_tools};
 use proto::collect::Collector;
 use proto::devin::{self as proto_devin, Frame as DevinFrame, FrameParser as DevinFrameParser};
 use proto::error::{ErrorBody, ErrorKind};
@@ -391,9 +389,12 @@ fn prepare_api(
     let identity = rule
         .identity
         .unwrap_or_else(|| account.kind.identity_policy());
-    let has_body_rewrite = rule.has_body_rewrite()
-        || rule.identity.is_some()
-        || identity == IdentityPolicy::StripClientIdentity;
+    let has_body_rewrite = rule.has_body_rewrite() || rule.identity.is_some();
+    // Meeting the identity means re-encoding, and count_tokens rejects the generation fields every
+    // encoded body carries, such as max_tokens.
+    // https://platform.claude.com/docs/en/api/messages/count_tokens
+    let counts_tokens = inbound.path.ends_with("/count_tokens");
+    let identity_met = counts_tokens || identity.satisfied_by(inbound.peek);
     let has_unsupported_soft = target
         .caps
         .unsupported_feature(&inbound.peek.features)
@@ -405,6 +406,7 @@ fn prepare_api(
         && !needs_stream
         && !needs_effort
         && !has_body_rewrite
+        && identity_met
         && !has_unsupported_soft;
     let (body, notes, wrapped_custom_tools) = if relay {
         copy_request_headers(inbound.headers, &mut headers);
@@ -1661,6 +1663,118 @@ mod tests {
             "claude-code-20250219,oauth-2025-04-20"
         );
         assert_eq!(prepared.headers["x-app"], "cli");
+    }
+
+    fn claude_subscription() -> Account {
+        Account {
+            id: AccountId::from_stored("acc_claude".to_owned()),
+            name: "claude-sub".to_owned(),
+            kind: Kind::new(Provider::Anthropic, Method::Oauth).unwrap(),
+            secret: Secret::Token {
+                token: "tok".to_owned(),
+                expires_at: None,
+            },
+            state: State::Active,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at: 0,
+        }
+    }
+
+    fn prepare_for_subscription(path: &str, body: &Bytes) -> Prepared {
+        let account = claude_subscription();
+        let caps = Capabilities::default();
+        let peek = proto::passthrough::peek(Api::Messages, body).unwrap();
+        let headers = HeaderMap::new();
+        let inbound = Inbound {
+            api: Api::Messages,
+            path,
+            headers: &headers,
+            body,
+            peek: &peek,
+        };
+        let target = Target {
+            account: &account,
+            caps: &caps,
+            model: "claude-haiku-5-5",
+            effort_override: None,
+            session: None,
+            affinity: "og-test",
+        };
+        prepare(&inbound, &target, &Rewrites::default()).unwrap()
+    }
+
+    #[test]
+    fn prepare_api_relays_claude_code_to_a_subscription_byte_for_byte() {
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "claude-haiku-5-5",
+                "max_tokens": 1024,
+                "system": [
+                    {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.353; cc_entrypoint=cli;"},
+                    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                    {"type": "text", "text": "You are an interactive agent."}
+                ],
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        );
+
+        let prepared = prepare_for_subscription("/v1/messages", &body);
+        assert!(prepared.relay);
+        assert_eq!(prepared.body, body);
+        assert_eq!(prepared.notes, Vec::new());
+    }
+
+    #[test]
+    fn prepare_api_gives_other_messages_clients_the_claude_code_identity() {
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "claude-haiku-5-5",
+                "max_tokens": 1024,
+                "system": "You are a helpful assistant.",
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        );
+
+        let prepared = prepare_for_subscription("/v1/messages", &body);
+        assert!(!prepared.relay);
+        assert!(prepared.notes.contains(&Note::SystemPromptNormalized));
+        let sent: Value = serde_json::from_slice(&prepared.body).unwrap();
+        let system = sent["system"].as_array().unwrap();
+        assert_eq!(system.len(), 1);
+        assert_eq!(
+            system[0]["text"],
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        );
+        let first = &sent["messages"][0];
+        assert_eq!(first["role"], "user");
+        assert_eq!(first["content"][0]["text"], "You are a helpful assistant.");
+        assert_eq!(first["content"][1]["text"], "hi");
+    }
+
+    #[test]
+    fn prepare_api_relays_token_counts_without_the_identity() {
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "claude-haiku-5-5",
+                "system": "You are a helpful assistant.",
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        );
+
+        let prepared = prepare_for_subscription("/v1/messages/count_tokens", &body);
+        assert!(prepared.relay);
+        assert_eq!(prepared.body, body);
+        assert_eq!(
+            prepared.url,
+            "https://api.anthropic.com/v1/messages/count_tokens"
+        );
     }
 
     #[test]

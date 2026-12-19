@@ -8,6 +8,7 @@ use crate::ir::{
     Block, Effort, Event, Item, Origin, Part, Request, Response, Role, Thinking, Tool, ToolChoice,
     ToolKind,
 };
+use crate::passthrough::Peek;
 use crate::raw::RawJson;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,16 @@ pub enum IdentityPolicy {
     PassThrough,
     StripClientIdentity,
     RequireClaudeCode,
+}
+
+impl IdentityPolicy {
+    pub fn satisfied_by(self, peek: &Peek) -> bool {
+        match self {
+            Self::PassThrough => true,
+            Self::StripClientIdentity => false,
+            Self::RequireClaudeCode => peek.claude_code_identity,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +74,14 @@ const EFFORT_ORDER: [Effort; 7] = [
 ];
 
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+// Claude Code opens its system prompt with one of these as a block of its own: the CLI, the CLI
+// inside the Agent SDK, and the Agent SDK. Anthropic subscription OAuth accepts each of them.
+// https://www.npmjs.com/package/@anthropic-ai/claude-code
+pub(crate) const CLAUDE_CODE_IDENTITIES: [&str; 3] = [
+    CLAUDE_CODE_IDENTITY,
+    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+];
 const DEFAULT_ASSISTANT_SYSTEM: &str = "You are a helpful AI coding assistant.";
 const NEUTRAL_IDENTITY: &str = "You are an AI coding assistant.";
 const NEUTRAL_SECURITY: &str = "Decline requests that facilitate clearly malicious or harmful activity, and otherwise help the user with their software engineering task.";
@@ -311,9 +330,9 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
             }
         }
         IdentityPolicy::RequireClaudeCode => {
-            // Anthropic OAuth validates both that system[0] is the exact Claude Code identity
-            // string and scans remaining system blocks for third-party harness prompts (e.g.
-            // opencode, pi). Relocating non-identity system blocks to the first user message
+            // Anthropic OAuth requires a Claude Code identity sentence as a system block of its
+            // own and rejects third-party harness prompts (e.g. opencode, pi) found anywhere in
+            // system[]. Relocating non-identity system blocks to the first user message
             // preserves instructions while passing OAuth validation.
             // https://github.com/griffinmartin/opencode-claude-auth/issues/148
             let mut relocated = Vec::new();
@@ -1441,6 +1460,20 @@ mod tests {
         let adapted = adapt(&mut req, &target);
         assert_eq!(req.thinking, None);
         assert_eq!(adapted.notes, vec![Note::ThinkingDropped]);
+    }
+
+    #[test]
+    fn only_a_claude_code_identity_block_satisfies_require_claude_code() {
+        let peek = |system: &str| {
+            let body = serde_json::json!({"model": "m", "system": system, "messages": []});
+            crate::passthrough::peek(crate::Api::Messages, body.to_string().as_bytes()).unwrap()
+        };
+        let claude_code = peek(CLAUDE_CODE_IDENTITY);
+        let other = peek("You are a helpful assistant.");
+        assert!(IdentityPolicy::RequireClaudeCode.satisfied_by(&claude_code));
+        assert!(!IdentityPolicy::RequireClaudeCode.satisfied_by(&other));
+        assert!(IdentityPolicy::PassThrough.satisfied_by(&other));
+        assert!(!IdentityPolicy::StripClientIdentity.satisfied_by(&claude_code));
     }
 
     #[test]

@@ -118,5 +118,6 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
         previous_response: false,
         cache_ttl: None,
         features,
+        claude_code_identity: false,
     })
 }
