@@ -14,7 +14,7 @@ const SHORTCUT = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K" : "Ctrl K"
 
 export function Brand() {
   return (
-    <div className="flex h-9 items-center gap-2.5 px-2">
+    <div className="flex h-14 shrink-0 items-center gap-2.5 px-2">
       <Logo className="size-4" />
       <span className="text-sm font-semibold">OpenGateway</span>
     </div>
@@ -36,7 +36,7 @@ export function Sidebar({ touch, onNavigate, onSearch }: { touch?: boolean; onNa
     await client.fetchQuery(authStatus());
   };
   return (
-    <div className="flex h-full flex-col gap-3.5 px-2 py-2.5">
+    <div className="flex h-full flex-col gap-3.5 px-2 py-2">
       {touch ? null : (
         <>
           <Brand />

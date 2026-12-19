@@ -61,7 +61,7 @@ export function Shell() {
       <Sheet open={navOpen} onOpenChange={setNavOpen}>
         <SheetContent side="left" className="pt-[env(safe-area-inset-top)]">
           <SheetTitle className="sr-only">Navigation</SheetTitle>
-          <div className="px-3 pt-2">
+          <div className="px-2">
             <Brand />
           </div>
           <div className="flex-1">
