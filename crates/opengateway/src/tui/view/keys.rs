@@ -174,6 +174,7 @@ impl State {
             | Command::Relogin
             | Command::Rename
             | Command::Unblock
+            | Command::ToggleEnabled
             | Command::RefreshUsage
             | Command::RefreshModels
             | Command::CopySettings

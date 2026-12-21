@@ -1109,6 +1109,42 @@ async fn account_jobs_rename_and_remove_through_the_store() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn account_jobs_disable_and_enable_through_the_store() {
+    let dir = std::env::temp_dir().join(format!("opengateway-tui-toggle-{}", std::process::id()));
+    let added = crate::ops::account::add(
+        &dir,
+        crate::id::Name::parse("toggled").unwrap(),
+        Kind::new(Provider::Custom, Method::Custom).unwrap(),
+        Secret::Custom {
+            url: "http://127.0.0.1:1".to_owned(),
+            api: "chat".to_owned(),
+            key: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut jobs = Jobs::new(dir.clone(), tx, reqwest::Client::new());
+    for enabled in [false, true] {
+        jobs.start(Effect::SetEnabled {
+            id: added.id.clone(),
+            name: "toggled".to_owned(),
+            enabled,
+        });
+        let Some(Action::Job(done)) = rx.recv().await else {
+            panic!("expected a finished job");
+        };
+        assert!(matches!(
+            done.result,
+            Ok(jobs::Output::EnabledSet { enabled: set, .. }) if set == enabled
+        ));
+        let stored = crate::ops::account::find(&dir, &added.id).await.unwrap();
+        assert_eq!(matches!(stored.state, State::Disabled), !enabled);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn login_wizard(
     downs: usize,
     method_downs: usize,

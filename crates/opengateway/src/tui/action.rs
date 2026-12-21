@@ -32,6 +32,7 @@ pub(crate) enum Command {
     Relogin,
     Rename,
     Unblock,
+    ToggleEnabled,
     Remove,
     Copy,
     CopySettings,
@@ -61,6 +62,11 @@ pub(crate) enum Effect {
     Unblock {
         id: AccountId,
         name: String,
+    },
+    SetEnabled {
+        id: AccountId,
+        name: String,
+        enabled: bool,
     },
     Remove {
         id: AccountId,
@@ -162,6 +168,7 @@ fn command_of(app: &mut App, command: Command) {
             | Command::Relogin
             | Command::Rename
             | Command::Unblock
+            | Command::ToggleEnabled
             | Command::Remove
             | Command::Copy
             | Command::CopySettings
@@ -217,6 +224,7 @@ fn run(app: &mut App, effect: Effect) {
         | Effect::Relogin { .. }
         | Effect::Rename { .. }
         | Effect::Unblock { .. }
+        | Effect::SetEnabled { .. }
         | Effect::Remove { .. }
         | Effect::CreateKey { .. }
         | Effect::Revoke { .. } => {}
@@ -258,6 +266,10 @@ fn generic(done: JobDone) -> Reply {
         Ok(Output::Unblocked(name)) => {
             Reply::Toast(Tone::Info, format!("Cleared limits for {name}"))
         }
+        Ok(Output::EnabledSet { name, enabled }) => Reply::Toast(
+            Tone::Info,
+            format!("{} {name}", if enabled { "Enabled" } else { "Disabled" }),
+        ),
         Ok(Output::Removed(name)) => Reply::Toast(Tone::Info, format!("Removed {name}")),
         Ok(Output::UsageRefreshed(name)) => {
             Reply::Toast(Tone::Info, format!("Updated usage for {name}"))

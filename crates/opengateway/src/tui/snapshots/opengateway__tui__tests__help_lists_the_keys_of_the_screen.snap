@@ -4,13 +4,13 @@ expression: harness.render()
 ---
  OpenGateway    Accounts   Logs   Models   Keys                                                running  100.64.0.2:8787
 
- Anthropic  3/3 ready  1.2× left                   │  claude-max-1
-   claude-max-1   ━━━━━━━───   72% ┌ Keys on this screen ───────────────────────────┐
-   claude-max-2   ━─────────   10% │ a          add an account                      │
-   anthropic-api  pay as you go    │ r          refresh usage (asks the provider)   │
-                                   │ l          sign in again                       │sets 15:12
- OpenAI  1/1 ready  0.8× left      │ e          rename                              │sets Wed 14:00
-   chatgpt-pro-1  ━━────────   18% │ u          clear limits                        │
+ Anthropic  3/3 ready  1.2× left   ┌ Keys on this screen ───────────────────────────┐
+   claude-max-1   ━━━━━━━───   72% │ a          add an account                      │
+   claude-max-2   ━─────────   10% │ r          refresh usage (asks the provider)   │
+   anthropic-api  pay as you go    │ l          sign in again                       │
+                                   │ e          rename                              │sets 15:12
+ OpenAI  1/1 ready  0.8× left      │ u          clear limits                        │sets Wed 14:00
+   chatgpt-pro-1  ━━────────   18% │ t          enable or disable                   │
                                    │ d          remove                              │
  Custom  1/1 ready                 │ ↑ k        move up                             │
    ollama         ready            │ ↓ j        move down                           │

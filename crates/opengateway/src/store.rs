@@ -291,7 +291,9 @@ impl Store {
         let tx = self.conn.transaction()?;
         let updated = tx.execute(
             "UPDATE accounts
-             SET secret = ?2, state = 'active', inactive_reason = NULL,
+             SET secret = ?2,
+                 state = CASE state WHEN 'disabled' THEN 'disabled' ELSE 'active' END,
+                 inactive_reason = NULL,
                  usage_error = NULL, usage_error_at = NULL
              WHERE id = ?1 AND deleted_at IS NULL",
             params![id.as_str(), encode_secret(secret)?],
@@ -310,6 +312,7 @@ impl Store {
         let (label, reason) = match state {
             State::Active => ("active", None),
             State::Inactive { reason } => ("inactive", Some(reason.as_str())),
+            State::Disabled => ("disabled", None),
         };
         let updated = self.conn.execute(
             "UPDATE accounts SET state = ?2, inactive_reason = ?3
@@ -884,6 +887,7 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<Result<Account>> {
                 reason: inactive_reason.unwrap_or_default(),
             },
             "active" => State::Active,
+            "disabled" => State::Disabled,
             other => return Err(Error::Invalid(format!("state {other}"))),
         };
         let secret = secret.ok_or_else(|| Error::Invalid("missing secret".to_owned()))?;
@@ -1012,6 +1016,30 @@ mod tests {
         let reloaded = store.account(&acct.id).unwrap().unwrap();
         assert_eq!(reloaded.blocks, []);
         assert_eq!(reloaded.secret, fresh);
+    }
+
+    #[test]
+    fn disabled_state_round_trips_and_survives_a_new_login() {
+        let mut store = store();
+        let acct = account("a");
+        store.insert_account(&acct).unwrap();
+        store.set_state(&acct.id, &State::Disabled).unwrap();
+        let loaded = store.account(&acct.id).unwrap().unwrap();
+        assert_eq!(loaded.state, State::Disabled);
+
+        let fresh = Secret::Key {
+            key: "fresh".to_owned(),
+        };
+        store.replace_secret(&acct.id, &fresh).unwrap();
+        let reloaded = store.account(&acct.id).unwrap().unwrap();
+        assert_eq!(reloaded.state, State::Disabled);
+        assert_eq!(reloaded.secret, fresh);
+
+        store.set_state(&acct.id, &State::Active).unwrap();
+        assert_eq!(
+            store.account(&acct.id).unwrap().unwrap().state,
+            State::Active
+        );
     }
 
     #[test]

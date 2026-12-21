@@ -1351,6 +1351,7 @@ pub(crate) fn describe_limit(account: &str, limit: &Limit) -> String {
 pub(crate) fn describe_state(account: &Account, now: i64) -> Option<String> {
     match &account.state {
         State::Inactive { reason } => Some(format!("{} inactive: {reason}", account.name)),
+        State::Disabled => Some(format!("{} disabled", account.name)),
         State::Active => account.primary_block(now).map(|block| {
             describe_limit(
                 &account.name,

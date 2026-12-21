@@ -18,6 +18,8 @@ export const refreshUsage = (id: string) => request<ActionResult>(`/accounts/${p
 export const refreshAccountModels = (id: string) =>
   request<ActionResult>(`/accounts/${path(id)}/models`, { method: "POST" });
 export const unblock = (id: string) => request<ActionResult>(`/accounts/${path(id)}/unblock`, { method: "POST" });
+export const disableAccount = (id: string) => request<ActionResult>(`/accounts/${path(id)}/disable`, { method: "POST" });
+export const enableAccount = (id: string) => request<ActionResult>(`/accounts/${path(id)}/enable`, { method: "POST" });
 export const rename = (id: string, name: string) =>
   request<ActionResult>(`/accounts/${path(id)}/rename`, { method: "POST", body: { new_name: name } });
 export const removeAccount = (id: string) => request<ActionResult>(`/accounts/${path(id)}`, { method: "DELETE" });

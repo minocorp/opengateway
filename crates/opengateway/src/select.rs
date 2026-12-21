@@ -409,6 +409,27 @@ mod tests {
     }
 
     #[test]
+    fn skips_disabled_accounts_and_reports_unavailable_when_none_remain() {
+        let mut a = account("a", Method::Oauth, Some(1), 0);
+        a.state = State::Disabled;
+        let b = account("b", Method::Oauth, Some(50), 1);
+        let features = Features::default();
+
+        let both = vec![a.clone(), b.clone()];
+        let choice = select(
+            query(&features, Some(&a.id), &[]),
+            &both,
+            &catalog(&both, "m"),
+        )
+        .unwrap();
+        assert_eq!(choice.account, b.id);
+
+        let only = vec![a];
+        let err = select(query(&features, None, &[]), &only, &catalog(&only, "m")).unwrap_err();
+        assert_eq!(err, NoCandidate::Unavailable);
+    }
+
+    #[test]
     fn filters_accounts_known_not_to_support_a_feature() {
         let accounts = vec![
             account("siwc", Method::Siwc, Some(1), 0),

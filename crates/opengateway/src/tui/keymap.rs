@@ -294,6 +294,13 @@ const TABLE: &[Binding] = &[
     ),
     bind(
         Context::Accounts,
+        &[ch('t')],
+        Command::ToggleEnabled,
+        "enable or disable",
+        None,
+    ),
+    bind(
+        Context::Accounts,
         &[ch('d')],
         Command::Remove,
         "remove",

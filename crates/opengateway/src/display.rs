@@ -67,11 +67,13 @@ pub(crate) enum Health<'a> {
         scope: &'a Scope,
     },
     SignedOut(&'a str),
+    Disabled,
 }
 
 pub(crate) fn health(account: &Account, now: i64) -> Health<'_> {
     match &account.state {
         State::Inactive { reason } => Health::SignedOut(reason),
+        State::Disabled => Health::Disabled,
         State::Active => match account.primary_block(now) {
             Some(block) => Health::Limited {
                 reset_at: block.reset_at,
@@ -131,6 +133,7 @@ pub(crate) fn rank(account: &Account, now: i64) -> u8 {
         Health::Ready => 0,
         Health::Limited { .. } => 1,
         Health::SignedOut(_) => 2,
+        Health::Disabled => 3,
     }
 }
 

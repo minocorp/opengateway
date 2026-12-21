@@ -90,6 +90,8 @@ pub(crate) fn router_with_events(
         )
         .route("/accounts/{id}/rename", post(accounts::rename))
         .route("/accounts/{id}/unblock", post(accounts::unblock))
+        .route("/accounts/{id}/disable", post(accounts::disable))
+        .route("/accounts/{id}/enable", post(accounts::enable))
         .route("/logins", get(login::list))
         .route("/logins/{id}", get(login::get))
         .route("/logins/{id}/paste", post(login::paste))

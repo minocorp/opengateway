@@ -278,6 +278,7 @@ impl AddAccount {
             | Command::Relogin
             | Command::Rename
             | Command::Unblock
+            | Command::ToggleEnabled
             | Command::Remove
             | Command::CopySettings
             | Command::FilterAccount
@@ -463,6 +464,7 @@ impl AddAccount {
             Work::AddAccount | Work::Relogin => self.step == Step::Saving,
             Work::Rename
             | Work::Unblock
+            | Work::SetEnabled
             | Work::Remove
             | Work::RefreshUsage
             | Work::RefreshModels
@@ -514,6 +516,7 @@ impl AddAccount {
             Ok(
                 Output::Renamed { .. }
                 | Output::Unblocked(_)
+                | Output::EnabledSet { .. }
                 | Output::Removed(_)
                 | Output::UsageRefreshed(_)
                 | Output::ModelsRefreshed { .. }
@@ -539,6 +542,7 @@ impl AddAccount {
             }
             Work::Rename
             | Work::Unblock
+            | Work::SetEnabled
             | Work::Remove
             | Work::RefreshUsage
             | Work::RefreshModels

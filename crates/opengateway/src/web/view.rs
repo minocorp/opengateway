@@ -18,6 +18,8 @@ pub(super) struct AccountState {
     pub(super) reset_at: Option<i64>,
     pub(super) can_sign_in: bool,
     pub(super) can_unblock: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) enabled: Option<bool>,
 }
 
 pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
@@ -28,6 +30,7 @@ pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
             reset_at: None,
             can_sign_in: false,
             can_unblock: false,
+            enabled: None,
         },
         Health::Ready => AccountState {
             tone: "ok",
@@ -35,6 +38,7 @@ pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
             reset_at: None,
             can_sign_in: false,
             can_unblock: false,
+            enabled: Some(true),
         },
         Health::Limited { reset_at, scope } => {
             let text = match scope {
@@ -47,8 +51,17 @@ pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
                 reset_at,
                 can_sign_in: false,
                 can_unblock: true,
+                enabled: Some(true),
             }
         }
+        Health::Disabled => AccountState {
+            tone: "idle",
+            text: "Disabled".to_owned(),
+            reset_at: None,
+            can_sign_in: false,
+            can_unblock: false,
+            enabled: Some(false),
+        },
         Health::SignedOut(reason) => AccountState {
             tone: "bad",
             text: if reason.is_empty() {
@@ -59,6 +72,7 @@ pub(super) fn state(account: &Account, serves: bool, now: i64) -> AccountState {
             reset_at: None,
             can_sign_in: !matches!(account.kind.method(), Method::Custom),
             can_unblock: false,
+            enabled: None,
         },
     }
 }

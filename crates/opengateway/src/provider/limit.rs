@@ -34,6 +34,8 @@ const OPENAI_QUOTA_CODES: [&str; 5] = [
     "organization_usage_limit_exceeded",
 ];
 
+const DEVIN_QUOTA_EXHAUSTED: &str = "usage quota has been exhausted";
+
 const GO_USAGE_LIMIT: &str = "GoUsageLimitError";
 const GO_BALANCE: &str = "go_balance";
 
@@ -115,7 +117,11 @@ pub(crate) fn limit_signal(
                 text("code").or_else(|| body.and_then(|b| b.get("code")).and_then(Value::as_str));
             let message = text("message")
                 .or_else(|| body.and_then(|b| b.get("message")).and_then(Value::as_str));
-            ((status == 429 || status == 200) && code == Some("resource_exhausted"))
+            let rate_limited = matches!(status, 200 | 429) && code == Some("resource_exhausted");
+            let quota_exhausted = matches!(status, 200 | 400)
+                && code == Some("failed_precondition")
+                && message.is_some_and(|m| m.to_ascii_lowercase().contains(DEVIN_QUOTA_EXHAUSTED));
+            (rate_limited || quota_exhausted)
                 .then_some(())
                 .and_then(|()| {
                     let reset_at = message
@@ -288,6 +294,40 @@ mod tests {
         assert_eq!(limit_signal(go, 429, &HeaderMap::new(), Some(&rate)), None);
         assert_eq!(
             limit_signal(go, 402, &HeaderMap::new(), Some(&api_balance)),
+            None
+        );
+    }
+
+    #[test]
+    fn devin_usage_quota_exhaustion_triggers_untimed_limit() {
+        let devin = kind(Provider::Devin, Method::Oauth);
+        let message = "Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload";
+        let http = json!({"code": "failed_precondition", "message": message});
+        let limit = limit_signal(devin, 400, &HeaderMap::new(), Some(&http)).unwrap();
+        assert_eq!(limit.scope, Scope::Account);
+        assert_eq!(limit.reset_at, None);
+
+        let stream = json!({"error": {"code": "failed_precondition", "message": message}});
+        assert_eq!(
+            limit_signal(devin, 200, &HeaderMap::new(), Some(&stream)),
+            Some(limit)
+        );
+    }
+
+    #[test]
+    fn devin_other_failed_preconditions_are_not_limits() {
+        let devin = kind(Provider::Devin, Method::Oauth);
+        let other = json!({"code": "failed_precondition", "message": "conversation is too long"});
+        assert_eq!(
+            limit_signal(devin, 400, &HeaderMap::new(), Some(&other)),
+            None
+        );
+        let wrong_status = json!({
+            "code": "failed_precondition",
+            "message": "Your weekly usage quota has been exhausted."
+        });
+        assert_eq!(
+            limit_signal(devin, 503, &HeaderMap::new(), Some(&wrong_status)),
             None
         );
     }

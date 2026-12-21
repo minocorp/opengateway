@@ -175,6 +175,38 @@ pub(crate) async fn unblock(home: &Path, id: &AccountId) -> anyhow::Result<bool>
     with_store(home, move |store| store.clear_blocks(&target)).await
 }
 
+pub(crate) async fn disable(home: &Path, id: &AccountId) -> anyhow::Result<bool> {
+    let account = find(home, id).await?;
+    match account.state {
+        State::Disabled => Ok(false),
+        State::Inactive { .. } => bail!(
+            "{} is signed out; sign in again before disabling it",
+            account.name
+        ),
+        State::Active => {
+            let target = id.clone();
+            with_store(home, move |store| {
+                store.set_state(&target, &State::Disabled)
+            })
+            .await?;
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) async fn enable(home: &Path, id: &AccountId) -> anyhow::Result<bool> {
+    let account = find(home, id).await?;
+    match account.state {
+        State::Active => Ok(false),
+        State::Inactive { .. } => bail!("{} is signed out; sign in again to use it", account.name),
+        State::Disabled => {
+            let target = id.clone();
+            with_store(home, move |store| store.set_state(&target, &State::Active)).await?;
+            Ok(true)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct UsageRefresh {
     pub(crate) name: String,
@@ -275,6 +307,7 @@ pub(crate) async fn list(home: &Path) -> anyhow::Result<Vec<Account>> {
 fn problem(account: &Account, now: i64) -> u8 {
     match &account.state {
         State::Inactive { .. } => 2,
+        State::Disabled => 3,
         State::Active if account.primary_block(now).is_some() => 1,
         State::Active => 0,
     }
@@ -360,6 +393,57 @@ mod tests {
             created_at: 0,
         };
         assert_eq!(default_name(&[existing], kind), "anthropic-oauth-2");
+    }
+
+    #[tokio::test]
+    async fn disable_and_enable_are_idempotent_and_refuse_signed_out_accounts() {
+        let home = std::env::temp_dir().join(format!(
+            "opengateway-disable-{}",
+            AccountId::generate().unwrap()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let kind = Kind::new(Provider::Anthropic, Method::Oauth).unwrap();
+        let account = |name: &str, state: State| Account {
+            id: AccountId::generate().unwrap(),
+            name: name.to_owned(),
+            kind,
+            secret: Secret::Key { key: String::new() },
+            state,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at: 0,
+        };
+        let live = account("live", State::Active);
+        let dead = account(
+            "dead",
+            State::Inactive {
+                reason: "expired".to_owned(),
+            },
+        );
+        {
+            let store = Store::open(&crate::home::database(&home).unwrap()).unwrap();
+            store.insert_account(&live).unwrap();
+            store.insert_account(&dead).unwrap();
+            store.set_state(&dead.id, &dead.state).unwrap();
+        }
+
+        assert!(disable(&home, &live.id).await.unwrap());
+        assert!(!disable(&home, &live.id).await.unwrap());
+        assert_eq!(find(&home, &live.id).await.unwrap().state, State::Disabled);
+        assert!(enable(&home, &live.id).await.unwrap());
+        assert!(!enable(&home, &live.id).await.unwrap());
+        assert_eq!(find(&home, &live.id).await.unwrap().state, State::Active);
+
+        assert!(disable(&home, &dead.id).await.is_err());
+        assert!(enable(&home, &dead.id).await.is_err());
+        assert!(matches!(
+            find(&home, &dead.id).await.unwrap().state,
+            State::Inactive { .. }
+        ));
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

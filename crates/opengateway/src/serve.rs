@@ -18,7 +18,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::account::{Account, State};
-use crate::catalog::{self, view};
+use crate::catalog::{self, Catalog, view};
 use crate::clock;
 use crate::forward::{
     self, Inbound, Outcome, Target, Trace, X_OPENGATEWAY_ACCOUNT, X_OPENGATEWAY_REASON,
@@ -484,7 +484,9 @@ async fn refresh_quota_once(app: &App, account_id: &AccountId) {
             return;
         }
     };
-    if matches!(account.state, State::Inactive { .. }) || !account.kind.quota_source().can_query() {
+    if matches!(account.state, State::Inactive { .. } | State::Disabled)
+        || !account.kind.quota_source().can_query()
+    {
         return;
     }
     let account = match app.refreshed(account, false).await {
@@ -810,11 +812,12 @@ async fn generate(
                 }
             });
         let Some(choice) = choice else {
+            let idle = idle_reason(&accounts, &catalog, model);
             let body = no_candidate(
                 api,
                 &peeked.model,
                 failure.as_ref(),
-                moved_because.as_deref(),
+                moved_because.as_deref().or(idle),
             );
             return reject(app, api, &body, base, started);
         };
@@ -937,6 +940,26 @@ fn reason_text(reason: &Reason, because: Option<&str>, accounts: &[Account], now
             let fallback = account.map_or_else(|| from.to_string(), |a| a.name.clone());
             format!("moved ({})", why.unwrap_or(fallback))
         }
+    }
+}
+
+fn idle_reason(accounts: &[Account], catalog: &Catalog, model: &str) -> Option<&'static str> {
+    let mut serving = accounts
+        .iter()
+        .filter(|a| catalog.get(&a.id, model).is_some())
+        .peekable();
+    serving.peek()?;
+    let (mut disabled, mut other) = (false, false);
+    for account in serving {
+        match account.state {
+            State::Disabled => disabled = true,
+            State::Inactive { .. } | State::Active => other = true,
+        }
+    }
+    match (disabled, other) {
+        (true, false) => Some("every account serving it is disabled"),
+        (true, true) => Some("every account serving it is disabled or inactive"),
+        (false, _) => None,
     }
 }
 
@@ -1119,6 +1142,7 @@ mod tests {
             .unwrap();
         for account in accounts {
             store.insert_account(account).unwrap();
+            store.set_state(&account.id, &account.state).unwrap();
             store
                 .replace_catalog(&account.id, &[("m".to_owned(), Capabilities::default())], 0)
                 .unwrap();
@@ -1225,6 +1249,33 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         let message = error["error"]["message"].as_str().unwrap();
         assert!(message.starts_with("devin-1 refresh failed"), "{message}");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn reports_disabled_accounts_when_none_can_serve() {
+        let home = temp_home("all-disabled");
+        let mut custom = test_account(
+            "custom-1",
+            Kind::new(Provider::Custom, Method::Custom).unwrap(),
+            Secret::Custom {
+                url: closed_port_url().await,
+                api: "messages".to_owned(),
+                key: None,
+            },
+            0,
+        );
+        custom.state = State::Disabled;
+        let (app, _writes) = test_app(&home, &[custom]);
+        let body = r#"{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
+
+        let (status, error) = error_of(send(&app, post_messages(body)).await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.ends_with("every account serving it is disabled"),
+            "{message}"
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 
