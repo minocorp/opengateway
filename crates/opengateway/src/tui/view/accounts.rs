@@ -4,7 +4,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::{Env, Filter, draw, empty, heading, panes, render_divider};
-use crate::account::Account;
+use crate::account::{Account, State as AccountState};
 use crate::display::{
     Health, PROVIDERS, health, kind_label, provider_title, rank, tightest, window_label,
 };
@@ -135,6 +135,7 @@ impl State {
             Command::Relogin => return self.with_selected(env, relogin),
             Command::Rename => return self.with_selected(env, rename(env)),
             Command::Unblock => return self.with_selected(env, unblock(env)),
+            Command::ToggleEnabled => return self.with_selected(env, toggle_enabled),
             Command::Remove => return self.with_selected(env, remove),
             Command::RefreshUsage => return self.with_selected(env, refresh_usage),
             Command::Quit
@@ -180,7 +181,22 @@ impl State {
             }
         };
         let clear_limits = item("Clear limits", Command::Unblock);
+        let toggle = item(
+            if matches!(account.state, AccountState::Disabled) {
+                "Enable"
+            } else {
+                "Disable"
+            },
+            Command::ToggleEnabled,
+        );
         let items = match health(account, env.clock.now) {
+            Health::Disabled => vec![
+                toggle,
+                refresh,
+                item("Rename", Command::Rename),
+                item("Sign in again", Command::Relogin),
+                item("Remove", Command::Remove),
+            ],
             Health::SignedOut(_) => vec![
                 item("Sign in again", Command::Relogin),
                 refresh,
@@ -192,18 +208,21 @@ impl State {
                 refresh,
                 item("Rename", Command::Rename),
                 item("Sign in again", Command::Relogin),
+                toggle,
                 item("Remove", Command::Remove),
             ],
             Health::Ready if refresh.unavailable.is_none() => vec![
                 refresh,
                 item("Rename", Command::Rename),
                 item("Sign in again", Command::Relogin),
+                toggle,
                 item("Remove", Command::Remove),
             ],
             Health::Ready => vec![
                 item("Rename", Command::Rename),
                 item("Sign in again", Command::Relogin),
                 refresh,
+                toggle,
                 item("Remove", Command::Remove),
             ],
         };
@@ -347,6 +366,25 @@ fn unblock(env: &Env<'_>) -> impl FnOnce(&Account) -> Reply {
     }
 }
 
+fn toggle_enabled(account: &Account) -> Reply {
+    match account.state {
+        AccountState::Inactive { .. } => Reply::Toast(
+            Tone::Info,
+            format!("{} is signed out; sign in again first", account.name),
+        ),
+        AccountState::Active => Reply::Do(Effect::SetEnabled {
+            id: account.id.clone(),
+            name: account.name.clone(),
+            enabled: false,
+        }),
+        AccountState::Disabled => Reply::Do(Effect::SetEnabled {
+            id: account.id.clone(),
+            name: account.name.clone(),
+            enabled: true,
+        }),
+    }
+}
+
 fn remove(account: &Account) -> Reply {
     Reply::Push(Modal::Confirm(Confirm::new(
         format!("Remove {}?", account.name),
@@ -395,6 +433,7 @@ fn status_spans(account: &Account, env: &Env<'_>, theme: Theme) -> Vec<Span<'sta
     let clock = env.clock;
     match health(account, clock.now) {
         Health::SignedOut(_) => vec![Span::styled("sign in needed", theme.error())],
+        Health::Disabled => vec![Span::styled("disabled", Theme::dim())],
         Health::Limited { reset_at, .. } => vec![
             Span::styled(format::fit("limited", BAR_CELLS + 2 + 4), theme.warn()),
             Span::raw("  "),
@@ -455,6 +494,10 @@ pub(crate) fn detail_lines(account: &Account, env: &Env<'_>, width: usize) -> Ve
                 None => format!("{what}. Press u to clear when ready."),
             };
             lines.extend(problem(&message, width, theme.warn()));
+            lines.push(Line::raw(""));
+        }
+        Health::Disabled => {
+            lines.extend(problem("Disabled. Press t to enable.", width, theme.warn()));
             lines.push(Line::raw(""));
         }
         Health::Ready => {}

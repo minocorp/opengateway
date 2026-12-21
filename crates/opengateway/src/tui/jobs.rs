@@ -29,6 +29,7 @@ pub(crate) enum Work {
     Relogin,
     Rename,
     Unblock,
+    SetEnabled,
     Remove,
     RefreshUsage,
     RefreshModels,
@@ -44,6 +45,7 @@ impl Work {
             Self::Relogin => "Couldn't save the new login",
             Self::Rename => "Couldn't rename",
             Self::Unblock => "Couldn't clear limits",
+            Self::SetEnabled => "Couldn't change the account",
             Self::Remove => "Couldn't remove",
             Self::RefreshUsage => "Couldn't refresh usage",
             Self::RefreshModels => "Couldn't refresh the model lists",
@@ -76,6 +78,10 @@ pub(crate) enum Output {
         new: String,
     },
     Unblocked(String),
+    EnabledSet {
+        name: String,
+        enabled: bool,
+    },
     Removed(String),
     UsageRefreshed(String),
     ModelsRefreshed {
@@ -244,6 +250,16 @@ impl Jobs {
                 self.spawn(Work::Unblock, async move {
                     ops::account::unblock(&home, &id).await?;
                     Ok(Output::Unblocked(name))
+                });
+            }
+            Effect::SetEnabled { id, name, enabled } => {
+                self.spawn(Work::SetEnabled, async move {
+                    if enabled {
+                        ops::account::enable(&home, &id).await?;
+                    } else {
+                        ops::account::disable(&home, &id).await?;
+                    }
+                    Ok(Output::EnabledSet { name, enabled })
                 });
             }
             Effect::Remove { id, name } => {

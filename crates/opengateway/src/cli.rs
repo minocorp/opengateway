@@ -33,6 +33,10 @@ pub(crate) enum AccountCommand {
     Show { name: String },
     #[command(about = "rename an account")]
     Rename { old: String, new: String },
+    #[command(about = "stop routing requests to an account until it is enabled")]
+    Disable { name: String },
+    #[command(about = "resume routing requests to a disabled account")]
+    Enable { name: String },
     #[command(about = "clear recorded usage limits on an account")]
     Unblock { name: String },
     #[command(about = "fetch current quota usage from upstreams")]
@@ -152,6 +156,24 @@ pub(crate) async fn account(home: &Path, command: AccountCommand) -> anyhow::Res
             let parsed = Name::parse(new.trim())?;
             ops::account::rename(home, &existing.id, &parsed).await?;
             out(&format!("{}: renamed to {parsed}", existing.name));
+            Ok(())
+        }
+        AccountCommand::Disable { name } => {
+            let existing = ops::account::resolve(home, &name).await?;
+            if ops::account::disable(home, &existing.id).await? {
+                out(&format!("{}: disabled", existing.name));
+            } else {
+                out(&format!("{}: already disabled", existing.name));
+            }
+            Ok(())
+        }
+        AccountCommand::Enable { name } => {
+            let existing = ops::account::resolve(home, &name).await?;
+            if ops::account::enable(home, &existing.id).await? {
+                out(&format!("{}: enabled", existing.name));
+            } else {
+                out(&format!("{}: already enabled", existing.name));
+            }
             Ok(())
         }
         AccountCommand::Unblock { name } => {
@@ -382,6 +404,7 @@ fn confirm(name: &str, yes: bool) -> anyhow::Result<()> {
 fn account_line(account: &Account, now: i64) -> String {
     let state = match &account.state {
         State::Inactive { reason } => format!("inactive ({reason})"),
+        State::Disabled => "disabled".to_owned(),
         State::Active => match account.primary_block(now) {
             Some(block) => match block.reset_at {
                 Some(reset_at) => format!("limited until {}", clock::format_utc(reset_at)),

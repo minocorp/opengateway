@@ -123,6 +123,7 @@ impl NewKey {
                 | Output::Relogged(_)
                 | Output::Renamed { .. }
                 | Output::Unblocked(_)
+                | Output::EnabledSet { .. }
                 | Output::Removed(_)
                 | Output::UsageRefreshed(_)
                 | Output::ModelsRefreshed { .. }

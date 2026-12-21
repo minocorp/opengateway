@@ -104,6 +104,7 @@ impl State {
             | Command::Relogin
             | Command::Rename
             | Command::Unblock
+            | Command::ToggleEnabled
             | Command::Remove
             | Command::RefreshUsage
             | Command::CopySettings
@@ -217,6 +218,7 @@ fn health_text(account: &Account, env: &Env<'_>) -> (String, ratatui::style::Sty
         ),
         Health::Limited { reset_at: None, .. } => ("limited".to_owned(), theme.warn()),
         Health::SignedOut(_) => ("sign in needed".to_owned(), theme.error()),
+        Health::Disabled => ("disabled".to_owned(), Theme::dim()),
     }
 }
 

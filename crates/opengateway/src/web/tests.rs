@@ -674,6 +674,46 @@ async fn account_unblock_clears_untimed_limit() {
 }
 
 #[tokio::test]
+async fn account_disable_and_enable_toggle_routing_state() {
+    let home = temp_home();
+    let (account_id, _) = seed(&home);
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+    let detail_path = format!("/admin/api/accounts/{account_id}");
+
+    let (_, _, body) = send(&router, Method::GET, &detail_path, Some(&cookie), None).await;
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["state"]["enabled"], true);
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        &format!("{detail_path}/disable"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, body) = send(&router, Method::GET, &detail_path, Some(&cookie), None).await;
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["state"]["text"], "Disabled");
+    assert_eq!(detail["state"]["enabled"], false);
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        &format!("{detail_path}/enable"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, body) = send(&router, Method::GET, &detail_path, Some(&cookie), None).await;
+    let detail: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(detail["state"]["tone"], "ok");
+}
+
+#[tokio::test]
 async fn quota_refresh_fills_overview_capacity() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

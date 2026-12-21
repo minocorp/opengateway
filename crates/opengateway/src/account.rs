@@ -22,6 +22,7 @@ pub(crate) struct Account {
 pub(crate) enum State {
     Active,
     Inactive { reason: String },
+    Disabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +116,7 @@ impl Account {
 
     pub(crate) fn is_usable_for(&self, model: &str, now: i64) -> bool {
         match &self.state {
-            State::Inactive { .. } => false,
+            State::Inactive { .. } | State::Disabled => false,
             State::Active => !self
                 .active_blocks(now)
                 .any(|block| block.scope.covers(model)),

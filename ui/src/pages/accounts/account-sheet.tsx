@@ -1,9 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { EllipsisIcon, LogInIcon, PencilIcon, RefreshCwIcon, ShieldOffIcon, TrashIcon } from "lucide-react";
+import { EllipsisIcon, LogInIcon, PencilIcon, PowerIcon, PowerOffIcon, RefreshCwIcon, ShieldOffIcon, TrashIcon } from "lucide-react";
 import { type FormEvent, type ReactNode, useState } from "react";
 
-import { refreshAccountModels, refreshUsage, removeAccount, rename, signInAgain, unblock } from "@/api/actions";
+import {
+  disableAccount,
+  enableAccount,
+  refreshAccountModels,
+  refreshUsage,
+  removeAccount,
+  rename,
+  signInAgain,
+  unblock,
+} from "@/api/actions";
 import { errorMessage } from "@/api/client";
 import { account as accountQuery } from "@/api/queries";
 import type { AccountDetailBody, AccountState, Period } from "@/api/types";
@@ -82,6 +91,8 @@ function AccountDetail({
   const usage = useAction(refreshUsage, { failure: "Usage refresh failed", invalidate: INVALIDATE });
   const catalog = useAction(refreshAccountModels, { failure: "Model refresh failed", invalidate: INVALIDATE });
   const clear = useAction(unblock, { failure: "Could not clear the limit", invalidate: INVALIDATE });
+  const disable = useAction(disableAccount, { failure: "Could not disable the account", invalidate: INVALIDATE });
+  const enable = useAction(enableAccount, { failure: "Could not enable the account", invalidate: INVALIDATE });
   const remove = useAction(removeAccount, { failure: "Could not remove the account", invalidate: INVALIDATE, onSuccess: onRemoved });
   const again = useAction((accountId: string) => signInAgain(accountId), {
     failure: "Could not start the sign-in",
@@ -94,6 +105,11 @@ function AccountDetail({
     <Button variant="default" className="h-11 flex-1 md:h-8 md:flex-none" disabled={again.isPending} onClick={startSignIn}>
       <LogInIcon />
       Sign in again
+    </Button>
+  ) : detail.state.enabled === false ? (
+    <Button variant="default" className="h-11 flex-1 md:h-8 md:flex-none" disabled={enable.isPending} onClick={() => enable.mutate(detail.id)}>
+      <PowerIcon />
+      Enable
     </Button>
   ) : detail.state.can_unblock ? (
     <Button variant="outline" className="h-11 flex-1 md:h-8 md:flex-none" disabled={clear.isPending} onClick={() => clear.mutate(detail.id)}>
@@ -189,6 +205,18 @@ function AccountDetail({
               <DropdownMenuItem onSelect={startSignIn}>
                 <LogInIcon />
                 {detail.sign_in_mode === "paste" ? "Replace credential" : "Sign in again"}
+              </DropdownMenuItem>
+            ) : null}
+            {detail.state.enabled === true ? (
+              <DropdownMenuItem onSelect={() => disable.mutate(detail.id)}>
+                <PowerOffIcon />
+                Disable
+              </DropdownMenuItem>
+            ) : null}
+            {detail.state.enabled === false ? (
+              <DropdownMenuItem onSelect={() => enable.mutate(detail.id)}>
+                <PowerIcon />
+                Enable
               </DropdownMenuItem>
             ) : null}
             <DropdownMenuItem onSelect={() => catalog.mutate(detail.id)}>

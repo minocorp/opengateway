@@ -710,6 +710,48 @@ pub(super) async fn unblock(State(web): State<Web>, Path(id): Path<String>) -> R
     }
 }
 
+pub(super) async fn disable(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    match ops::account::disable(&web.0.home, &account.id).await {
+        Ok(changed) => Json(ActionResult {
+            message: if changed {
+                format!("Disabled {}.", account.name)
+            } else {
+                format!("{} is already disabled.", account.name)
+            },
+            warn: false,
+            id: Some(account.id),
+            name: Some(account.name),
+        })
+        .into_response(),
+        Err(error) => field_error(StatusCode::CONFLICT, "account", format!("{error:#}")),
+    }
+}
+
+pub(super) async fn enable(State(web): State<Web>, Path(id): Path<String>) -> Response {
+    let account_id = AccountId::from_stored(id);
+    let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {
+        return error_json(StatusCode::NOT_FOUND, "account not found");
+    };
+    match ops::account::enable(&web.0.home, &account.id).await {
+        Ok(changed) => Json(ActionResult {
+            message: if changed {
+                format!("Enabled {}.", account.name)
+            } else {
+                format!("{} is already enabled.", account.name)
+            },
+            warn: false,
+            id: Some(account.id),
+            name: Some(account.name),
+        })
+        .into_response(),
+        Err(error) => field_error(StatusCode::CONFLICT, "account", format!("{error:#}")),
+    }
+}
+
 pub(super) async fn remove(State(web): State<Web>, Path(id): Path<String>) -> Response {
     let account_id = AccountId::from_stored(id);
     let Ok(account) = ops::account::find(&web.0.home, &account_id).await else {

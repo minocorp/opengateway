@@ -183,6 +183,7 @@ export interface AccountState {
   reset_at?: number;
   can_sign_in: boolean;
   can_unblock: boolean;
+  enabled?: boolean;
 }
 
 export interface WindowSnapshot {
