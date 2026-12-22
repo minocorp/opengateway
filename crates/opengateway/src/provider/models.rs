@@ -4,6 +4,7 @@ use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 
+use super::copilot;
 use super::devin;
 use super::oauth;
 use super::{Method, OPENGATEWAY_USER_AGENT, Provider, ProviderError};
@@ -47,6 +48,10 @@ pub(crate) async fn list_models(
         (Provider::Anthropic, _) => fetch_anthropic(http, &base, path, headers).await,
         (Provider::OpenAi, Method::Codex) => fetch_codex(http, &base, headers).await,
         (Provider::OpenAi, Method::Siwc) => fetch_siwc(http, &base, path, headers).await,
+        (Provider::Copilot, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            copilot::parse_models(&text)
+        }
         (Provider::Moonshot, Method::Plan) => {
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
             parse_moonshot_plan(&text)
@@ -55,7 +60,41 @@ pub(crate) async fn list_models(
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
             parse_opencode(&text)
         }
-        (Provider::OpenAi | Provider::Moonshot | Provider::Custom, _) => {
+        (Provider::Openrouter, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_openrouter(&text)
+        }
+        (Provider::Google, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_google(&text)
+        }
+        (Provider::Mistral, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_mistral(&text)
+        }
+        (Provider::Groq, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_groq(&text)
+        }
+        (Provider::Fireworks, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_fireworks(&text)
+        }
+        (Provider::Together, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_together(&text)
+        }
+        (
+            Provider::OpenAi
+            | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Cerebras
+            | Provider::Custom,
+            _,
+        ) => {
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
             parse_ids(&text)
         }
@@ -68,13 +107,25 @@ fn base_url(account: &Account) -> Result<String, ProviderError> {
         (Provider::Custom, _) => Err(ProviderError::Invalid(
             "custom account has no url".to_owned(),
         )),
+        (Provider::Copilot, secret) => Ok(copilot::api_url(secret).to_owned()),
         (Provider::Devin, secret) => Ok(devin::server_url(secret).to_owned()),
         (
             Provider::Anthropic
             | Provider::OpenAi
             | Provider::Zai
             | Provider::Moonshot
-            | Provider::Opencode,
+            | Provider::Minimax
+            | Provider::Alibaba
+            | Provider::Opencode
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together,
             _,
         ) => Ok(account.kind.base_url().to_owned()),
     }
@@ -91,6 +142,9 @@ fn request_headers(account: &Account) -> HeaderMap {
         Provider::Anthropic => {
             headers.insert(ANTHROPIC_VERSION, HeaderValue::from_static("2023-06-01"));
         }
+        Provider::Copilot => {
+            copilot::apply_headers(&mut headers);
+        }
         Provider::Opencode => {
             headers.insert(USER_AGENT, HeaderValue::from_static(OPENGATEWAY_USER_AGENT));
         }
@@ -98,6 +152,17 @@ fn request_headers(account: &Account) -> HeaderMap {
         | Provider::Devin
         | Provider::Zai
         | Provider::Moonshot
+        | Provider::Minimax
+        | Provider::Alibaba
+        | Provider::Openrouter
+        | Provider::Deepseek
+        | Provider::Xai
+        | Provider::Google
+        | Provider::Mistral
+        | Provider::Groq
+        | Provider::Cerebras
+        | Provider::Fireworks
+        | Provider::Together
         | Provider::Custom => {}
     }
     headers
@@ -521,6 +586,237 @@ fn parse_opencode(body: &str) -> Result<Models, ProviderError> {
         .collect())
 }
 
+// https://openrouter.ai/docs/api_reference/models
+#[derive(Deserialize)]
+struct OpenrouterList {
+    data: Vec<OpenrouterModel>,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterModel {
+    id: String,
+    #[serde(default)]
+    context_length: Option<u64>,
+    #[serde(default)]
+    top_provider: Option<OpenrouterTopProvider>,
+    #[serde(default)]
+    architecture: Option<OpenrouterArchitecture>,
+    #[serde(default)]
+    supported_parameters: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterTopProvider {
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterArchitecture {
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+}
+
+fn parse_openrouter(body: &str) -> Result<Models, ProviderError> {
+    let list: OpenrouterList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .map(|model| {
+            let input = model
+                .architecture
+                .and_then(|architecture| architecture.input_modalities);
+            let capabilities = Capabilities {
+                context: model.context_length,
+                max_output: model.top_provider.and_then(|top| top.max_completion_tokens),
+                image: input
+                    .as_ref()
+                    .map(|modalities| modalities.iter().any(|kind| kind == "image")),
+                document: input.as_ref().map(|modalities| {
+                    modalities
+                        .iter()
+                        .any(|kind| kind == "file" || kind == "pdf")
+                }),
+                structured_output: model
+                    .supported_parameters
+                    .map(|params| params.iter().any(|param| param == "structured_outputs")),
+                ..Capabilities::default()
+            };
+            (model.id, capabilities)
+        })
+        .collect())
+}
+
+// Gemini's OpenAI-compatible /models returns ids prefixed with "models/".
+// https://ai.google.dev/gemini-api/docs/openai
+fn parse_google(body: &str) -> Result<Models, ProviderError> {
+    let list: IdList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .map(|entry| {
+            let id = entry
+                .id
+                .strip_prefix("models/")
+                .unwrap_or(&entry.id)
+                .to_owned();
+            (id, Capabilities::default())
+        })
+        .collect())
+}
+
+// https://docs.mistral.ai/api/endpoint/models
+#[derive(Deserialize)]
+struct MistralList {
+    data: Vec<MistralModel>,
+}
+
+#[derive(Deserialize)]
+struct MistralModel {
+    id: String,
+    #[serde(default)]
+    max_context_length: Option<u64>,
+    #[serde(default)]
+    capabilities: Option<MistralCapabilities>,
+}
+
+#[derive(Deserialize)]
+struct MistralCapabilities {
+    #[serde(default)]
+    completion_chat: Option<bool>,
+    #[serde(default)]
+    vision: Option<bool>,
+}
+
+fn parse_mistral(body: &str) -> Result<Models, ProviderError> {
+    let list: MistralList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .filter(|model| {
+            model
+                .capabilities
+                .as_ref()
+                .and_then(|caps| caps.completion_chat)
+                .is_none_or(|supported| supported)
+        })
+        .map(|model| {
+            let capabilities = Capabilities {
+                context: model.max_context_length,
+                image: model.capabilities.and_then(|caps| caps.vision),
+                ..Capabilities::default()
+            };
+            (model.id, capabilities)
+        })
+        .collect())
+}
+
+// https://console.groq.com/docs/api-reference#models-list
+#[derive(Deserialize)]
+struct GroqList {
+    data: Vec<GroqModel>,
+}
+
+#[derive(Deserialize)]
+struct GroqModel {
+    id: String,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+}
+
+fn parse_groq(body: &str) -> Result<Models, ProviderError> {
+    let list: GroqList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .filter(|model| model.active.is_none_or(|active| active))
+        .map(|model| {
+            let capabilities = Capabilities {
+                context: model.context_window,
+                max_output: model.max_completion_tokens,
+                ..Capabilities::default()
+            };
+            (model.id, capabilities)
+        })
+        .collect())
+}
+
+// https://docs.fireworks.ai/api-reference/list-models
+#[derive(Deserialize)]
+struct FireworksList {
+    data: Vec<FireworksModel>,
+}
+
+#[derive(Deserialize)]
+struct FireworksModel {
+    id: String,
+    #[serde(default)]
+    context_length: Option<u64>,
+    #[serde(default)]
+    supports_image_input: Option<bool>,
+}
+
+fn parse_fireworks(body: &str) -> Result<Models, ProviderError> {
+    let list: FireworksList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .map(|model| {
+            let capabilities = Capabilities {
+                context: model.context_length,
+                image: model.supports_image_input,
+                ..Capabilities::default()
+            };
+            (model.id, capabilities)
+        })
+        .collect())
+}
+
+// Together's /v1/models returns a bare JSON array rather than `{ "data": [...] }`.
+// https://docs.together.ai/reference/models-1
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TogetherList {
+    Array(Vec<TogetherModel>),
+    Wrapped { data: Vec<TogetherModel> },
+}
+
+#[derive(Deserialize)]
+struct TogetherModel {
+    id: String,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    context_length: Option<u64>,
+}
+
+fn parse_together(body: &str) -> Result<Models, ProviderError> {
+    let list: TogetherList = serde_json::from_str(body)?;
+    let models = match list {
+        TogetherList::Array(models) | TogetherList::Wrapped { data: models } => models,
+    };
+    Ok(models
+        .into_iter()
+        .filter(|model| {
+            model
+                .kind
+                .as_deref()
+                .is_none_or(|kind| matches!(kind, "chat" | "language"))
+        })
+        .map(|model| {
+            let capabilities = Capabilities {
+                context: model.context_length,
+                ..Capabilities::default()
+            };
+            (model.id, capabilities)
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,5 +1202,110 @@ mod tests {
         assert_eq!(headers["anthropic-version"], "2023-06-01");
         assert_eq!(headers["authorization"], "Bearer tok");
         assert_eq!(headers["anthropic-beta"], "oauth-2025-04-20");
+    }
+
+    #[test]
+    fn openrouter_parses_limits_modalities_and_structured_outputs() {
+        let body = r#"{"data":[
+          {"id":"anthropic/claude-sonnet-4.5","context_length":200000,
+           "top_provider":{"max_completion_tokens":64000},
+           "architecture":{"input_modalities":["text","image","file"]},
+           "supported_parameters":["tools","structured_outputs"]},
+          {"id":"deepseek/deepseek-r1","context_length":128000,
+           "architecture":{"input_modalities":["text"]},
+           "supported_parameters":["temperature"]}
+        ]}"#;
+        let models = parse_openrouter(body).unwrap();
+        let claude = caps(&models, "anthropic/claude-sonnet-4.5");
+        assert_eq!(claude.context, Some(200_000));
+        assert_eq!(claude.max_output, Some(64_000));
+        assert_eq!(
+            (claude.image, claude.document, claude.structured_output),
+            (Some(true), Some(true), Some(true))
+        );
+        let r1 = caps(&models, "deepseek/deepseek-r1");
+        assert_eq!(
+            (r1.image, r1.document, r1.structured_output),
+            (Some(false), Some(false), Some(false))
+        );
+    }
+
+    #[test]
+    fn google_strips_models_prefix() {
+        let models =
+            parse_google(r#"{"data":[{"id":"models/gemini-2.5-pro"},{"id":"gemini-2.5-flash"}]}"#)
+                .unwrap();
+        let ids: Vec<_> = models.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["gemini-2.5-pro", "gemini-2.5-flash"]);
+    }
+
+    #[test]
+    fn mistral_filters_non_chat_and_reads_vision() {
+        let body = r#"{"data":[
+          {"id":"mistral-large-latest","max_context_length":131072,"capabilities":{"completion_chat":true,"vision":true}},
+          {"id":"mistral-embed","max_context_length":8192,"capabilities":{"completion_chat":false,"vision":false}}
+        ]}"#;
+        let models = parse_mistral(body).unwrap();
+        let ids: Vec<_> = models.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["mistral-large-latest"]);
+        let large = caps(&models, "mistral-large-latest");
+        assert_eq!((large.context, large.image), (Some(131_072), Some(true)));
+    }
+
+    #[test]
+    fn groq_skips_inactive_models_and_reads_limits() {
+        let body = r#"{"data":[
+          {"id":"llama-3.3-70b-versatile","active":true,"context_window":131072,"max_completion_tokens":32768},
+          {"id":"retired-model","active":false,"context_window":8192}
+        ]}"#;
+        let models = parse_groq(body).unwrap();
+        assert_eq!(models.len(), 1);
+        let llama = caps(&models, "llama-3.3-70b-versatile");
+        assert_eq!(llama.context, Some(131_072));
+        assert_eq!(llama.max_output, Some(32_768));
+    }
+
+    #[test]
+    fn fireworks_reads_context_and_vision() {
+        let body = r#"{"data":[{"id":"accounts/fireworks/models/qwen3-235b","context_length":131072,"supports_image_input":true}]}"#;
+        let models = parse_fireworks(body).unwrap();
+        let qwen = caps(&models, "accounts/fireworks/models/qwen3-235b");
+        assert_eq!((qwen.context, qwen.image), (Some(131_072), Some(true)));
+    }
+
+    #[test]
+    fn together_accepts_array_and_wrapped_lists_and_filters_type() {
+        let array = r#"[
+          {"id":"meta-llama/Llama-3.3-70B-Instruct-Turbo","type":"chat","context_length":131072},
+          {"id":"BAAI/bge-large-en-v1.5","type":"embedding","context_length":512},
+          {"id":"Qwen/Qwen3-Coder","type":"language","context_length":262144}
+        ]"#;
+        let models = parse_together(array).unwrap();
+        let ids: Vec<_> = models.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+                "Qwen/Qwen3-Coder"
+            ]
+        );
+        assert_eq!(caps(&models, "Qwen/Qwen3-Coder").context, Some(262_144));
+
+        let wrapped = r#"{"data":[{"id":"m1","context_length":65536}]}"#;
+        assert_eq!(parse_together(wrapped).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn alibaba_plan_has_no_model_endpoint() {
+        let acct = account(
+            Kind::new(Provider::Alibaba, Method::Plan).unwrap(),
+            Secret::Key {
+                key: "k".to_owned(),
+            },
+        );
+        assert_eq!(
+            list_models(&reqwest::Client::new(), &acct).await.unwrap(),
+            Models::new()
+        );
     }
 }

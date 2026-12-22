@@ -103,16 +103,31 @@ loginctl enable-linger       # keep it running after you log out
 | `anthropic` | `oauth` | Claude subscription login | subscription |
 | | `setup-token` | token from `claude setup-token` | subscription |
 | | `key` | API key | pay as you go |
+| `copilot` | `oauth` | GitHub Copilot (device code) | subscription |
 | `devin` | `oauth` | Devin subscription login | subscription |
 | | `token` | session token from `devin auth login` | subscription |
 | `zai` | `plan` | GLM Coding Plan key | subscription |
 | | `key` | API key | pay as you go |
 | `moonshot` | `plan` | Kimi Code key | subscription |
 | | `key` | Open Platform key | pay as you go |
+| `minimax` | `plan` | MiniMax M Plan / Coding Plan key | subscription |
+| | `key` | API key | pay as you go |
+| `alibaba` | `plan` | Alibaba Cloud Model Studio Coding Plan key | subscription |
+| | `key` | DashScope API key | pay as you go |
 | `opencode` | `plan` | OpenCode Go key (Console personal or service account key) | subscription |
+| | `key` | OpenCode Console key (Zen pay-as-you-go) | pay as you go |
+| `openrouter` | `key` | OpenRouter API key | pay as you go |
+| `deepseek` | `key` | DeepSeek API key | pay as you go |
+| `xai` | `key` | xAI / Grok API key | pay as you go |
+| `google` | `key` | Google Gemini API key | pay as you go |
+| `mistral` | `key` | Mistral API key | pay as you go |
+| `groq` | `key` | Groq API key | pay as you go |
+| `cerebras` | `key` | Cerebras API key | pay as you go |
+| `fireworks` | `key` | Fireworks API key | pay as you go |
+| `together` | `key` | Together API key | pay as you go |
 | `custom` | | any Messages, Responses or Chat endpoint | subscription |
 
-`opencode plan` accepts every client API (Messages, Responses, Chat) and relays it as is; OpenCode Console translates for models that speak another API. OpenGateway sends `x-opencode-session` with the client's session id, which Go requires. Leave **Use balance** off on the Go page for keys you add here: with it on, Go bills your balance past a limit instead of refusing, so OpenGateway never sees the limit and does not move to the next account.
+`opencode` accepts every client API (Messages, Responses, Chat) and relays it as is; OpenCode Console translates for models that speak another API. OpenGateway sends `x-opencode-session` with the client's session id, which Go requires. Leave **Use balance** off on the Go page for `opencode plan` keys: with it on, Go bills your balance past a limit instead of refusing, so OpenGateway never sees the limit and does not move to the next account.
 
 `--method` is optional on a terminal; OpenGateway lists the choices. Keys and tokens are read from a hidden prompt or stdin, never from arguments.
 

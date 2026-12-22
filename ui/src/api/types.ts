@@ -1,7 +1,26 @@
 export type Tone = "ok" | "warn" | "bad" | "idle";
 export type Period = "24h" | "7d" | "30d";
 export type Billing = "subscription" | "pay_as_you_go";
-export type ProviderId = "anthropic" | "openai" | "devin" | "zai" | "moonshot" | "opencode" | "custom";
+export type ProviderId =
+  | "anthropic"
+  | "openai"
+  | "copilot"
+  | "devin"
+  | "zai"
+  | "moonshot"
+  | "minimax"
+  | "alibaba"
+  | "opencode"
+  | "openrouter"
+  | "deepseek"
+  | "xai"
+  | "google"
+  | "mistral"
+  | "groq"
+  | "cerebras"
+  | "fireworks"
+  | "together"
+  | "custom";
 
 export interface AuthStatus {
   has_token: boolean;

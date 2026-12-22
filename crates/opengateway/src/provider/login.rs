@@ -5,6 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
+use super::copilot;
 use super::devin;
 use super::oauth::{
     self, ANTHROPIC_AUTHORIZE_URL, ANTHROPIC_CLIENT_ID, ANTHROPIC_REDIRECT_URI, ANTHROPIC_SCOPE,
@@ -66,6 +67,7 @@ enum Flow {
     PasteCode(PasteCode),
     Loopback(Loopback),
     Device(Device),
+    CopilotDevice(CopilotDevice),
 }
 
 struct PasteCode {
@@ -98,6 +100,14 @@ struct Device {
     token_url: String,
 }
 
+struct CopilotDevice {
+    device_code: String,
+    interval: u64,
+    expires_at: i64,
+    access_token_url: String,
+    exchange_url: String,
+}
+
 impl std::fmt::Debug for LoginSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LoginSession")
@@ -114,6 +124,15 @@ pub(crate) async fn start_login(
     match (kind.provider(), kind.method()) {
         (Provider::Anthropic, Method::Oauth) => {
             start_paste_code(http, ANTHROPIC_AUTHORIZE_URL, ANTHROPIC_TOKEN_URL)
+        }
+        (Provider::Copilot, Method::Oauth) => {
+            start_copilot_device(
+                http,
+                copilot::DEVICE_CODE_URL,
+                copilot::ACCESS_TOKEN_URL,
+                copilot::TOKEN_EXCHANGE_URL,
+            )
+            .await
         }
         (Provider::Devin, Method::Oauth) => {
             start_devin_loopback(
@@ -139,10 +158,22 @@ pub(crate) async fn start_login(
         (
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Copilot
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
             | Provider::Opencode
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken
@@ -178,6 +209,7 @@ impl LoginSession {
             }
             Flow::Loopback(flow) => complete_loopback(&http, flow, pasted).await,
             Flow::Device(flow) => complete_device(&http, &flow).await,
+            Flow::CopilotDevice(flow) => complete_copilot_device(&http, &flow).await,
         }
     }
 }
@@ -345,6 +377,44 @@ async fn start_device(
             expires_at,
             poll_url: poll_url.to_owned(),
             token_url: token_url.to_owned(),
+        }),
+    })
+}
+
+async fn start_copilot_device(
+    http: &reqwest::Client,
+    device_code_url: &str,
+    access_token_url: &str,
+    exchange_url: &str,
+) -> Result<LoginSession, ProviderError> {
+    let issued = copilot::request_device_code(http, device_code_url).await?;
+    let interval = issued
+        .interval
+        .unwrap_or(DEFAULT_DEVICE_INTERVAL_SECS)
+        .max(1);
+    let expires_in = issued
+        .expires_in
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEVICE_CODE_LIFETIME_SECS);
+    let expires_at = oauth::unix_now().saturating_add(expires_in);
+    let verification_uri = issued
+        .verification_uri
+        .filter(|uri| !uri.is_empty())
+        .unwrap_or_else(|| copilot::DEFAULT_VERIFICATION_URI.to_owned());
+    Ok(LoginSession {
+        http: http.clone(),
+        prompt: Prompt::Device {
+            verification_uri,
+            user_code: issued.user_code,
+            expires_at,
+            interval,
+        },
+        flow: Flow::CopilotDevice(CopilotDevice {
+            device_code: issued.device_code,
+            interval,
+            expires_at,
+            access_token_url: access_token_url.to_owned(),
+            exchange_url: exchange_url.to_owned(),
         }),
     })
 }
@@ -721,6 +791,55 @@ fn codex_secret(token: &TokenResponse) -> Result<Secret, ProviderError> {
         account_id: oauth::chatgpt_account_id(id_token)?,
         client_id: None,
     })
+}
+
+async fn complete_copilot_device(
+    http: &reqwest::Client,
+    flow: &CopilotDevice,
+) -> Result<Secret, ProviderError> {
+    let mut poller = Poller {
+        interval: flow.interval,
+        expires_at: flow.expires_at,
+    };
+    let oauth_token = loop {
+        let polled =
+            copilot::poll_access_token_once(http, &flow.access_token_url, &flow.device_code)
+                .await?;
+        if let Some(token) = polled.access_token.filter(|token| !token.is_empty()) {
+            break token;
+        }
+        match polled.error.as_deref() {
+            Some("authorization_pending") => {
+                tokio::time::sleep(poller.after(Retry::Pending, oauth::unix_now())?).await;
+            }
+            Some("slow_down") => {
+                let retry = if let Some(interval) = polled.interval {
+                    poller.interval = poller.interval.max(interval);
+                    Retry::Pending
+                } else {
+                    Retry::SlowDown
+                };
+                tokio::time::sleep(poller.after(retry, oauth::unix_now())?).await;
+            }
+            Some("expired_token") => return Err(ProviderError::Expired),
+            Some("access_denied") => return Err(ProviderError::Cancelled),
+            Some(error) => {
+                let detail = polled
+                    .error_description
+                    .filter(|desc| !desc.trim().is_empty())
+                    .map_or_else(|| error.to_owned(), |desc| format!("{error}: {desc}"));
+                return Err(ProviderError::Invalid(format!(
+                    "github device authorization failed: {detail}"
+                )));
+            }
+            None => {
+                return Err(ProviderError::Invalid(
+                    "github device poll response missing access_token".to_owned(),
+                ));
+            }
+        }
+    };
+    copilot::exchange_token(http, &flow.exchange_url, &oauth_token).await
 }
 
 #[cfg(test)]
@@ -1251,5 +1370,100 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(ProviderError::Invalid(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copilot_device_flow_polls_then_exchanges_for_session_token() {
+        let server = FakeServer::start(vec![
+            Reply {
+                status: 200,
+                body: r#"{"device_code":"dc-1","user_code":"WXYZ-5678","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#.to_owned(),
+            },
+            Reply {
+                status: 200,
+                body: r#"{"error":"authorization_pending"}"#.to_owned(),
+            },
+            Reply {
+                status: 200,
+                body: r#"{"error":"slow_down","interval":2}"#.to_owned(),
+            },
+            Reply {
+                status: 200,
+                body: r#"{"access_token":"ghu_oauth","token_type":"bearer"}"#.to_owned(),
+            },
+            Reply {
+                status: 200,
+                body: r#"{"token":"tid=copilot","expires_at":1900000123,"endpoints":{"api":"https://api.individual.githubcopilot.com/"}}"#.to_owned(),
+            },
+        ])
+        .await;
+        let session = start_copilot_device(
+            &reqwest::Client::new(),
+            &format!("{}/login/device/code", server.base_url),
+            &format!("{}/login/oauth/access_token", server.base_url),
+            &format!("{}/copilot_internal/v2/token", server.base_url),
+        )
+        .await
+        .unwrap();
+        let Prompt::Device {
+            verification_uri,
+            user_code,
+            ..
+        } = session.prompt().clone()
+        else {
+            panic!("expected device prompt");
+        };
+        assert_eq!(verification_uri, "https://github.com/login/device");
+        assert_eq!(user_code, "WXYZ-5678");
+
+        let secret = session.complete(async { None }).await.unwrap();
+        assert_eq!(
+            secret,
+            Secret::Copilot {
+                oauth_token: "ghu_oauth".to_owned(),
+                token: "tid=copilot".to_owned(),
+                expires_at: 1_900_000_123,
+                api_url: Some("https://api.individual.githubcopilot.com".to_owned()),
+            }
+        );
+
+        let requests = server.requests().await;
+        assert!(requests[0].contains(r#""client_id":"Iv1.b507a08c87ecfe98""#));
+        assert!(requests[1].contains(r#""device_code":"dc-1""#));
+        assert!(
+            requests[4]
+                .to_lowercase()
+                .contains("authorization: token ghu_oauth")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copilot_device_flow_maps_denied_and_expired() {
+        for (code, expected) in [("access_denied", "cancelled"), ("expired_token", "expired")] {
+            let server = FakeServer::start(vec![
+                Reply {
+                    status: 200,
+                    body: r#"{"device_code":"dc-2","user_code":"AAAA-BBBB","expires_in":900,"interval":1}"#.to_owned(),
+                },
+                Reply {
+                    status: 200,
+                    body: format!(r#"{{"error":"{code}"}}"#),
+                },
+            ])
+            .await;
+            let session = start_copilot_device(
+                &reqwest::Client::new(),
+                &format!("{}/code", server.base_url),
+                &format!("{}/token", server.base_url),
+                "unused",
+            )
+            .await
+            .unwrap();
+            let err = session.complete(async { None }).await.unwrap_err();
+            match (expected, err) {
+                ("cancelled", ProviderError::Cancelled) | ("expired", ProviderError::Expired) => {}
+                (_, other) => panic!("expected {expected}, got {other:?}"),
+            }
+        }
     }
 }
