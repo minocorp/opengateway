@@ -32,10 +32,22 @@ pub(crate) fn usage_from_headers(kind: Kind, headers: &HeaderMap) -> Option<Usag
         (
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Copilot
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
             | Provider::Opencode
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together
             | Provider::Custom,
             _,
         ) => Vec::new(),

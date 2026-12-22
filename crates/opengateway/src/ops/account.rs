@@ -92,10 +92,22 @@ pub(crate) fn default_name(accounts: &[Account], kind: Kind) -> String {
         Provider::Custom => "custom".to_owned(),
         Provider::Anthropic
         | Provider::OpenAi
+        | Provider::Copilot
         | Provider::Devin
         | Provider::Zai
         | Provider::Moonshot
-        | Provider::Opencode => {
+        | Provider::Minimax
+        | Provider::Alibaba
+        | Provider::Opencode
+        | Provider::Openrouter
+        | Provider::Deepseek
+        | Provider::Xai
+        | Provider::Google
+        | Provider::Mistral
+        | Provider::Groq
+        | Provider::Cerebras
+        | Provider::Fireworks
+        | Provider::Together => {
             format!("{}-{}", kind.provider(), kind.method())
         }
     };

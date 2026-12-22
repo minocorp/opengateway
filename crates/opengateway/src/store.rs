@@ -770,6 +770,13 @@ enum StoredSecret {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_url: Option<String>,
     },
+    Copilot {
+        oauth_token: String,
+        token: String,
+        expires_at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_url: Option<String>,
+    },
     Custom {
         url: String,
         api: String,
@@ -805,6 +812,17 @@ fn encode_secret(secret: &Secret) -> Result<String> {
             expires_at,
             server_url,
         },
+        Secret::Copilot {
+            oauth_token,
+            token,
+            expires_at,
+            api_url,
+        } => StoredSecret::Copilot {
+            oauth_token,
+            token,
+            expires_at,
+            api_url,
+        },
         Secret::Custom { url, api, key } => StoredSecret::Custom { url, api, key },
     };
     Ok(serde_json::to_string(&stored)?)
@@ -837,6 +855,17 @@ fn decode_secret(text: &str) -> Result<Secret> {
             user_jwt,
             expires_at,
             server_url,
+        },
+        StoredSecret::Copilot {
+            oauth_token,
+            token,
+            expires_at,
+            api_url,
+        } => Secret::Copilot {
+            oauth_token,
+            token,
+            expires_at,
+            api_url,
         },
         StoredSecret::Custom { url, api, key } => Secret::Custom { url, api, key },
     })
@@ -1067,6 +1096,33 @@ mod tests {
         let loaded = store.account(&devin.id).unwrap().unwrap();
         assert_eq!(loaded.kind, devin.kind);
         assert_eq!(loaded.secret, devin.secret);
+    }
+
+    #[test]
+    fn copilot_secret_round_trips_through_store() {
+        let store = store();
+        let copilot = Account {
+            id: AccountId::generate().unwrap(),
+            name: "copilot-1".to_owned(),
+            kind: Kind::new(Provider::Copilot, Method::Oauth).unwrap(),
+            secret: Secret::Copilot {
+                oauth_token: "ghu_secret".to_owned(),
+                token: "tid=session".to_owned(),
+                expires_at: 1_700_000_000,
+                api_url: Some("https://api.individual.githubcopilot.com".to_owned()),
+            },
+            state: State::Active,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at: 2,
+        };
+        store.insert_account(&copilot).unwrap();
+        let loaded = store.account(&copilot.id).unwrap().unwrap();
+        assert_eq!(loaded.kind, copilot.kind);
+        assert_eq!(loaded.secret, copilot.secret);
     }
 
     #[test]

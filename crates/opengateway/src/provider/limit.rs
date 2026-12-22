@@ -43,6 +43,26 @@ const ZAI_QUOTA_CODES: [&str; 8] = [
     "1308", "1310", "1316", "1317", "1318", "1319", "1320", "1321",
 ];
 
+// https://platform.minimax.io/docs/api-reference/errorcode
+const MINIMAX_QUOTA_CODES: [&str; 3] = ["1008", "2053", "2056"];
+
+// https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq
+const ALIBABA_PLAN_LIMITS: [&str; 4] = [
+    "hour allocated quota exceeded",
+    "week allocated quota exceeded",
+    "month allocated quota exceeded",
+    "usage allocated quota exceeded",
+];
+
+const COPILOT_QUOTA_CODES: [&str; 3] = [
+    "quota_exceeded",
+    "premium_request_quota_exceeded",
+    "usage_limit_reached",
+];
+
+// https://openrouter.ai/docs/api_reference/limits
+const OPENROUTER_IN_FLIGHT_BUDGET: &str = "openrouter_in_flight_budget";
+
 pub(crate) fn limit_signal(
     kind: Kind,
     status: u16,
@@ -100,15 +120,36 @@ pub(crate) fn limit_signal(
             .is_some_and(|code| OPENAI_QUOTA_CODES.contains(&code))
             .then_some(())
             .and_then(|()| account(None)),
+        (Provider::Copilot, _) => {
+            let quota_code = text("code")
+                .or_else(|| text("type"))
+                .is_some_and(|code| COPILOT_QUOTA_CODES.contains(&code));
+            (status == 402 || (status == 429 && quota_code))
+                .then_some(())
+                .and_then(|()| account(None))
+        }
         (Provider::Zai, Method::Plan) => {
-            let code = error
-                .and_then(|e| e.get("code"))
-                .and_then(|code| match code {
-                    Value::String(code) => Some(code.clone()),
-                    Value::Number(code) => Some(code.to_string()),
-                    Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
-                });
+            let code = error_code_string(error);
             (status == 429 && code.is_some_and(|code| ZAI_QUOTA_CODES.contains(&code.as_str())))
+                .then_some(())
+                .and_then(|()| account(None))
+        }
+        (Provider::Minimax, _) => {
+            let code = error_code_string(error).or_else(|| {
+                body.and_then(|b| b.pointer("/base_resp/status_code"))
+                    .and_then(value_as_code)
+            });
+            let quota_code = code.is_some_and(|code| MINIMAX_QUOTA_CODES.contains(&code.as_str()));
+            (status == 402 || (matches!(status, 400 | 429) && quota_code))
+                .then_some(())
+                .and_then(|()| account(None))
+        }
+        (Provider::Alibaba, Method::Plan) => {
+            let message = text("message").unwrap_or_default().to_ascii_lowercase();
+            let limited = ALIBABA_PLAN_LIMITS
+                .iter()
+                .any(|phrase| message.contains(phrase));
+            (status == 429 && limited)
                 .then_some(())
                 .and_then(|()| account(None))
         }
@@ -144,7 +185,53 @@ pub(crate) fn limit_signal(
                 .then_some(())
                 .and_then(|()| account(None))
         }
-        (Provider::Zai | Provider::Moonshot | Provider::Opencode | Provider::Custom, _) => None,
+        (Provider::Opencode, Method::Key) => {
+            (status == 402).then_some(()).and_then(|()| account(None))
+        }
+        // OpenRouter returns 402 for exhausted credits or key limits, and also transiently for
+        // openrouter_in_flight_budget while concurrent requests settle.
+        // https://openrouter.ai/docs/api_reference/limits
+        (Provider::Openrouter, _) => {
+            let transient_in_flight = error
+                .and_then(|e| e.pointer("/metadata/limit_source"))
+                .and_then(Value::as_str)
+                == Some(OPENROUTER_IN_FLIGHT_BUDGET);
+            (status == 402 && !transient_in_flight)
+                .then_some(())
+                .and_then(|()| account(None))
+        }
+        // DeepSeek, Fireworks and Together return 402 when account balance is exhausted.
+        // https://api-docs.deepseek.com/quick_start/error_codes/
+        // https://docs.fireworks.ai/tools-sdks/anthropic-compatibility
+        // https://docs.together.ai/docs/inference/messages-api
+        (Provider::Deepseek | Provider::Fireworks | Provider::Together, _) => {
+            (status == 402).then_some(()).and_then(|()| account(None))
+        }
+        (
+            Provider::Zai
+            | Provider::Moonshot
+            | Provider::Alibaba
+            | Provider::Opencode
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Custom,
+            _,
+        ) => None,
+    }
+}
+
+fn error_code_string(error: Option<&Value>) -> Option<String> {
+    error.and_then(|e| e.get("code")).and_then(value_as_code)
+}
+
+fn value_as_code(value: &Value) -> Option<String> {
+    match value {
+        Value::String(code) => Some(code.clone()),
+        Value::Number(code) => Some(code.to_string()),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
 }
 
@@ -350,5 +437,78 @@ mod tests {
             limit_signal(devin, 503, &HeaderMap::new(), Some(&transient)),
             None
         );
+    }
+
+    #[test]
+    fn copilot_quota_limit_blocks_while_generic_rate_limit_does_not() {
+        let copilot = kind(Provider::Copilot, Method::Oauth);
+        let exhausted = json!({"error": {"code": "quota_exceeded", "message": "Monthly premium request quota exhausted"}});
+        assert!(limit_signal(copilot, 402, &HeaderMap::new(), Some(&exhausted)).is_some());
+        assert!(limit_signal(copilot, 429, &HeaderMap::new(), Some(&exhausted)).is_some());
+
+        let transient =
+            json!({"error": {"code": "rate_limit_exceeded", "message": "Too many requests"}});
+        assert_eq!(
+            limit_signal(copilot, 429, &HeaderMap::new(), Some(&transient)),
+            None
+        );
+    }
+
+    #[test]
+    fn minimax_usage_and_balance_codes_trigger_limit() {
+        let plan = kind(Provider::Minimax, Method::Plan);
+        let quota =
+            json!({"base_resp": {"status_code": 2056, "status_msg": "usage limit exceeded"}});
+        let balance = json!({"error": {"code": "1008", "message": "insufficient balance"}});
+        let credit = json!({"error": {"code": 2053}});
+        let rpm = json!({"error": {"code": 1002, "message": "rate limit"}});
+        assert!(limit_signal(plan, 429, &HeaderMap::new(), Some(&quota)).is_some());
+        assert!(limit_signal(plan, 402, &HeaderMap::new(), Some(&balance)).is_some());
+        assert!(limit_signal(plan, 429, &HeaderMap::new(), Some(&credit)).is_some());
+        assert_eq!(limit_signal(plan, 429, &HeaderMap::new(), Some(&rpm)), None);
+    }
+
+    #[test]
+    fn alibaba_coding_plan_distinguishes_quota_from_concurrency() {
+        let plan = kind(Provider::Alibaba, Method::Plan);
+        let weekly = json!({"error": {"message": "AllocationQuota.FreeTierOnly: week allocated quota exceeded"}});
+        let concurrency = json!({"error": {"message": "concurrency allocated quota exceeded"}});
+        assert!(limit_signal(plan, 429, &HeaderMap::new(), Some(&weekly)).is_some());
+        assert_eq!(
+            limit_signal(plan, 429, &HeaderMap::new(), Some(&concurrency)),
+            None
+        );
+    }
+
+    #[test]
+    fn openrouter_402_ignores_in_flight_budget_holds() {
+        let openrouter = kind(Provider::Openrouter, Method::Key);
+        let empty = json!({"error": {"code": 402, "message": "Insufficient credits"}});
+        let in_flight = json!({
+            "error": {
+                "code": 402,
+                "message": "Credits reserved",
+                "metadata": {"limit_source": "openrouter_in_flight_budget"}
+            }
+        });
+        assert!(limit_signal(openrouter, 402, &HeaderMap::new(), Some(&empty)).is_some());
+        assert_eq!(
+            limit_signal(openrouter, 402, &HeaderMap::new(), Some(&in_flight)),
+            None
+        );
+    }
+
+    #[test]
+    fn billing_402_providers_mark_account_limited() {
+        for provider in [
+            Provider::Opencode,
+            Provider::Deepseek,
+            Provider::Fireworks,
+            Provider::Together,
+        ] {
+            let k = kind(provider, Method::Key);
+            assert!(limit_signal(k, 402, &HeaderMap::new(), None).is_some());
+            assert_eq!(limit_signal(k, 429, &HeaderMap::new(), None), None);
+        }
     }
 }

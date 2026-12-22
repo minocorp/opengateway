@@ -92,6 +92,7 @@ pub(crate) fn server_url(secret: &Secret) -> &str {
             ..
         } if !url.is_empty() => url.trim_end_matches('/'),
         Secret::Devin { .. }
+        | Secret::Copilot { .. }
         | Secret::Oauth { .. }
         | Secret::Token { .. }
         | Secret::Key { .. }

@@ -1,3 +1,4 @@
+use super::copilot;
 use super::devin;
 use super::oauth::{
     self, ANTHROPIC_CLIENT_ID, ANTHROPIC_TOKEN_URL, Body, CODEX_CLIENT_ID, CODEX_TOKEN_URL,
@@ -27,6 +28,16 @@ pub(crate) async fn refresh(
     kind: Kind,
     secret: &Secret,
 ) -> Result<Secret, ProviderError> {
+    if kind.provider() == Provider::Copilot {
+        let Secret::Copilot { oauth_token, .. } = secret else {
+            return Err(ProviderError::Invalid(
+                "secret is not a copilot credential".to_owned(),
+            ));
+        };
+        return copilot::exchange_token(http, copilot::TOKEN_EXCHANGE_URL, oauth_token)
+            .await
+            .map_err(unauthorized_is_expired);
+    }
     if kind.provider() == Provider::Devin {
         let Secret::Devin {
             api_key,

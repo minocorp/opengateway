@@ -19,13 +19,25 @@ use crate::tui::theme::Theme;
 use crate::tui::widget::dialog;
 use crate::tui::widget::text_field::TextField;
 
-const SERVICES: [(&str, &str, Provider); 7] = [
+const SERVICES: [(&str, &str, Provider); 19] = [
     ("Claude", "Anthropic", Provider::Anthropic),
     ("ChatGPT / OpenAI", "", Provider::OpenAi),
+    ("GitHub Copilot", "GitHub", Provider::Copilot),
     ("Devin", "Cognition", Provider::Devin),
     ("GLM", "Z.ai", Provider::Zai),
     ("Kimi", "Moonshot", Provider::Moonshot),
-    ("OpenCode Go", "OpenCode", Provider::Opencode),
+    ("MiniMax", "M Plan or API key", Provider::Minimax),
+    ("Alibaba Cloud", "Qwen / DashScope", Provider::Alibaba),
+    ("OpenCode", "Go or Console", Provider::Opencode),
+    ("OpenRouter", "multi-provider router", Provider::Openrouter),
+    ("DeepSeek", "", Provider::Deepseek),
+    ("xAI", "Grok", Provider::Xai),
+    ("Google Gemini", "", Provider::Google),
+    ("Mistral", "", Provider::Mistral),
+    ("Groq", "", Provider::Groq),
+    ("Cerebras", "", Provider::Cerebras),
+    ("Fireworks", "", Provider::Fireworks),
+    ("Together", "", Provider::Together),
     (
         "Other endpoint",
         "Ollama, LM Studio, vLLM, any compatible API",
@@ -109,6 +121,7 @@ impl AddAccount {
         let endpoint = match &account.secret {
             Secret::Custom { url, api, .. } => Some((url.clone(), api.clone())),
             Secret::Oauth { .. }
+            | Secret::Copilot { .. }
             | Secret::Token { .. }
             | Secret::Key { .. }
             | Secret::Devin { .. } => None,
@@ -555,7 +568,7 @@ impl AddAccount {
         match self.step {
             Step::Credential | Step::Done => 12,
             Step::Method => 10,
-            Step::Service => 14,
+            Step::Service => 18,
             Step::Endpoint => 13,
             Step::Login => self.login_height(),
             Step::Saving => 8,
@@ -858,8 +871,16 @@ fn choices(
         .max()
         .unwrap_or(0)
         + 3;
+    let visible = usize::from(area.height).saturating_sub(2);
+    let start = if visible == 0 || rows.len() <= visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible / 2)
+            .min(rows.len().saturating_sub(visible))
+    };
     let mut lines = vec![Line::raw(question.to_owned()), Line::raw("")];
-    for (index, (label, note)) in rows.iter().enumerate() {
+    for (index, (label, note)) in rows.iter().enumerate().skip(start).take(visible) {
         let marker = " ";
         let line = Line::from(vec![
             Span::raw(format!("{marker} {}", format::fit(label, label_cells))),

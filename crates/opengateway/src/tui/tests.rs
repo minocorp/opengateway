@@ -107,7 +107,22 @@ fn catalog(accounts: &[Account]) -> Catalog {
             Provider::Anthropic => &["claude-opus-5-5", "claude-sonnet-5-5"],
             Provider::OpenAi => &["gpt-6.1-sol"],
             Provider::Custom => &["qwen3:32b"],
-            Provider::Devin | Provider::Zai | Provider::Moonshot | Provider::Opencode => &[],
+            Provider::Copilot
+            | Provider::Devin
+            | Provider::Zai
+            | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
+            | Provider::Opencode
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together => &[],
         };
         for model in models {
             let caps = Capabilities {
@@ -577,7 +592,7 @@ fn wizard_credential_step_masks_and_reveals() {
 }
 
 fn pick_other_endpoint(harness: &mut Harness) {
-    for _ in 0..6 {
+    for _ in 0..(Provider::ALL.len() - 1) {
         harness.press(KeyCode::Down);
     }
 }

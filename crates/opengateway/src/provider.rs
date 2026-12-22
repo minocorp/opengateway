@@ -1,3 +1,4 @@
+pub(crate) mod copilot;
 pub(crate) mod devin;
 mod error;
 mod limit;
@@ -46,10 +47,22 @@ fn client_builder() -> reqwest::ClientBuilder {
 pub(crate) enum Provider {
     Anthropic,
     OpenAi,
+    Copilot,
     Devin,
     Zai,
     Moonshot,
+    Minimax,
+    Alibaba,
     Opencode,
+    Openrouter,
+    Deepseek,
+    Xai,
+    Google,
+    Mistral,
+    Groq,
+    Cerebras,
+    Fireworks,
+    Together,
     Custom,
 }
 
@@ -119,13 +132,25 @@ pub(crate) enum KindError {
 }
 
 impl Provider {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::OpenAi,
         Self::Anthropic,
+        Self::Copilot,
         Self::Devin,
         Self::Zai,
         Self::Moonshot,
+        Self::Minimax,
+        Self::Alibaba,
         Self::Opencode,
+        Self::Openrouter,
+        Self::Deepseek,
+        Self::Xai,
+        Self::Google,
+        Self::Mistral,
+        Self::Groq,
+        Self::Cerebras,
+        Self::Fireworks,
+        Self::Together,
         Self::Custom,
     ];
 
@@ -133,10 +158,22 @@ impl Provider {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
+            Self::Copilot => "copilot",
             Self::Devin => "devin",
             Self::Zai => "zai",
             Self::Moonshot => "moonshot",
+            Self::Minimax => "minimax",
+            Self::Alibaba => "alibaba",
             Self::Opencode => "opencode",
+            Self::Openrouter => "openrouter",
+            Self::Deepseek => "deepseek",
+            Self::Xai => "xai",
+            Self::Google => "google",
+            Self::Mistral => "mistral",
+            Self::Groq => "groq",
+            Self::Cerebras => "cerebras",
+            Self::Fireworks => "fireworks",
+            Self::Together => "together",
             Self::Custom => "custom",
         }
     }
@@ -145,9 +182,20 @@ impl Provider {
         match self {
             Self::Anthropic => &[Method::Oauth, Method::SetupToken, Method::Key],
             Self::OpenAi => &[Method::Siwc, Method::Codex, Method::Key],
+            Self::Copilot => &[Method::Oauth],
             Self::Devin => &[Method::Oauth, Method::Token],
-            Self::Zai | Self::Moonshot => &[Method::Plan, Method::Key],
-            Self::Opencode => &[Method::Plan],
+            Self::Zai | Self::Moonshot | Self::Minimax | Self::Alibaba | Self::Opencode => {
+                &[Method::Plan, Method::Key]
+            }
+            Self::Openrouter
+            | Self::Deepseek
+            | Self::Xai
+            | Self::Google
+            | Self::Mistral
+            | Self::Groq
+            | Self::Cerebras
+            | Self::Fireworks
+            | Self::Together => &[Method::Key],
             Self::Custom => &[Method::Custom],
         }
     }
@@ -247,17 +295,31 @@ impl Kind {
                 QuotaSource::Hybrid
             }
             (Provider::Anthropic, Method::SetupToken) => QuotaSource::Passive,
-            (Provider::Devin, Method::Oauth | Method::Token)
-            | (Provider::Moonshot | Provider::Zai | Provider::Opencode, Method::Plan) => {
-                QuotaSource::Active
-            }
+            (Provider::Copilot, Method::Oauth)
+            | (Provider::Devin, Method::Oauth | Method::Token)
+            | (
+                Provider::Moonshot | Provider::Zai | Provider::Minimax | Provider::Opencode,
+                Method::Plan,
+            ) => QuotaSource::Active,
             (
                 Provider::Anthropic
                 | Provider::OpenAi
+                | Provider::Copilot
                 | Provider::Devin
                 | Provider::Zai
                 | Provider::Moonshot
+                | Provider::Minimax
+                | Provider::Alibaba
                 | Provider::Opencode
+                | Provider::Openrouter
+                | Provider::Deepseek
+                | Provider::Xai
+                | Provider::Google
+                | Provider::Mistral
+                | Provider::Groq
+                | Provider::Cerebras
+                | Provider::Fireworks
+                | Provider::Together
                 | Provider::Custom,
                 Method::Oauth
                 | Method::SetupToken
@@ -279,13 +341,24 @@ impl Kind {
     pub(crate) fn apis(self) -> &'static [Api] {
         match (self.provider, self.method) {
             (Provider::Anthropic, _) => &[Api::Messages],
-            (Provider::OpenAi, Method::Key) => &[Api::Responses, Api::Chat],
-            (Provider::OpenAi, _) => &[Api::Responses],
-            (Provider::Zai, Method::Plan) | (Provider::Opencode, _) => {
-                &[Api::Messages, Api::Responses, Api::Chat]
+            (Provider::OpenAi, Method::Key)
+            | (Provider::Xai | Provider::Mistral | Provider::Groq, _) => {
+                &[Api::Responses, Api::Chat]
             }
-            (Provider::Zai, _) => &[Api::Chat],
-            (Provider::Moonshot, _) => &[Api::Messages, Api::Chat],
+            (Provider::OpenAi, _) => &[Api::Responses],
+            (Provider::Zai, Method::Plan)
+            | (
+                Provider::Copilot
+                | Provider::Minimax
+                | Provider::Opencode
+                | Provider::Openrouter
+                | Provider::Deepseek
+                | Provider::Fireworks
+                | Provider::Together,
+                _,
+            ) => &[Api::Messages, Api::Responses, Api::Chat],
+            (Provider::Zai | Provider::Google | Provider::Cerebras, _) => &[Api::Chat],
+            (Provider::Moonshot | Provider::Alibaba, _) => &[Api::Messages, Api::Chat],
             (Provider::Devin | Provider::Custom, _) => &[],
         }
     }
@@ -295,23 +368,69 @@ impl Kind {
             (Provider::Anthropic, _) => "https://api.anthropic.com",
             (Provider::OpenAi, Method::Codex) => "https://chatgpt.com/backend-api/codex",
             (Provider::OpenAi, _) => "https://api.openai.com/v1",
+            (Provider::Copilot, _) => copilot::DEFAULT_API_URL,
             (Provider::Devin, _) => devin::DEFAULT_API_URL,
             (Provider::Zai, _) => "https://api.z.ai/api",
             (Provider::Moonshot, Method::Plan) => "https://api.kimi.ai/coding",
             (Provider::Moonshot, _) => "https://api.moonshot.ai",
-            (Provider::Opencode, _) => OPENCODE_GO_URL,
+            // https://platform.minimax.io/docs/guides/text-generation
+            (Provider::Minimax, _) => "https://api.minimax.io",
+            // https://www.alibabacloud.com/help/en/model-studio/base-url
+            (Provider::Alibaba, Method::Plan) => "https://coding-intl.dashscope.aliyuncs.com",
+            (Provider::Alibaba, _) => "https://dashscope-intl.aliyuncs.com",
+            (Provider::Opencode, Method::Plan) => OPENCODE_GO_URL,
+            // https://opencode.ai/docs/console/models/
+            (Provider::Opencode, _) => OPENCODE_CONSOLE_URL,
+            // https://openrouter.ai/docs/api_reference/overview
+            (Provider::Openrouter, _) => "https://openrouter.ai/api",
+            // https://api-docs.deepseek.com/
+            (Provider::Deepseek, _) => "https://api.deepseek.com",
+            // https://docs.grok.com/developers/rest-api-reference/inference/responses
+            (Provider::Xai, _) => "https://api.x.ai",
+            // https://aistudio.google.com/docs/openai
+            (Provider::Google, _) => "https://generativelanguage.googleapis.com/v1beta/openai",
+            // https://docs.mistral.ai/api/endpoint/chat
+            (Provider::Mistral, _) => "https://api.mistral.ai",
+            // https://console.groq.com/docs/overview
+            (Provider::Groq, _) => "https://api.groq.com/openai/v1",
+            // https://inference-docs.cerebras.ai/resources/openai
+            (Provider::Cerebras, _) => "https://api.cerebras.ai",
+            // https://docs.fireworks.ai/tools-sdks/openai-compatibility
+            (Provider::Fireworks, _) => "https://api.fireworks.ai/inference",
+            // https://docs.together.ai/docs/inference/messages-api
+            (Provider::Together, _) => "https://api.together.ai",
             (Provider::Custom, _) => "",
         }
     }
 
     pub(crate) fn path(self, api: Api) -> &'static str {
         match (self.provider, self.method, api) {
-            (Provider::OpenAi, _, Api::Responses) => "/responses",
-            (Provider::OpenAi, _, Api::Chat) => "/chat/completions",
-            // OpenCode Go: https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/harnesses/index.mdx
+            (
+                Provider::OpenAi | Provider::Copilot | Provider::Deepseek | Provider::Groq,
+                _,
+                Api::Responses,
+            ) => "/responses",
+            (
+                Provider::OpenAi
+                | Provider::Copilot
+                | Provider::Deepseek
+                | Provider::Google
+                | Provider::Groq,
+                _,
+                Api::Chat,
+            ) => "/chat/completions",
+            // OpenCode Console: https://opencode.ai/docs/console/models/
+            // MiniMax: https://platform.minimax.io/docs/api-reference/text-anthropic-api
+            // DeepSeek: https://api-docs.deepseek.com/api/create-message/
             (Provider::Zai, Method::Plan, Api::Messages)
             | (Provider::Moonshot, Method::Key, Api::Messages)
-            | (Provider::Opencode, _, Api::Messages) => "/anthropic/v1/messages",
+            | (Provider::Opencode | Provider::Minimax | Provider::Deepseek, _, Api::Messages) => {
+                "/anthropic/v1/messages"
+            }
+            // Alibaba Cloud Model Studio: https://www.alibabacloud.com/help/en/model-studio/base-url
+            (Provider::Alibaba, _, Api::Messages) => "/apps/anthropic/v1/messages",
+            (Provider::Alibaba, Method::Key, Api::Chat) => "/compatible-mode/v1/chat/completions",
+            (Provider::Alibaba, Method::Plan, Api::Chat) => "/v1/chat/completions",
             (Provider::Zai, Method::Plan, Api::Chat) => "/coding/paas/v4/chat/completions",
             (Provider::Zai, _, Api::Responses) => "/v1/responses",
             (Provider::Zai, _, Api::Chat) => "/paas/v4/chat/completions",
@@ -324,10 +443,32 @@ impl Kind {
     pub(crate) fn models_path(self) -> Option<&'static str> {
         match (self.provider, self.method) {
             (Provider::Anthropic, _) => Some("/v1/models?limit=1000"),
-            (Provider::OpenAi, _) => Some("/models"),
+            (
+                Provider::OpenAi
+                | Provider::Copilot
+                | Provider::Deepseek
+                | Provider::Google
+                | Provider::Groq,
+                _,
+            ) => Some("/models"),
             (Provider::Devin, _) => Some(devin::CLI_MODEL_CONFIGS_PATH),
-            (Provider::Moonshot | Provider::Opencode | Provider::Custom, _) => Some("/v1/models"),
-            (Provider::Zai, _) => None,
+            (Provider::Alibaba, Method::Key) => Some("/compatible-mode/v1/models"),
+            // Alibaba Coding Plan does not expose a models listing API.
+            // https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq
+            (Provider::Alibaba | Provider::Zai, _) => None,
+            (
+                Provider::Moonshot
+                | Provider::Minimax
+                | Provider::Opencode
+                | Provider::Openrouter
+                | Provider::Xai
+                | Provider::Mistral
+                | Provider::Cerebras
+                | Provider::Fireworks
+                | Provider::Together
+                | Provider::Custom,
+                _,
+            ) => Some("/v1/models"),
         }
     }
 
@@ -355,9 +496,21 @@ impl Kind {
             (Provider::Custom, _) if secret.is_empty() => {}
             (
                 Provider::OpenAi
+                | Provider::Copilot
                 | Provider::Zai
                 | Provider::Moonshot
+                | Provider::Minimax
+                | Provider::Alibaba
                 | Provider::Opencode
+                | Provider::Openrouter
+                | Provider::Deepseek
+                | Provider::Xai
+                | Provider::Google
+                | Provider::Mistral
+                | Provider::Groq
+                | Provider::Cerebras
+                | Provider::Fireworks
+                | Provider::Together
                 | Provider::Custom,
                 _,
             ) => {
@@ -379,9 +532,21 @@ impl Kind {
             (
                 Provider::Anthropic
                 | Provider::OpenAi
+                | Provider::Copilot
                 | Provider::Zai
                 | Provider::Moonshot
+                | Provider::Minimax
+                | Provider::Alibaba
                 | Provider::Opencode
+                | Provider::Openrouter
+                | Provider::Deepseek
+                | Provider::Xai
+                | Provider::Google
+                | Provider::Mistral
+                | Provider::Groq
+                | Provider::Cerebras
+                | Provider::Fireworks
+                | Provider::Together
                 | Provider::Custom,
                 _,
             ) => IdentityPolicy::PassThrough,
@@ -413,6 +578,7 @@ impl Kind {
                     insert(headers, USER_AGENT, CODEX_USER_AGENT);
                 }
             }
+            (Provider::Copilot, _) => copilot::apply_headers(headers),
             (Provider::Moonshot, Method::Plan) => {
                 if !headers.contains_key(USER_AGENT) {
                     insert(headers, USER_AGENT, KIMI_CODE_USER_AGENT);
@@ -435,6 +601,17 @@ impl Kind {
                 | Provider::Devin
                 | Provider::Zai
                 | Provider::Moonshot
+                | Provider::Minimax
+                | Provider::Alibaba
+                | Provider::Openrouter
+                | Provider::Deepseek
+                | Provider::Xai
+                | Provider::Google
+                | Provider::Mistral
+                | Provider::Groq
+                | Provider::Cerebras
+                | Provider::Fireworks
+                | Provider::Together
                 | Provider::Custom,
                 _,
             ) => {}
@@ -449,9 +626,21 @@ impl Kind {
             Provider::Opencode => true,
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Copilot
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together
             | Provider::Custom => false,
         }
     }
@@ -494,6 +683,7 @@ pub(super) const CODEX_USER_AGENT: &str = "codex_cli_rs/0.0.0";
 pub(super) const KIMI_CODE_USER_AGENT: &str = "claude-code/1.0";
 pub(super) const OPENGATEWAY_USER_AGENT: &str = concat!("opengateway/", env!("CARGO_PKG_VERSION"));
 pub(super) const OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go";
+pub(super) const OPENCODE_CONSOLE_URL: &str = "https://opencode.ai/inference";
 const X_OPENCODE_SESSION: HeaderName = HeaderName::from_static("x-opencode-session");
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const X_APP: HeaderName = HeaderName::from_static("x-app");
@@ -651,7 +841,15 @@ mod tests {
         assert_eq!(go.models_path(), Some("/v1/models"));
         assert_eq!(go.billing(), Billing::Sub);
         assert!(!go.refreshes());
-        assert!(Kind::new(Provider::Opencode, Method::Key).is_err());
+
+        let console = kind(Provider::Opencode, Method::Key);
+        assert_eq!(console.apis(), [Api::Messages, Api::Responses, Api::Chat]);
+        assert_eq!(console.base_url(), "https://opencode.ai/inference");
+        assert_eq!(console.path(Api::Messages), "/anthropic/v1/messages");
+        assert_eq!(console.path(Api::Responses), "/openai/v1/responses");
+        assert_eq!(console.path(Api::Chat), "/openai/v1/chat/completions");
+        assert_eq!(console.models_path(), Some("/v1/models"));
+        assert_eq!(console.billing(), Billing::Api);
 
         let mut headers = HeaderMap::new();
         headers.insert(X_API_KEY, HeaderValue::from_static("client-key"));
@@ -700,6 +898,81 @@ mod tests {
     }
 
     #[test]
+    fn new_providers_expose_expected_apis_paths_and_headers() {
+        let copilot = kind(Provider::Copilot, Method::Oauth);
+        assert_eq!(copilot.apis(), [Api::Messages, Api::Responses, Api::Chat]);
+        assert_eq!(copilot.path(Api::Messages), "/v1/messages");
+        assert_eq!(copilot.path(Api::Responses), "/responses");
+        assert_eq!(copilot.path(Api::Chat), "/chat/completions");
+        assert_eq!(copilot.models_path(), Some("/models"));
+        assert!(copilot.refreshes());
+        let mut copilot_headers = HeaderMap::new();
+        copilot.apply_request_headers(Api::Chat, "s1", &mut copilot_headers);
+        assert_eq!(copilot_headers["copilot-integration-id"], "vscode-chat");
+
+        let minimax_plan = kind(Provider::Minimax, Method::Plan);
+        assert_eq!(
+            minimax_plan.apis(),
+            [Api::Messages, Api::Responses, Api::Chat]
+        );
+        assert_eq!(minimax_plan.base_url(), "https://api.minimax.io");
+        assert_eq!(minimax_plan.path(Api::Messages), "/anthropic/v1/messages");
+        assert_eq!(minimax_plan.billing(), Billing::Sub);
+
+        let alibaba_plan = kind(Provider::Alibaba, Method::Plan);
+        assert_eq!(alibaba_plan.apis(), [Api::Messages, Api::Chat]);
+        assert_eq!(
+            alibaba_plan.base_url(),
+            "https://coding-intl.dashscope.aliyuncs.com"
+        );
+        assert_eq!(alibaba_plan.models_path(), None);
+        let alibaba_key = kind(Provider::Alibaba, Method::Key);
+        assert_eq!(
+            alibaba_key.base_url(),
+            "https://dashscope-intl.aliyuncs.com"
+        );
+        assert_eq!(
+            alibaba_key.path(Api::Chat),
+            "/compatible-mode/v1/chat/completions"
+        );
+        assert_eq!(
+            alibaba_key.models_path(),
+            Some("/compatible-mode/v1/models")
+        );
+
+        assert_eq!(
+            kind(Provider::Openrouter, Method::Key).apis(),
+            [Api::Messages, Api::Responses, Api::Chat]
+        );
+        assert_eq!(
+            kind(Provider::Deepseek, Method::Key).path(Api::Messages),
+            "/anthropic/v1/messages"
+        );
+        assert_eq!(
+            kind(Provider::Xai, Method::Key).apis(),
+            [Api::Responses, Api::Chat]
+        );
+        assert_eq!(kind(Provider::Google, Method::Key).apis(), [Api::Chat]);
+        assert_eq!(
+            kind(Provider::Mistral, Method::Key).apis(),
+            [Api::Responses, Api::Chat]
+        );
+        assert_eq!(
+            kind(Provider::Groq, Method::Key).base_url(),
+            "https://api.groq.com/openai/v1"
+        );
+        assert_eq!(kind(Provider::Cerebras, Method::Key).apis(), [Api::Chat]);
+        assert_eq!(
+            kind(Provider::Fireworks, Method::Key).base_url(),
+            "https://api.fireworks.ai/inference"
+        );
+        assert_eq!(
+            kind(Provider::Together, Method::Key).apis(),
+            [Api::Messages, Api::Responses, Api::Chat]
+        );
+    }
+
+    #[test]
     fn quota_source_classifies_every_account_kind() {
         assert_eq!(
             kind(Provider::Anthropic, Method::Oauth).quota_source(),
@@ -718,6 +991,10 @@ mod tests {
             QuotaSource::None
         );
         assert_eq!(
+            kind(Provider::Copilot, Method::Oauth).quota_source(),
+            QuotaSource::Active
+        );
+        assert_eq!(
             kind(Provider::Devin, Method::Oauth).quota_source(),
             QuotaSource::Active
         );
@@ -734,8 +1011,20 @@ mod tests {
             QuotaSource::Active
         );
         assert_eq!(
+            kind(Provider::Minimax, Method::Plan).quota_source(),
+            QuotaSource::Active
+        );
+        assert_eq!(
+            kind(Provider::Alibaba, Method::Plan).quota_source(),
+            QuotaSource::None
+        );
+        assert_eq!(
             kind(Provider::Opencode, Method::Plan).quota_source(),
             QuotaSource::Active
+        );
+        assert_eq!(
+            kind(Provider::Opencode, Method::Key).quota_source(),
+            QuotaSource::None
         );
         assert_eq!(
             kind(Provider::Custom, Method::Custom).quota_source(),

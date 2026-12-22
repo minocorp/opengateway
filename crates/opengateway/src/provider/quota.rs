@@ -4,6 +4,7 @@ use http::HeaderMap;
 use http::header::{AUTHORIZATION, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Deserializer};
 
+use super::copilot;
 use super::devin;
 use super::oauth;
 use super::usage;
@@ -18,7 +19,13 @@ const ANTHROPIC_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const PLAN_USAGE_URL: &str = "https://api.kimi.ai/coding/v1/usages";
 const ZAI_USAGE_URL: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
+// https://platform.minimax.io/docs/m-plan/usage-rules
+const MINIMAX_USAGE_URL: &str = "https://api.minimax.io/backend/account/token_plan/remains_percent";
 const BALANCE_URL: &str = "https://api.moonshot.ai/v1/users/me/balance";
+// https://api-docs.deepseek.com/api/get-user-balance/
+const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
+// https://openrouter.ai/docs/api_reference/credits/get-remaining-credits
+const OPENROUTER_CREDITS_URL: &str = "https://openrouter.ai/api/v1/credits";
 // https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/console/go.mdx
 const OPENCODE_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
 const OPENCODE_METERS: [(&str, &str); 3] =
@@ -54,11 +61,22 @@ pub(crate) async fn query_usage(
             )
             .await,
         ),
+        (Provider::Copilot, Method::Oauth) => {
+            let Secret::Copilot { oauth_token, .. } = &account.secret else {
+                return Some(Err(ProviderError::Invalid(
+                    "copilot account has no copilot credential".to_owned(),
+                )));
+            };
+            Some(copilot::fetch_usage(http, copilot::USER_URL, oauth_token).await)
+        }
         (Provider::Moonshot, Method::Plan) => {
             Some(fetch_usage(http, PLAN_USAGE_URL, account.secret.bearer()).await)
         }
         (Provider::Zai, Method::Plan) => {
             Some(fetch_zai_usage(http, ZAI_USAGE_URL, account.secret.bearer()).await)
+        }
+        (Provider::Minimax, Method::Plan) => {
+            Some(fetch_minimax_usage(http, MINIMAX_USAGE_URL, account.secret.bearer()).await)
         }
         (Provider::Opencode, Method::Plan) => {
             Some(fetch_opencode_usage(http, OPENCODE_USAGE_URL, account.secret.bearer()).await)
@@ -77,10 +95,22 @@ pub(crate) async fn query_usage(
         (
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Copilot
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
             | Provider::Opencode
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken
@@ -102,13 +132,31 @@ pub(crate) async fn query_balance(
         (Provider::Moonshot, Method::Key) => {
             Some(fetch_balance(http, BALANCE_URL, account.secret.bearer()).await)
         }
+        (Provider::Deepseek, Method::Key) => {
+            Some(fetch_deepseek_balance(http, DEEPSEEK_BALANCE_URL, account.secret.bearer()).await)
+        }
+        (Provider::Openrouter, Method::Key) => Some(
+            fetch_openrouter_balance(http, OPENROUTER_CREDITS_URL, account.secret.bearer()).await,
+        ),
         (
             Provider::Anthropic
             | Provider::OpenAi
+            | Provider::Copilot
             | Provider::Devin
             | Provider::Zai
             | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
             | Provider::Opencode
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Google
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken
@@ -190,6 +238,15 @@ async fn fetch_opencode_usage(
     parse_opencode_usage(&text)
 }
 
+async fn fetch_minimax_usage(
+    http: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<Usage, ProviderError> {
+    let text = oauth::get_text(http, url, bearer_headers(key)?).await?;
+    parse_minimax_usage(&text, oauth::unix_now())
+}
+
 async fn fetch_balance(
     http: &reqwest::Client,
     url: &str,
@@ -197,6 +254,24 @@ async fn fetch_balance(
 ) -> Result<Balance, ProviderError> {
     let text = oauth::get_text(http, url, bearer_headers(key)?).await?;
     parse_balance(&text)
+}
+
+async fn fetch_deepseek_balance(
+    http: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<Balance, ProviderError> {
+    let text = oauth::get_text(http, url, bearer_headers(key)?).await?;
+    parse_deepseek_balance(&text)
+}
+
+async fn fetch_openrouter_balance(
+    http: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<Balance, ProviderError> {
+    let text = oauth::get_text(http, url, bearer_headers(key)?).await?;
+    parse_openrouter_balance(&text)
 }
 
 pub(super) fn lenient_f64<'de, D: Deserializer<'de>>(
@@ -759,6 +834,231 @@ fn parse_balance(body: &str) -> Result<Balance, ProviderError> {
     })
 }
 
+// https://platform.minimax.io/docs/m-plan/usage-rules
+#[derive(Deserialize)]
+struct MinimaxUsagePayload {
+    #[serde(default)]
+    base_resp: Option<MinimaxBaseResp>,
+    #[serde(default)]
+    model_remains: Vec<MinimaxModelRemain>,
+}
+
+#[derive(Deserialize)]
+struct MinimaxBaseResp {
+    #[serde(default, deserialize_with = "lenient_i64")]
+    status_code: Option<i64>,
+    #[serde(default)]
+    status_msg: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MinimaxModelRemain {
+    #[serde(default)]
+    model_name: Option<String>,
+    #[serde(default, deserialize_with = "lenient_percent")]
+    current_interval_used_percent: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    current_interval_status: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    end_time: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    remains_time: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_percent")]
+    current_weekly_used_percent: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    current_weekly_status: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    weekly_end_time: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_i64")]
+    weekly_remains_time: Option<i64>,
+}
+
+fn lenient_percent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(number)) => number.as_f64(),
+        Some(serde_json::Value::String(text)) => {
+            text.trim().trim_end_matches('%').trim().parse().ok()
+        }
+        Some(
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_),
+        )
+        | None => None,
+    })
+}
+
+fn normalize_timestamp(ts: Option<i64>) -> Option<i64> {
+    ts.filter(|value| *value > 0).map(|value| {
+        if value > MILLIS_THRESHOLD {
+            value / 1000
+        } else {
+            value
+        }
+    })
+}
+
+// MiniMax M Plan statuses: 1 active, 2 exhausted, 3 no limit; timestamps are epoch milliseconds.
+// https://platform.minimax.io/docs/m-plan/usage-rules
+fn parse_minimax_usage(body: &str, now: i64) -> Result<Usage, ProviderError> {
+    let payload: MinimaxUsagePayload = serde_json::from_str(body)?;
+    if let Some(base) = &payload.base_resp
+        && base.status_code.is_some_and(|code| code != 0)
+    {
+        let message = base
+            .status_msg
+            .as_deref()
+            .filter(|msg| !msg.trim().is_empty())
+            .unwrap_or("minimax usage API returned an error");
+        return Err(ProviderError::Invalid(message.to_owned()));
+    }
+    let mut windows = Vec::new();
+    for item in &payload.model_remains {
+        let suffix = item
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("general"))
+            .map(|name| name.to_ascii_lowercase().replace(' ', "_"));
+        for (base_label, status, percent, end_time, remains_time) in [
+            (
+                "5h",
+                item.current_interval_status,
+                item.current_interval_used_percent,
+                item.end_time,
+                item.remains_time,
+            ),
+            (
+                "7d",
+                item.current_weekly_status,
+                item.current_weekly_used_percent,
+                item.weekly_end_time,
+                item.weekly_remains_time,
+            ),
+        ] {
+            if status == Some(3) {
+                continue;
+            }
+            let used = if status == Some(2) {
+                Some(1.0)
+            } else {
+                percent
+                    .filter(|v| v.is_finite())
+                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+            };
+            let Some(used) = used else {
+                continue;
+            };
+            let reset_at = normalize_timestamp(end_time).or_else(|| {
+                remains_time
+                    .filter(|ms| *ms > 0)
+                    .map(|ms| now.saturating_add(ms / 1000))
+            });
+            let label = match &suffix {
+                Some(name) => format!("{base_label}_{name}"),
+                None => base_label.to_owned(),
+            };
+            windows.push(Window {
+                label,
+                used,
+                reset_at,
+            });
+        }
+    }
+    if windows.is_empty() {
+        return Err(ProviderError::Invalid(
+            "minimax usage response contained no quota windows".to_owned(),
+        ));
+    }
+    Ok(Usage { windows })
+}
+
+// https://api-docs.deepseek.com/api/get-user-balance/
+#[derive(Deserialize)]
+struct DeepseekBalancePayload {
+    #[serde(default)]
+    balance_infos: Vec<DeepseekBalanceInfo>,
+}
+
+#[derive(Deserialize)]
+struct DeepseekBalanceInfo {
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    total_balance: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    granted_balance: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    topped_up_balance: Option<f64>,
+}
+
+fn parse_deepseek_balance(body: &str) -> Result<Balance, ProviderError> {
+    let payload: DeepseekBalancePayload = serde_json::from_str(body)?;
+    let info = payload
+        .balance_infos
+        .iter()
+        .find(|entry| entry.currency.as_deref() == Some("USD"))
+        .or_else(|| payload.balance_infos.first())
+        .ok_or_else(|| {
+            ProviderError::Invalid("deepseek balance response contained no balances".to_owned())
+        })?;
+    let available = info
+        .total_balance
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| {
+            ProviderError::Invalid("deepseek balance response missing total_balance".to_owned())
+        })?;
+    Ok(Balance {
+        available,
+        voucher: info
+            .granted_balance
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0),
+        cash: info
+            .topped_up_balance
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0),
+    })
+}
+
+// https://openrouter.ai/docs/api_reference/credits/get-remaining-credits
+#[derive(Deserialize)]
+struct OpenrouterCreditsPayload {
+    data: OpenrouterCreditsData,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterCreditsData {
+    #[serde(default, deserialize_with = "lenient_f64")]
+    total_credits: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    total_usage: Option<f64>,
+}
+
+fn parse_openrouter_balance(body: &str) -> Result<Balance, ProviderError> {
+    let payload: OpenrouterCreditsPayload = serde_json::from_str(body)?;
+    let total = payload
+        .data
+        .total_credits
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| {
+            ProviderError::Invalid("openrouter credits response missing total_credits".to_owned())
+        })?;
+    let usage = payload
+        .data
+        .total_usage
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let available = (total - usage).max(0.0);
+    Ok(Balance {
+        available,
+        voucher: 0.0,
+        cash: available,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,5 +1330,72 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ProviderError::Status { status: 401, .. }));
+    }
+
+    #[test]
+    fn parses_minimax_m_plan_interval_and_weekly_windows() {
+        let body = r#"{
+          "model_remains": [
+            {
+              "model_name": "general",
+              "current_interval_used_percent": "8%",
+              "current_interval_status": 1,
+              "end_time": 1796731215319,
+              "remains_time": 1553506,
+              "current_weekly_used_percent": "19%",
+              "current_weekly_status": 1,
+              "weekly_end_time": 1797274352477,
+              "weekly_remains_time": 544690664
+            },
+            {
+              "model_name": "MiniMax-M2.5",
+              "current_interval_used_percent": "40%",
+              "current_interval_status": 2,
+              "remains_time": 300000,
+              "current_weekly_status": 3
+            }
+          ],
+          "base_resp": {"status_code": 0, "status_msg": "success"}
+        }"#;
+        let usage = parse_minimax_usage(body, NOW).unwrap();
+        let labels: Vec<_> = usage.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "7d", "5h_minimax-m2.5"]);
+        assert!((usage.windows[0].used - 0.08).abs() < 1e-9);
+        assert_eq!(usage.windows[0].reset_at, Some(1_796_731_215));
+        assert!((usage.windows[1].used - 0.19).abs() < 1e-9);
+        assert_eq!(usage.windows[1].reset_at, Some(1_797_274_352));
+        assert!((usage.windows[2].used - 1.0).abs() < 1e-9);
+        assert_eq!(usage.windows[2].reset_at, Some(NOW + 300));
+    }
+
+    #[test]
+    fn minimax_usage_error_propagates_base_resp_message() {
+        let body = r#"{"base_resp":{"status_code":1004,"status_msg":"invalid api key"}}"#;
+        let err = parse_minimax_usage(body, NOW).unwrap_err();
+        assert!(matches!(err, ProviderError::Invalid(msg) if msg.contains("invalid api key")));
+    }
+
+    #[test]
+    fn deepseek_balance_prefers_usd_and_parses_string_amounts() {
+        let body = r#"{
+          "is_available": true,
+          "balance_infos": [
+            {"currency": "CNY", "total_balance": "50.00", "granted_balance": "5.00", "topped_up_balance": "45.00"},
+            {"currency": "USD", "total_balance": "110.50", "granted_balance": "10.25", "topped_up_balance": "100.25"}
+          ]
+        }"#;
+        let balance = parse_deepseek_balance(body).unwrap();
+        assert!((balance.available - 110.50).abs() < 1e-9);
+        assert!((balance.voucher - 10.25).abs() < 1e-9);
+        assert!((balance.cash - 100.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn openrouter_balance_computes_remaining_credits() {
+        let body = r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#;
+        let balance = parse_openrouter_balance(body).unwrap();
+        assert!((balance.available - 74.75).abs() < 1e-9);
+        assert!((balance.voucher - 0.0).abs() < 1e-9);
+        assert!((balance.cash - 74.75).abs() < 1e-9);
     }
 }
