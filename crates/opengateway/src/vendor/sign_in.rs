@@ -5,9 +5,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
-use super::{Vendors, field, own_headers};
+use super::{Vendors, Verdict, field, own_headers, refusal};
 use crate::book::{Account, Secret, SignIn};
-use crate::decide::Kind;
+use crate::decide::{Kind, Trouble};
 
 // https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/manager.rs
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -18,6 +18,42 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const RENEWED_BEFORE: i64 = 300_000;
 // `claude setup-token` signs in for a year.
 const CLAUDE_TOKEN_LASTS: i64 = 365 * 86_400_000;
+
+// Why a vendor would not take what the owner gave, in its own words where it has some.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unfit {
+    pub(crate) problem: Problem,
+    pub(crate) words: String,
+}
+
+impl From<reqwest::Error> for Unfit {
+    fn from(error: reqwest::Error) -> Self {
+        Self {
+            problem: error.into(),
+            words: String::new(),
+        }
+    }
+}
+
+fn unfit(status: StatusCode, body: &Value) -> Unfit {
+    let words = ["/error/message", "/detail", "/message", "/base_resp/status_msg"]
+        .iter()
+        .map(|pointer| field(body, pointer))
+        .find(|words| !words.is_empty())
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or_default());
+    let is_passing = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+    Unfit {
+        problem: if is_passing {
+            Problem::Unreachable
+        } else {
+            Problem::Refused
+        },
+        words: format!("{} {words}", status.as_u16())
+            .chars()
+            .take(300)
+            .collect(),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Problem {
@@ -237,7 +273,7 @@ pub(crate) fn pasted(kind: Kind, text: &str, now: i64) -> Option<SignIn> {
 }
 
 impl Vendors {
-    async fn list(&self, account: &Account) -> Result<(HeaderMap, Value), Problem> {
+    async fn list(&self, account: &Account) -> Result<(HeaderMap, Value), Unfit> {
         let mut headers = own_headers(account, None);
         headers.remove(header::CONTENT_TYPE);
         let response = self
@@ -247,10 +283,10 @@ impl Vendors {
             .timeout(Duration::from_secs(10))
             .send()
             .await?;
-        match response.status().as_u16() {
-            200..300 => {}
-            401 => return Err(Problem::Refused),
-            _ => return Err(Problem::Unreachable),
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.json().await.unwrap_or(Value::Null);
+            return Err(unfit(status, &body));
         }
         let headers = response.headers().clone();
         Ok((headers, response.json().await?))
@@ -258,7 +294,7 @@ impl Vendors {
 
     // The best first.
     pub(crate) async fn models(&self, account: &Account) -> Result<Vec<String>, Problem> {
-        let (_, body) = self.list(account).await?;
+        let (_, body) = self.list(account).await.map_err(|unfit| unfit.problem)?;
         let mut listed: Vec<&Value> = body
             .get("models")
             .or_else(|| body.get("data"))
@@ -295,12 +331,43 @@ impl Vendors {
     }
 
     // Asked once, when the owner adds it. Who the vendor says it is, if it says so.
-    pub(crate) async fn check(&self, account: &Account) -> Result<Option<String>, Problem> {
+    pub(crate) async fn check(&self, account: &Account) -> Result<Option<String>, Unfit> {
         let (headers, _) = self.list(account).await?;
         Ok(headers
             .get("anthropic-organization-id")
             .and_then(|id| id.to_str().ok())
             .map(str::to_owned))
+    }
+
+    // Another vendor's list does not prove a key, so one question of one word does. A plan that is
+    // used up has a good key all the same.
+    pub(crate) async fn prove(&self, account: &Account, model: &str) -> Result<(), Unfit> {
+        let question = json!({
+            "model": model,
+            "max_tokens": 1,
+            "messages": [{ "role": "user", "content": "Hi" }],
+        });
+        let response = self
+            .http
+            .post(self.url(account))
+            .timeout(PATIENCE)
+            .headers(own_headers(account, None))
+            .json(&question)
+            .send()
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let headers = response.headers().clone();
+        let body = response.bytes().await?;
+        let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if let Verdict::Out(Trouble::Limit { .. }) =
+            refusal(account.kind, status.as_u16(), &headers, &parsed, 0)
+        {
+            return Ok(());
+        }
+        Err(unfit(status, &parsed))
     }
 }
 
