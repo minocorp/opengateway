@@ -379,14 +379,16 @@ impl Relay {
                     }
                     Problem::Unreachable => Trouble::Outage,
                 })?;
+            let lost = |error: anyhow::Error| {
+                crate::note(format_args!("cannot save a renewed sign-in: {error:#}"));
+                Trouble::Outage
+            };
+            relay.book.write_down(account.id, &fresh).map_err(lost)?;
             let book = Arc::clone(&relay.book);
             tokio::task::spawn_blocking(move || book.renew(account.id, fresh))
                 .await
                 .unwrap_or_else(|error| Err(error.into()))
-                .map_err(|error| {
-                    crate::note(format_args!("cannot save a renewed sign-in: {error:#}"));
-                    Trouble::Outage
-                })
+                .map_err(lost)
         });
         renewal.await.unwrap_or(Err(Trouble::Outage))
     }

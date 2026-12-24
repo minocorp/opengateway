@@ -186,8 +186,9 @@ pub(crate) fn decide(
         .map(|a| {
             let ends = match a.ends_at {
                 Some(end) if end > now => end,
-                Some(_) => 0,
-                None => i64::MAX,
+                // Unknown until it has answered once. Another plan never says.
+                None if a.kind.is_other() => i64::MAX,
+                Some(_) | None => 0,
             };
             let order = (
                 question.called_invalid_by == Some(a.id),
