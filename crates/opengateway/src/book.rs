@@ -74,6 +74,11 @@ pub(crate) struct Book {
     _lock: File,
 }
 
+// A refused sign-in stays true after its time is up, until an answer or a new sign-in.
+fn still_stands(out: &Out, now: i64) -> bool {
+    out.holds(now) || matches!(out.why, Why::SignIn | Why::Refused)
+}
+
 // Everything the pages and the agents' messages are made from.
 #[derive(Debug, Clone)]
 pub(crate) struct View {
@@ -188,7 +193,11 @@ impl Book {
                 accounts: loaded.accounts.into_iter().map(Arc::new).collect(),
                 shares: loaded.shares.into_iter().collect(),
                 shares_saved_at: HashMap::new(),
-                outs: loaded.outs.into_iter().filter(|o| o.holds(now)).collect(),
+                outs: loaded
+                    .outs
+                    .into_iter()
+                    .filter(|out| still_stands(out, now))
+                    .collect(),
                 words: HashMap::new(),
                 computers: loaded.computers,
                 conversations,
@@ -463,7 +472,7 @@ impl Book {
                     outs: state
                         .outs
                         .iter()
-                        .filter(|out| out.account == account.id && out.holds(now))
+                        .filter(|out| out.account == account.id && still_stands(out, now))
                         .cloned()
                         .collect(),
                     words: state.words.get(&account.id).cloned(),
