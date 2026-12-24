@@ -552,6 +552,7 @@ impl Book {
         let account = self.edit(id, |account| name.clone_into(&mut account.name));
         if let (Some(from), Some(account)) = (from, account) {
             accounts::save_account(&locked(&self.db), &account)?;
+            self.settle()?;
             self.write(Write::Renamed {
                 from,
                 to: account.label(),
@@ -563,6 +564,7 @@ impl Book {
     pub(crate) fn pause(&self, id: AccountId, paused: bool) -> anyhow::Result<()> {
         if let Some(account) = self.edit(id, |account| account.paused = paused) {
             accounts::save_account(&locked(&self.db), &account)?;
+            self.settle()?;
             let account = account.label();
             self.happened(if paused {
                 Event::Paused { account }
@@ -582,6 +584,7 @@ impl Book {
         state.outs.retain(|out| out.account != id);
         state.shares.remove(&id);
         drop(state);
+        self.settle()?;
         if let Some(account) = label {
             self.happened(Event::AccountRemoved { account });
         }
@@ -641,6 +644,7 @@ impl Book {
         let computer = state.computers.remove(at);
         state.working.retain(|_, w| w.computer != computer.name);
         drop(state);
+        self.settle()?;
         self.happened(Event::ShutOut {
             computer: computer.name.clone(),
         });
