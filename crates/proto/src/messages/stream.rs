@@ -6,7 +6,11 @@ use serde_json::{Value, json};
 use super::encode::usage;
 use super::types::{Error, StreamEvent, stop_reason, stop_reason_name};
 use crate::ir::{Event, StopReason, Usage, call_id};
-use crate::{Api, DecodeError, ErrorBody, ErrorKind, sse};
+use crate::{
+    Api,
+    error::{DecodeError, ErrorBody, ErrorKind},
+    sse,
+};
 
 #[derive(Debug, Default)]
 pub(crate) struct Decoder {

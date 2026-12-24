@@ -5,7 +5,11 @@ use bytes::Bytes;
 
 use crate::fields::Dropped;
 use crate::ir::{Decoded, Event, Input, Namespaces, Output, Response, ToolCall, Usage};
-use crate::{Api, DecodeError, ErrorBody, messages, responses, sse};
+use crate::{
+    Api,
+    error::{DecodeError, ErrorBody},
+    messages, responses, sse,
+};
 
 // What the vendor speaks. The ChatGPT backend is the Responses API with limits of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,0 +1,146 @@
+---
+source: crates/proto/tests/request.rs
+expression: "json!({ \"body\": body, \"notes\": notes })"
+---
+{
+  "body": {
+    "max_tokens": 32000,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "<environment_context>\n  <cwd>/work</cwd>\n  <shell>sh</shell>…",
+            "type": "text"
+          },
+          {
+            "cache_control": {
+              "type": "ephemeral"
+            },
+            "text": "LAB:work do the lab work",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "claude-opus-5-6",
+    "stream": true,
+    "system": [
+      {
+        "text": "You are a coding agent running in the Codex CLI, a terminal-…",
+        "type": "text"
+      },
+      {
+        "text": "<skills_instructions>\n## Skills\nA skill is a set of local in…",
+        "type": "text"
+      },
+      {
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "text": "<permissions instructions>\nFilesystem sandboxing defines whi…",
+        "type": "text"
+      }
+    ],
+    "tool_choice": {
+      "type": "auto"
+    },
+    "tools": [
+      {
+        "description": "Runs a command in a PTY, returning output or a session ID fo…",
+        "input_schema": {
+          "properties": {
+            "cmd": {
+              "type": "string"
+            },
+            "justification": {
+              "type": "string"
+            },
+            "login": {
+              "type": "boolean"
+            },
+            "max_output_tokens": {
+              "type": "number"
+            },
+            "prefix_rule": {
+              "type": "array"
+            },
+            "sandbox_permissions": {
+              "type": "string"
+            },
+            "shell": {
+              "type": "string"
+            },
+            "tty": {
+              "type": "boolean"
+            },
+            "workdir": {
+              "type": "string"
+            },
+            "yield_time_ms": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "exec_command"
+      },
+      {
+        "description": "View a local image file from the filesystem when visual insp…",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "view_image"
+      },
+      {
+        "description": "Adds two numbers.",
+        "input_schema": {
+          "properties": {
+            "a": {
+              "type": "number"
+            },
+            "b": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "mcp__lab__add"
+      },
+      {
+        "description": "Create a goal only when explicitly requested by the user or …",
+        "input_schema": {
+          "properties": {
+            "objective": {
+              "type": "string"
+            },
+            "token_budget": {
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "name": "goals__create_goal"
+      },
+      {
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "description": "Get the current goal for this thread, including status, budg…",
+        "input_schema": {
+          "properties": {},
+          "type": "object"
+        },
+        "name": "goals__get_goal"
+      }
+    ]
+  },
+  "notes": [
+    "dropped tools.web_search"
+  ]
+}

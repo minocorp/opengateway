@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::ErrorBody;
+use crate::error::ErrorBody;
 use crate::fields::Dropped;
 
 #[derive(Debug, Default)]
