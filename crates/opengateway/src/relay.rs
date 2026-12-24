@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
-use proto::{Api, ErrorBody, ErrorKind, sealed};
+use proto::error::{ErrorBody, ErrorKind};
+use proto::{Api, sealed};
 use tokio::sync::watch;
 use tokio::time::timeout;
 

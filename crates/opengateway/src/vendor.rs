@@ -288,6 +288,11 @@ fn is_about_sealed_parts(code: &str, message: &str) -> bool {
             && (message.contains("signature") || message.contains("organization")))
 }
 
+pub(crate) fn is_about_length(body: &[u8]) -> bool {
+    let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    field(&body, "/error/code") == "context_length_exceeded"
+}
+
 pub(crate) fn refusal(
     kind: Kind,
     status: u16,

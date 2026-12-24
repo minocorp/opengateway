@@ -5,8 +5,9 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Response, header};
 use futures_util::Stream;
+use proto::error::{ErrorBody, ErrorKind};
 use proto::translate::{self, Collector, To};
-use proto::{Api, ErrorBody, ErrorKind, sealed};
+use proto::{Api, sealed};
 use serde_json::Value;
 use tokio::time::timeout;
 
@@ -299,8 +300,15 @@ fn relayed_words(
     body: Bytes,
 ) -> Response<Body> {
     if translated {
-        let kind = ErrorKind::InvalidRequest;
-        let error = ErrorBody::new(status, kind, words_of(&body));
+        let words = words_of(&body);
+        // Claude Code shortens the conversation by itself when the message opens like this.
+        // https://platform.claude.com/docs/en/api/errors
+        let words = if vendor::is_about_length(&body) {
+            format!("prompt is too long: {words}")
+        } else {
+            words
+        };
+        let error = ErrorBody::new(status, ErrorKind::InvalidRequest, words);
         return json_response(status, error.json(ask.api));
     }
     let mut response = json_response(status, body);
