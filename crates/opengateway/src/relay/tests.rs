@@ -375,6 +375,34 @@ async fn a_refused_sign_in_is_asked_once_more_before_it_counts() {
 }
 
 #[tokio::test]
+async fn a_sign_in_about_to_end_is_renewed_once_for_everybody_and_kept() {
+    let lab = Lab::new("renew", &[("C", Kind::ChatGptPlan)]).await;
+    let id = lab.relay.book.view().accounts[0].account.id;
+    let soon = SignIn {
+        token: Secret::new("C"),
+        refresh: Some(Secret::new("first")),
+        expires_at: Some(crate::now() + 60_000),
+        identity: None,
+    };
+    lab.relay.book.renew(id, soon).unwrap();
+    let renewed = json!({ "access_token": "C2", "refresh_token": "second", "expires_in": 3_600 });
+    lab.script("", vec![refuses(200, &renewed)]);
+    lab.script(
+        "C2",
+        vec![gpt_says("one"), gpt_says("two"), gpt_says("three")],
+    );
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let ask = || lab.ask(Api::Responses, &CODEX, &body);
+    let answers = tokio::join!(ask(), ask(), ask());
+    for (status, _) in [answers.0, answers.1, answers.2] {
+        assert_eq!(status, 200);
+    }
+    assert_eq!(lab.asked(), ["", "C2", "C2", "C2"]);
+    let kept = lab.relay.book.account(id).unwrap();
+    assert_eq!(kept.sign_in.refresh.as_ref().unwrap().expose(), "second");
+}
+
+#[tokio::test]
 async fn nothing_left_says_until_when_and_asks_nobody_to_retry() {
     let lab = Lab::new("nothing", &[("A", Kind::ClaudePlan)]).await;
     lab.script("A", vec![is_used_up()]);

@@ -357,7 +357,7 @@ impl Relay {
 
     // One renewal for everybody. It is a task of its own, so that a client that hangs up cannot
     // lose a sign-in the vendor has already replaced.
-    async fn renew(self: &Arc<Self>, stale: &Arc<Account>) -> Result<(), Trouble> {
+    async fn renew(self: &Arc<Self>, stale: &Account) -> Result<Arc<Account>, Trouble> {
         let turn = {
             let mut renewals = self.renewals.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(renewals.entry(stale.id).or_default())
@@ -365,7 +365,7 @@ impl Relay {
         let turn = turn.lock_owned().await;
         let account = self.book.account(stale.id).ok_or(Trouble::SignIn)?;
         if account.sign_in != stale.sign_in {
-            return Ok(());
+            return Ok(account);
         }
         let relay = Arc::clone(self);
         let renewal = tokio::spawn(async move {
@@ -463,22 +463,23 @@ impl Relay {
                     }
                 }
             };
-            let Some(account) = self.book.account(id) else {
+            let Some(mut account) = self.book.account(id) else {
                 continue;
             };
             if sign_in::has_to_be_renewed(&account.sign_in, crate::now()) {
-                if let Err(trouble) = self.renew(&account).await {
-                    let call = Call {
-                        account: id,
-                        model: &ask.asker.model,
-                        sent_at: crate::now(),
-                    };
-                    self.book.failed(&call, trouble, None);
-                    left.get_or_insert_with(|| left_by(&account, trouble));
-                    continue;
+                match self.renew(&account).await {
+                    Ok(renewed) => account = renewed,
+                    Err(trouble) => {
+                        let call = Call {
+                            account: id,
+                            model: &ask.asker.model,
+                            sent_at: crate::now(),
+                        };
+                        self.book.failed(&call, trouble, None);
+                        left.get_or_insert_with(|| left_by(&account, trouble));
+                        continue;
+                    }
                 }
-                same_again = Some(id);
-                continue;
             }
             let native = vendor::speaks_natively(&self.book, id, &ask.asker.model, ask.api);
             let model = if self.book.has_model(id, &ask.asker.model) {
@@ -544,7 +545,7 @@ impl Relay {
                     // is one, else as it is.
                     sign_in_refused.push(id);
                     let renewed = if account.sign_in.refresh.is_some() {
-                        self.renew(&account).await
+                        self.renew(&account).await.map(drop)
                     } else {
                         Ok(())
                     };
