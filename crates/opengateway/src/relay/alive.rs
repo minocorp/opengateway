@@ -5,7 +5,8 @@ use std::time::Duration;
 use axum::body::{Body, BodyDataStream, Bytes, to_bytes};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use futures_util::StreamExt as _;
-use proto::{Api, ErrorBody, ErrorKind, sse};
+use proto::error::{ErrorBody, ErrorKind};
+use proto::{Api, sse};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 

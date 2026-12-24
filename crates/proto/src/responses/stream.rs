@@ -6,7 +6,11 @@ use super::encode::{call_item, freeform_input, item_id, message_item, response_o
 use super::types::{AnswerItem, Error, StreamEvent};
 use crate::ir::{Event, StopReason, ToolCall, Usage};
 use crate::translate::Back;
-use crate::{Api, DecodeError, ErrorBody, sse};
+use crate::{
+    Api,
+    error::{DecodeError, ErrorBody},
+    sse,
+};
 
 #[derive(Debug)]
 struct Block {

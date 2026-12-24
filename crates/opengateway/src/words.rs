@@ -1,6 +1,6 @@
 pub(crate) mod time;
 
-use proto::{ErrorBody, ErrorKind};
+use proto::error::{ErrorBody, ErrorKind};
 
 use crate::book::{Seen, View};
 use crate::decide::{AccountId, Why};

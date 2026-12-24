@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::DecodeError;
+use crate::error::DecodeError;
 
 // The options of a request that nothing reads, named for the note that says so.
 pub(crate) type Dropped = BTreeSet<String>;

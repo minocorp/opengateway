@@ -67,7 +67,7 @@ struct State {
 #[derive(Debug)]
 pub(crate) struct Book {
     state: Mutex<State>,
-    db: Arc<Mutex<Connection>>,
+    db: Mutex<Connection>,
     writer: Mutex<Option<Writer>>,
     pub(crate) history: History,
     pub(crate) changed: Notify,
@@ -181,30 +181,24 @@ impl Book {
         let now = crate::now();
         let db = accounts::open(&home.join("accounts.db")).context("cannot open accounts.db")?;
         let loaded = accounts::load(&db).context("cannot read accounts.db")?;
-        let db = Arc::new(Mutex::new(db));
         let path = home.join("history.db");
-        let (writer, conversations) =
-            history::open(&path, Arc::clone(&db), now).context("cannot open history.db")?;
+        let (writer, learned) = history::open(&path, now).context("cannot open history.db")?;
         for name in ["accounts.db", "history.db", "lock"] {
             fs::set_permissions(home.join(name), fs::Permissions::from_mode(0o600))?;
         }
         Ok(Self {
             state: Mutex::new(State {
                 accounts: loaded.accounts.into_iter().map(Arc::new).collect(),
-                shares: loaded.shares.into_iter().collect(),
+                shares: learned.shares,
                 shares_saved_at: HashMap::new(),
-                outs: loaded
-                    .outs
-                    .into_iter()
-                    .filter(|out| still_stands(out, now))
-                    .collect(),
+                outs: learned.outs,
                 words: HashMap::new(),
                 computers: loaded.computers,
-                conversations,
+                conversations: learned.conversations,
                 working: HashMap::new(),
                 address: loaded.address,
             }),
-            db,
+            db: Mutex::new(db),
             writer: Mutex::new(Some(writer)),
             history: History::new(path),
             changed: Notify::new(),
@@ -504,6 +498,7 @@ impl Book {
         });
         state.accounts.push(Arc::clone(&account));
         drop(state);
+        self.settle()?;
         self.happened(Event::AccountAdded {
             account: account.label(),
         });
@@ -511,9 +506,19 @@ impl Book {
         Ok(account)
     }
 
-    // On disk before anybody uses it: the vendor has already forgotten the old one.
+    // The vendor has already forgotten the old sign-in, so the new one is written down at once and
+    // used only when `settle` is through.
+    pub(crate) fn write_down(&self, id: AccountId, sign_in: &SignIn) -> anyhow::Result<()> {
+        Ok(accounts::save_sign_in(&locked(&self.db), id, sign_in)?)
+    }
+
+    pub(crate) fn settle(&self) -> anyhow::Result<()> {
+        Ok(accounts::settle(&locked(&self.db))?)
+    }
+
     pub(crate) fn renew(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<()> {
-        accounts::save_sign_in(&locked(&self.db), id, &sign_in)?;
+        self.write_down(id, &sign_in)?;
+        self.settle()?;
         self.edit(id, |account| account.sign_in = sign_in);
         Ok(())
     }
@@ -607,6 +612,7 @@ impl Book {
         };
         state.computers.push(computer.clone());
         drop(state);
+        self.settle()?;
         self.happened(match role {
             Role::Computer => Event::Joined { computer: name },
             Role::Program => Event::KeyMade { computer: name },

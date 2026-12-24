@@ -2,12 +2,12 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::types::{Answer, AnswerItem, Error};
+use crate::error::{DecodeError, ErrorBody, ErrorKind};
 use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
     Decoded, Format, Input, Item, Media, Output, Part, Response, StopReason, Tool, ToolCall,
     ToolChoice, ToolResult, call_id,
 };
-use crate::{DecodeError, ErrorBody, ErrorKind};
 
 pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
     let mut out = Decoded::default();

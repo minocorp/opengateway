@@ -4,7 +4,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Serialize};
 
-use crate::decide::{AccountId, Kind, Out, Why};
+use crate::decide::{AccountId, Kind};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Secret(String);
@@ -103,8 +103,6 @@ pub(crate) struct Shares {
 #[derive(Debug, Default)]
 pub(super) struct Loaded {
     pub(super) accounts: Vec<Account>,
-    pub(super) shares: Vec<(AccountId, Shares)>,
-    pub(super) outs: Vec<Out>,
     pub(super) computers: Vec<Computer>,
     pub(super) address: Option<String>,
 }
@@ -113,10 +111,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS account (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, kind TEXT NOT NULL, other TEXT,
   token TEXT NOT NULL, refresh TEXT, expires_at INTEGER, identity TEXT,
-  paused INTEGER NOT NULL DEFAULT 0, shares TEXT);
-CREATE TABLE IF NOT EXISTS out (
-  account INTEGER NOT NULL, model TEXT, until INTEGER NOT NULL, why TEXT NOT NULL,
-  time_is_named INTEGER NOT NULL, window_minutes INTEGER, since INTEGER NOT NULL, times INTEGER NOT NULL);
+  paused INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS computer (
   id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, role TEXT NOT NULL,
   key_hash BLOB NOT NULL UNIQUE, zone TEXT);
@@ -162,10 +157,15 @@ fn parsed_if_any<T: serde::de::DeserializeOwned>(
 pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
-    // A renewed sign-in replaces the only valid one, so it has to survive a power cut.
-    db.pragma_update(None, "synchronous", "FULL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
     db.execute_batch(SCHEMA)?;
     Ok(db)
+}
+
+// A commit reaches the system within microseconds and survives the end of this process. This makes
+// it survive the end of the machine, which takes milliseconds.
+pub(super) fn settle(db: &Connection) -> rusqlite::Result<()> {
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
 }
 
 fn rows<T>(
@@ -191,26 +191,6 @@ pub(super) fn load(db: &Connection) -> rusqlite::Result<Loaded> {
                 },
                 other: parsed_if_any(row, "other")?,
                 paused: row.get("paused")?,
-            })
-        })?,
-        shares: rows(
-            db,
-            "SELECT id, shares FROM account WHERE shares IS NOT NULL",
-            |row| Ok((row.get("id")?, parsed(row, "shares")?)),
-        )?,
-        outs: rows(db, "SELECT * FROM out", |row| {
-            let since = row.get("since")?;
-            Ok(Out {
-                account: row.get("account")?,
-                model: row.get("model")?,
-                until: row.get("until")?,
-                why: parsed::<Why>(row, "why")?,
-                time_is_named: row.get("time_is_named")?,
-                window_minutes: row.get("window_minutes")?,
-                since,
-                times: row.get("times")?,
-                knocked_at: since,
-                knocks: 0,
             })
         })?,
         computers: rows(db, "SELECT * FROM computer ORDER BY id", |row| {
@@ -277,39 +257,9 @@ pub(super) fn save_account(db: &Connection, account: &Account) -> rusqlite::Resu
     .map(drop)
 }
 
-pub(super) fn save_shares(db: &Connection, id: AccountId, shares: &Shares) -> rusqlite::Result<()> {
-    db.execute(
-        "UPDATE account SET shares = ?2 WHERE id = ?1",
-        params![id, json(shares)?],
-    )
-    .map(drop)
-}
-
 pub(super) fn remove_account(db: &Connection, id: AccountId) -> rusqlite::Result<()> {
-    db.execute("DELETE FROM out WHERE account = ?1", [id])?;
     db.execute("DELETE FROM account WHERE id = ?1", [id])
         .map(drop)
-}
-
-pub(super) fn save_outs(db: &mut Connection, outs: &[Out]) -> rusqlite::Result<()> {
-    let db = db.transaction()?;
-    db.execute("DELETE FROM out", [])?;
-    let mut insert =
-        db.prepare_cached("INSERT INTO out VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
-    for out in outs {
-        insert.execute(params![
-            out.account,
-            out.model,
-            out.until,
-            word(out.why)?,
-            out.time_is_named,
-            out.window_minutes,
-            out.since,
-            out.times,
-        ])?;
-    }
-    drop(insert);
-    db.commit()
 }
 
 pub(super) fn add_computer(

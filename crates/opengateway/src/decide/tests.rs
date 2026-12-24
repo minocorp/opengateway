@@ -262,9 +262,8 @@ fn the_longest_window_that_ends_first_goes_first() {
     accounts[0].ends_at = Some(500);
     accounts[1].ends_at = Some(100);
     assert_eq!(decide(&claude(), &accounts, &[], 0), send(B));
-    accounts[1].ends_at = None;
+    accounts[0].ends_at = None;
     assert_eq!(decide(&claude(), &accounts, &[], 0), send(A));
-    accounts[1].ends_at = Some(100);
     accounts[0].ends_at = Some(50);
     assert_eq!(decide(&claude(), &accounts, &[], 60), send(A));
 }

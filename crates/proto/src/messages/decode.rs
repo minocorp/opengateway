@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::types::{Answer, stop_reason};
-use crate::DecodeError;
+use crate::error::DecodeError;
 use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
     Decoded, Format, Input, Item, Media, Output, Part, Response, Tool, ToolCall, ToolChoice,

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::{Api, DecodeError};
+use crate::{Api, error::DecodeError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peek {

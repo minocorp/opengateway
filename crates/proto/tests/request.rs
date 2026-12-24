@@ -1,12 +1,12 @@
 #![expect(
     clippy::unwrap_used,
-    clippy::indexing_slicing,
     reason = "helpers outside #[test] functions are not covered by clippy.toml test allowances"
 )]
 
 use insta::assert_json_snapshot;
+use proto::Api;
+use proto::error::DecodeError;
 use proto::translate::{self, Note, To, Translated, Vendor};
-use proto::{Api, DecodeError};
 use serde_json::{Value, json};
 
 fn translate(client: Api, vendor: Vendor, body: &[u8]) -> Result<Translated, DecodeError> {
@@ -244,7 +244,7 @@ fn the_growing_conversation_is_cached() {
             messages.push(json!({ "role": "user", "content": format!("q{i}") }));
             messages.push(json!({ "role": "assistant", "content": format!("a{i}") }));
         }
-        messages.push(json!({ "role": "user", "content": "next" }));
+        messages.push(json!({ "role": "user", "content": format!("q{n}") }));
         let mut body = claude(&json!(messages));
         body["system"] = json!("be brief");
         body["tools"] = json!([{ "name": "a", "input_schema": { "type": "object" } }]);
@@ -339,7 +339,7 @@ fn pictures_in_tool_results_cross_both_ways() {
         messages["messages"][0]["content"][0]["content"][0]["source"]["data"],
         "AA"
     );
-    assert!(notes.is_empty());
+    assert_eq!(notes, [] as [String; 0]);
 }
 
 #[test]

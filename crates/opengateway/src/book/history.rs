@@ -1,14 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Serialize};
 
-use super::accounts::{self, Shares};
-use super::locked;
+use super::accounts::Shares;
 use crate::decide::{AccountId, Out, Why};
 
 const DAY: i64 = 86_400_000;
@@ -157,6 +155,10 @@ pub(super) enum Write {
 }
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS out (
+  account INTEGER NOT NULL, model TEXT, until INTEGER NOT NULL, why TEXT NOT NULL,
+  time_is_named INTEGER NOT NULL, window_minutes INTEGER, since INTEGER NOT NULL, times INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS shares (account INTEGER PRIMARY KEY, facts TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS conversation (
   id TEXT PRIMARY KEY, account INTEGER NOT NULL, sealed_from INTEGER NOT NULL,
   called_invalid INTEGER NOT NULL, used_at INTEGER NOT NULL) WITHOUT ROWID;
@@ -209,15 +211,53 @@ impl Writer {
     }
 }
 
-pub(super) fn open(
-    path: &Path,
-    accounts: Arc<Mutex<Connection>>,
-    now: i64,
-) -> anyhow::Result<(Writer, HashMap<String, Conversation>)> {
+// What was learned from the vendors' answers and is worth knowing at the next start.
+#[derive(Debug, Default)]
+pub(super) struct Learned {
+    pub(super) outs: Vec<Out>,
+    pub(super) shares: HashMap<AccountId, Shares>,
+    pub(super) conversations: HashMap<String, Conversation>,
+}
+
+pub(super) fn open(path: &Path, now: i64) -> anyhow::Result<(Writer, Learned)> {
     let db = Connection::open(path)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "synchronous", "NORMAL")?;
     db.execute_batch(SCHEMA)?;
+    let learned = learned(&db, now)?;
+    let (queue, writes) = sync_channel(WAITING_WRITES);
+    let thread = std::thread::Builder::new()
+        .name("history".to_owned())
+        .spawn(move || keep_writing(db, &writes))?;
+    Ok((Writer { queue, thread }, learned))
+}
+
+fn learned(db: &Connection, now: i64) -> rusqlite::Result<Learned> {
+    // A refused sign-in is not over when its time is: see `still_stands`.
+    let outs = db
+        .prepare("SELECT * FROM out WHERE until > ?1 OR why IN ('\"sign_in\"', '\"refused\"')")?
+        .query_map([now], |row| {
+            let since = row.get("since")?;
+            Ok(Out {
+                account: row.get("account")?,
+                model: row.get("model")?,
+                until: row.get("until")?,
+                why: parsed(&row.get::<_, String>("why")?)?,
+                time_is_named: row.get("time_is_named")?,
+                window_minutes: row.get("window_minutes")?,
+                since,
+                times: row.get("times")?,
+                knocked_at: since,
+                knocks: 0,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let shares = db
+        .prepare("SELECT account, facts FROM shares")?
+        .query_map([], |row| {
+            Ok((row.get(0)?, parsed(&row.get::<_, String>(1)?)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     let conversations = db
         .prepare("SELECT * FROM conversation WHERE used_at > ?1")?
         .query_map([now - CONVERSATIONS_KEPT], |row| {
@@ -232,14 +272,14 @@ pub(super) fn open(
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let (queue, writes) = sync_channel(WAITING_WRITES);
-    let thread = std::thread::Builder::new()
-        .name("history".to_owned())
-        .spawn(move || keep_writing(db, &accounts, &writes))?;
-    Ok((Writer { queue, thread }, conversations))
+    Ok(Learned {
+        outs,
+        shares,
+        conversations,
+    })
 }
 
-fn keep_writing(mut db: Connection, accounts: &Mutex<Connection>, writes: &Receiver<Write>) {
+fn keep_writing(mut db: Connection, writes: &Receiver<Write>) {
     if let Err(error) = tidy(&db, crate::now()) {
         crate::note(format_args!("cannot tidy the history: {error}"));
     }
@@ -248,7 +288,7 @@ fn keep_writing(mut db: Connection, accounts: &Mutex<Connection>, writes: &Recei
         let mut batch = vec![first];
         batch.extend(writes.try_iter().take(1_000));
         since_tidy += u32::try_from(batch.len()).unwrap_or(u32::MAX);
-        let kept = apply(&mut db, accounts, &batch).and_then(|()| {
+        let kept = apply(&mut db, &batch).and_then(|()| {
             if since_tidy < TIDY_EVERY {
                 return Ok(());
             }
@@ -261,11 +301,7 @@ fn keep_writing(mut db: Connection, accounts: &Mutex<Connection>, writes: &Recei
     }
 }
 
-fn apply(
-    db: &mut Connection,
-    accounts: &Mutex<Connection>,
-    batch: &[Write],
-) -> rusqlite::Result<()> {
+fn apply(db: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
     let db = db.transaction()?;
     for write in batch {
         match write {
@@ -300,8 +336,27 @@ fn apply(
                     left.and_then(|l| l.why.as_ref()).map(json).transpose()?,
                 ])?;
             }
-            Write::Outs(outs) => accounts::save_outs(&mut locked(accounts), outs)?,
-            Write::Shares(id, shares) => accounts::save_shares(&locked(accounts), *id, shares)?,
+            Write::Outs(outs) => {
+                db.execute("DELETE FROM out", [])?;
+                let mut insert =
+                    db.prepare_cached("INSERT INTO out VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+                for out in outs {
+                    insert.execute(params![
+                        out.account,
+                        out.model,
+                        out.until,
+                        json(&out.why)?,
+                        out.time_is_named,
+                        out.window_minutes,
+                        out.since,
+                        out.times,
+                    ])?;
+                }
+            }
+            Write::Shares(account, shares) => {
+                db.prepare_cached("INSERT OR REPLACE INTO shares VALUES (?1, ?2)")?
+                    .execute(params![account, json(shares)?])?;
+            }
             Write::Event(at, event) => add_event(&db, *at, event)?,
             Write::Moved { from, agent } => {
                 let event = db

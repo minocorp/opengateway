@@ -1,13 +1,13 @@
 #![expect(
     clippy::unwrap_used,
-    clippy::indexing_slicing,
     reason = "helpers outside #[test] functions are not covered by clippy.toml test allowances"
 )]
 
 use bytes::Bytes;
 use insta::assert_snapshot;
+use proto::error::{DecodeError, ErrorBody, ErrorKind};
 use proto::translate::{self, Back, Collector, Stream, To, Vendor};
-use proto::{Api, DecodeError, ErrorBody, ErrorKind, sse};
+use proto::{Api, sse};
 use serde_json::{Value, json};
 
 // What the answer is turned back with after a request that declares Codex's tools.
@@ -101,7 +101,7 @@ fn claude_stream() -> Vec<sse::Frame> {
         |id: &str, name: &str| json!({ "type": "tool_use", "id": id, "name": name, "input": {} });
     let input = |json: &str| json!({ "type": "input_json_delta", "partial_json": json });
     let mut events = vec![json!({ "type": "message_start", "message":
-        { "id": "msg_1", "model": "claude-opus-5-6", "usage": { "input_tokens": 3 } } })];
+        { "id": "msg_1", "model": "claude-opus-5-6", "usage": { "input_tokens": 3, "cache_read_input_tokens": 5 } } })];
     events.extend(block(
         0,
         json!({ "type": "thinking", "thinking": "" }),
@@ -243,8 +243,8 @@ fn a_failed_stream_says_nothing_more() {
     let error = ErrorBody::new(400, ErrorKind::InvalidRequest, "no");
     let sent = stream.fail(&error);
     assert_eq!(sent, [error.sse(Api::Responses)]);
-    assert!(stream.push(&claude_stream()[0]).unwrap().is_empty());
-    assert!(stream.finish().is_empty());
+    assert_eq!(stream.push(&claude_stream()[0]).unwrap(), [] as [Bytes; 0]);
+    assert_eq!(stream.finish(), [] as [Bytes; 0]);
 }
 
 #[test]
@@ -254,6 +254,26 @@ fn a_context_overflow_is_worded_for_claude_code_to_compact() {
     let out = events(&streamed(Api::Messages, Vendor::ChatGpt, &upstream));
     assert_eq!(out[0]["error"]["type"], "invalid_request_error");
     assert_eq!(out[0]["error"]["message"], "prompt is too long: too big");
+}
+
+#[test]
+fn a_vendors_error_event_ends_the_stream_in_the_clients_form() {
+    for (vendor, name, message) in [
+        (Vendor::Messages, "anthropic-error", "Overloaded"),
+        (Vendor::ChatGpt, "openai-responses-error", ""),
+        (Vendor::ChatGpt, "openai-responses-failed", ""),
+    ] {
+        let claude = events(&streamed(Api::Messages, vendor, &fixture(name)));
+        assert_eq!(claude.last().unwrap()["type"], "error", "{name}");
+        let codex = events(&streamed(Api::Responses, vendor, &fixture(name)));
+        let last = codex.last().unwrap();
+        assert_eq!(last["type"], "response.failed", "{name}");
+        let said = last["response"]["error"]["message"].as_str().unwrap();
+        assert!(
+            said.contains(message) && !said.contains("broke off"),
+            "{name}: {said}"
+        );
+    }
 }
 
 #[test]

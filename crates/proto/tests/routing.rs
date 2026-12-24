@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "helpers outside #[test] functions are not covered by clippy.toml test allowances"
+)]
+
 use proto::{Api, Peek, peek, sealed};
 
 #[test]
