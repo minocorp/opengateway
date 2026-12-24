@@ -277,11 +277,7 @@ pub(super) fn save_account(db: &Connection, account: &Account) -> rusqlite::Resu
     .map(drop)
 }
 
-pub(super) fn save_shares(
-    db: &Connection,
-    id: AccountId,
-    shares: &Shares,
-) -> rusqlite::Result<()> {
+pub(super) fn save_shares(db: &Connection, id: AccountId, shares: &Shares) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE account SET shares = ?2 WHERE id = ?1",
         params![id, json(shares)?],
@@ -298,7 +294,8 @@ pub(super) fn remove_account(db: &Connection, id: AccountId) -> rusqlite::Result
 pub(super) fn save_outs(db: &mut Connection, outs: &[Out]) -> rusqlite::Result<()> {
     let db = db.transaction()?;
     db.execute("DELETE FROM out", [])?;
-    let mut insert = db.prepare_cached("INSERT INTO out VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+    let mut insert =
+        db.prepare_cached("INSERT INTO out VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
     for out in outs {
         insert.execute(params![
             out.account,
@@ -330,8 +327,11 @@ pub(super) fn add_computer(
 }
 
 pub(super) fn save_zone(db: &Connection, id: i64, zone: &str) -> rusqlite::Result<()> {
-    db.execute("UPDATE computer SET zone = ?2 WHERE id = ?1", params![id, zone])
-        .map(drop)
+    db.execute(
+        "UPDATE computer SET zone = ?2 WHERE id = ?1",
+        params![id, zone],
+    )
+    .map(drop)
 }
 
 pub(super) fn remove_computer(db: &Connection, id: i64) -> rusqlite::Result<()> {

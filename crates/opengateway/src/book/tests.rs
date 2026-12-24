@@ -1,0 +1,156 @@
+use std::path::PathBuf;
+
+use super::*;
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("opengateway-{name}-{}", std::process::id()));
+        drop(fs::remove_dir_all(&path));
+        Self(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+fn sign_in(token: &str) -> SignIn {
+    SignIn {
+        token: Secret::new(token),
+        refresh: Some(Secret::new("refresh")),
+        expires_at: Some(1),
+        identity: None,
+    }
+}
+
+fn call(account: AccountId, sent_at: i64) -> Call<'static> {
+    Call {
+        account,
+        model: "claude-x",
+        sent_at,
+    }
+}
+
+fn answer(account: &str, conversation: &str, left: Option<Left>) -> Answer {
+    Answer {
+        at: crate::now(),
+        computer: "macbook".to_owned(),
+        program: "Claude Code".to_owned(),
+        conversation: Some(conversation.to_owned()),
+        asked: "claude-x".to_owned(),
+        answered: None,
+        account: account.to_owned(),
+        ms: 1_200,
+        left,
+    }
+}
+
+const FIVE_HOURS: Reason = Reason {
+    why: Why::Limit,
+    window_minutes: Some(300),
+};
+
+#[test]
+fn everything_that_matters_survives_a_restart() {
+    let folder = Folder::new("restart");
+    let far = crate::now() + 3_600_000;
+    let id = {
+        let book = Book::open(&folder.0).unwrap();
+        let account = book
+            .add_account("A", Kind::ClaudePlan, sign_in("one"), None)
+            .unwrap();
+        book.renew(account.id, sign_in("two")).unwrap();
+        book.add_computer("macbook", Role::Computer, "og_key", Some("Asia/Seoul"))
+            .unwrap();
+        let limit = Trouble::Limit {
+            until: Some(far),
+            window_minutes: Some(300),
+            this_model: false,
+        };
+        book.failed(&call(account.id, crate::now()), limit, None);
+        let asked = Asked {
+            computer: "macbook",
+            program: "Codex",
+            agent: Some("s"),
+            conversation: Some("s"),
+            model: "claude-x",
+        };
+        book.belongs(&asked, account.id, 7);
+        book.close();
+        account.id
+    };
+    let book = Book::open(&folder.0).unwrap();
+    assert_eq!(book.account(id).unwrap().sign_in.token.expose(), "two");
+    assert_eq!(book.whose_key("og_key").unwrap().name, "macbook");
+    assert!(book.whose_key("og_other").is_none());
+    assert_eq!(book.why_out(id, "claude-x"), Some(FIVE_HOURS));
+    assert_eq!(book.conversation("s").unwrap().sealed_from, 7);
+}
+
+#[test]
+fn only_one_process_may_use_a_folder() {
+    let folder = Folder::new("lock");
+    let _first = Book::open(&folder.0).unwrap();
+    let second = Book::open(&folder.0).unwrap_err();
+    assert!(second.to_string().contains("already running"), "{second}");
+}
+
+#[test]
+fn secrets_never_show_in_debug_output() {
+    assert!(!format!("{:?}", sign_in("sk-ant-secret")).contains("sk-ant"));
+}
+
+#[test]
+fn a_second_computer_of_the_same_name_gets_a_number() {
+    let folder = Folder::new("names");
+    let book = Book::open(&folder.0).unwrap();
+    let mut add = |key| {
+        book.add_computer("macbook", Role::Computer, key, None)
+            .unwrap()
+    };
+    assert_eq!(add("a").name, "macbook");
+    let second = add("b");
+    assert_eq!(second.name, "macbook 2");
+    book.shut_out(second.id).unwrap();
+    assert!(book.whose_key("b").is_none());
+}
+
+#[test]
+fn history_tells_who_went_where_and_renaming_changes_it() {
+    let folder = Folder::new("history");
+    let book = Book::open(&folder.0).unwrap();
+    let a = book
+        .add_account("A", Kind::ClaudePlan, sign_in("a"), None)
+        .unwrap();
+    let limit = Trouble::Limit {
+        until: Some(crate::now() + 3_600_000),
+        window_minutes: Some(300),
+        this_model: false,
+    };
+    book.failed(&call(a.id, crate::now()), limit, None);
+    let left = Left {
+        account: "Claude A".to_owned(),
+        why: Some(FIVE_HOURS),
+    };
+    for conversation in ["one", "two"] {
+        let answer = answer("Claude B", conversation, Some(left.clone()));
+        book.answered(&call(99, 0), answer);
+    }
+    book.rename(a.id, "work").unwrap();
+    book.close();
+    let reader = book.history.read().unwrap();
+    let happened = reader.happened().unwrap();
+    let went_out = happened
+        .iter()
+        .find(|h| matches!(&h.event, Event::WentOut { account, .. } if account == "Claude work"))
+        .unwrap();
+    assert_eq!(went_out.agents.len(), 2);
+    let day = reader.day(0, i64::MAX).unwrap();
+    assert_eq!((day.questions, day.moved, day.failed), (2, 2, 0));
+    let answers = reader.answers(i64::MAX, 10, |_| true).unwrap();
+    assert_eq!(answers[0].left.as_ref().unwrap().account, "Claude work");
+}

@@ -283,8 +283,7 @@ fn week(seed: u64, scale: Scale) -> Score {
                 let index = usize::try_from(account).unwrap();
                 let result = world.call(index, now);
                 if index < 4 {
-                    accounts[index].ends_at =
-                        Some(world.plans[index].began[1] + scale.windows[1]);
+                    accounts[index].ends_at = Some(world.plans[index].began[1] + scale.windows[1]);
                 }
                 match result {
                     Ok(()) => {

@@ -100,10 +100,9 @@ impl Vendors {
             Kind::OpenAiKey => format!("{base}/models"),
             Kind::ClaudePlan | Kind::AnthropicKey | Kind::OtherPlan | Kind::OtherKey => {
                 // OpenCode Go keeps its list beside the Messages address, not under it.
-                let base = base.strip_suffix("/go/anthropic").map_or_else(
-                    || base.to_owned(),
-                    |inference| format!("{inference}/go"),
-                );
+                let base = base
+                    .strip_suffix("/go/anthropic")
+                    .map_or_else(|| base.to_owned(), |inference| format!("{inference}/go"));
                 format!("{base}/v1/models")
             }
         }
@@ -133,7 +132,9 @@ pub(crate) fn authorize(account: &Account, headers: &mut HeaderMap) {
     let token = account.sign_in.token.expose();
     match account.kind {
         Kind::AnthropicKey => set(headers, "x-api-key", token),
-        Kind::OpenAiKey | Kind::OtherPlan | Kind::OtherKey => set(headers, "authorization", &format!("Bearer {token}")),
+        Kind::OpenAiKey | Kind::OtherPlan | Kind::OtherKey => {
+            set(headers, "authorization", &format!("Bearer {token}"))
+        }
         Kind::ChatGptPlan => {
             set(headers, "authorization", &format!("Bearer {token}"));
             if let Some(id) = &account.sign_in.identity {
@@ -172,7 +173,10 @@ pub(crate) fn relayed_headers(account: &Account, from: &HeaderMap) -> HeaderMap 
     for (name, value) in from {
         let is_from_a_proxy = name.as_str().starts_with("x-forwarded-")
             || name.as_str().starts_with("cf-")
-            || matches!(name.as_str(), "x-real-ip" | "forwarded" | "via" | "cookie" | "cdn-loop");
+            || matches!(
+                name.as_str(),
+                "x-real-ip" | "forwarded" | "via" | "cookie" | "cdn-loop"
+            );
         if !OF_THIS_CONNECTION.contains(&name.as_str()) && !is_from_a_proxy {
             headers.append(name, value.clone());
         }
@@ -318,22 +322,14 @@ pub(crate) fn refusal(
         401 => Verdict::SignInRefused,
         403 => Verdict::Out(Trouble::Refused),
         // https://code.claude.com/docs/en/errors
-        400 if message.contains("organization has been disabled") => {
-            Verdict::Out(Trouble::Refused)
-        }
+        400 if message.contains("organization has been disabled") => Verdict::Out(Trouble::Refused),
         429 if code == "usage_not_included" => Verdict::Out(Trouble::Refused),
         408 | 409 | 429 | 500.. => Verdict::Out(Trouble::Outage),
         _ => Verdict::Invalid,
     }
 }
 
-fn limit(
-    kind: Kind,
-    status: u16,
-    headers: &HeaderMap,
-    body: &Value,
-    now: i64,
-) -> Option<Trouble> {
+fn limit(kind: Kind, status: u16, headers: &HeaderMap, body: &Value, now: i64) -> Option<Trouble> {
     if status != 429 {
         return None;
     }

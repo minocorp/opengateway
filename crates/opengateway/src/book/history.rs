@@ -270,14 +270,16 @@ fn apply(
     for write in batch {
         match write {
             Write::Conversation(id, c) => {
-                db.prepare_cached("INSERT OR REPLACE INTO conversation VALUES (?1, ?2, ?3, ?4, ?5)")?
-                    .execute(params![
-                        id,
-                        c.account,
-                        i64::try_from(c.sealed_from).unwrap_or(i64::MAX),
-                        c.called_invalid,
-                        c.used_at
-                    ])?;
+                db.prepare_cached(
+                    "INSERT OR REPLACE INTO conversation VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![
+                    id,
+                    c.account,
+                    i64::try_from(c.sealed_from).unwrap_or(i64::MAX),
+                    c.called_invalid,
+                    c.used_at
+                ])?;
             }
             Write::Answer(a) => {
                 let left = a.left.as_ref();
@@ -442,7 +444,10 @@ fn tidy(db: &Connection, now: i64) -> rusqlite::Result<()> {
         [ANSWERS_KEPT],
     )?;
     db.execute("DELETE FROM event WHERE at < ?1", [now - EVENTS_KEPT])?;
-    db.execute("DELETE FROM agent WHERE event NOT IN (SELECT id FROM event)", [])?;
+    db.execute(
+        "DELETE FROM agent WHERE event NOT IN (SELECT id FROM event)",
+        [],
+    )?;
     db.execute(
         "DELETE FROM conversation WHERE used_at < ?1",
         [now - CONVERSATIONS_KEPT],

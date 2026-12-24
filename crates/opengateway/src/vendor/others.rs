@@ -22,7 +22,13 @@ pub(crate) const OFFERED: [Offered; 4] = [
         id: "opencode-go",
         name: "OpenCode Go",
         address: "https://opencode.ai/inference/go/anthropic",
-        models: &["glm-5.4", "glm-5.3", "kimi-k3.1-pro", "minimax-m4", "claude-haiku-5-5"],
+        models: &[
+            "glm-5.4",
+            "glm-5.3",
+            "kimi-k3.1-pro",
+            "minimax-m4",
+            "claude-haiku-5-5",
+        ],
     },
     // https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html
     Offered {
@@ -81,12 +87,7 @@ fn number(body: &Value) -> u32 {
         .unwrap_or_default()
 }
 
-pub(super) fn trouble(
-    status: u16,
-    headers: &HeaderMap,
-    body: &Value,
-    now: i64,
-) -> Option<Trouble> {
+pub(super) fn trouble(status: u16, headers: &HeaderMap, body: &Value, now: i64) -> Option<Trouble> {
     let message = field(body, "/error/message");
     let limit = |window_minutes, this_model| Trouble::Limit {
         until: seconds(headers, "retry-after").map(|after| now + after),

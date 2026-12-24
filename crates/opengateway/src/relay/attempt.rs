@@ -47,13 +47,18 @@ pub(super) struct Sending<'a> {
 
 pub(super) fn words_of(body: &[u8]) -> String {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    ["/error/message", "/detail", "/message", "/base_resp/status_msg"]
-        .iter()
-        .find_map(|pointer| parsed.pointer(pointer)?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
-        .chars()
-        .take(VENDOR_WORDS)
-        .collect()
+    [
+        "/error/message",
+        "/detail",
+        "/message",
+        "/base_resp/status_msg",
+    ]
+    .iter()
+    .find_map(|pointer| parsed.pointer(pointer)?.as_str().map(str::to_owned))
+    .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
+    .chars()
+    .take(VENDOR_WORDS)
+    .collect()
 }
 
 // What is still to be written down once the end of an answer is known.
@@ -145,10 +150,7 @@ impl Reading {
                 }
                 (bytes, meaning)
             }
-            Err(_) => (
-                Vec::new(),
-                Meaning::Failure(Verdict::Out(Trouble::Outage)),
-            ),
+            Err(_) => (Vec::new(), Meaning::Failure(Verdict::Out(Trouble::Outage))),
         }
     }
 
@@ -227,11 +229,7 @@ impl Reading {
     }
 }
 
-async fn collected(
-    mut frames: Frames,
-    kind: Kind,
-    back: translate::Back,
-) -> Result<Bytes, Cut> {
+async fn collected(mut frames: Frames, kind: Kind, back: translate::Back) -> Result<Bytes, Cut> {
     let mut collector = Collector::new(back);
     loop {
         let raw = frames.next().await?.ok_or(Trouble::Outage)?;
@@ -293,7 +291,13 @@ fn outgoing(vendors: &Vendors, ask: &Ask, sending: &Sending<'_>) -> Result<Outgo
     })
 }
 
-fn relayed_words(ask: &Ask, translated: bool, status: u16, headers: &HeaderMap, body: Bytes) -> Response<Body> {
+fn relayed_words(
+    ask: &Ask,
+    translated: bool,
+    status: u16,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
     if translated {
         let kind = ErrorKind::InvalidRequest;
         let error = ErrorBody::new(status, kind, words_of(&body));
@@ -382,9 +386,7 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
         left,
     };
     let belongs = || {
-        relay
-            .book
-            .belongs(&ask.asked(), account.id, sealed_from);
+        relay.book.belongs(&ask.asked(), account.id, sealed_from);
     };
     let mut answer = if is_stream && ask.stream {
         let mut reading = Reading {

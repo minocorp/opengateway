@@ -335,9 +335,7 @@ impl Relay {
             patience_until: ask.asker.asked_at + patience,
             cannot_read,
             last,
-            called_invalid_by: conversation
-                .filter(|c| c.called_invalid)
-                .map(|c| c.account),
+            called_invalid_by: conversation.filter(|c| c.called_invalid).map(|c| c.account),
         };
         self.book.choose(&question, may_knock)
     }
@@ -360,10 +358,7 @@ impl Relay {
     // lose a sign-in the vendor has already replaced.
     async fn renew(self: &Arc<Self>, stale: &Arc<Account>) -> Result<(), Trouble> {
         let turn = {
-            let mut renewals = self
-                .renewals
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut renewals = self.renewals.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(renewals.entry(stale.id).or_default())
         };
         let turn = turn.lock_owned().await;
@@ -410,7 +405,10 @@ impl Relay {
         }
     }
 
-    #[expect(clippy::too_many_lines, reason = "one question, from arrival to answer")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one question, from arrival to answer"
+    )]
     async fn answer(self: &Arc<Self>, ask: &Ask) -> Response<Body> {
         let patience = if ask.stream {
             PATIENCE

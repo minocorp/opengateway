@@ -55,7 +55,10 @@ impl Frames {
             let at = unsearched.windows(mark.len()).position(|w| w == mark)?;
             Some(at + mark.len())
         };
-        let end = [after(b"\n\n"), after(b"\r\n\r\n")].into_iter().flatten().min();
+        let end = [after(b"\n\n"), after(b"\r\n\r\n")]
+            .into_iter()
+            .flatten()
+            .min();
         self.searched = if end.is_some() { 0 } else { self.buffer.len() };
         end.map(|end| self.buffer.split_to(from + end).freeze())
     }
@@ -141,12 +144,21 @@ mod tests {
     #[test]
     fn thinking_counts_as_content_and_bookkeeping_does_not() {
         let thinking = r#"{"type":"content_block_delta","delta":{"type":"thinking_delta"}}"#;
-        assert_eq!(meaning(Kind::ClaudePlan, &frame(thinking)), Meaning::Content);
+        assert_eq!(
+            meaning(Kind::ClaudePlan, &frame(thinking)),
+            Meaning::Content
+        );
         for data in [r#"{"type":"message_start"}"#, r#"{"type":"ping"}"#] {
-            assert_eq!(meaning(Kind::ClaudePlan, &frame(data)), Meaning::Bookkeeping);
+            assert_eq!(
+                meaning(Kind::ClaudePlan, &frame(data)),
+                Meaning::Bookkeeping
+            );
         }
         let created = r#"{"type":"response.created"}"#;
-        assert_eq!(meaning(Kind::ChatGptPlan, &frame(created)), Meaning::Bookkeeping);
+        assert_eq!(
+            meaning(Kind::ChatGptPlan, &frame(created)),
+            Meaning::Bookkeeping
+        );
     }
 
     #[test]

@@ -43,7 +43,11 @@ pub(crate) fn command(words: &[String]) -> anyhow::Result<String> {
 async fn serve(listen: &str) -> anyhow::Result<String> {
     let book = Arc::new(Book::open(&home()?)?);
     let (phase, phases) = watch::channel(Phase::Running);
-    let relay = Arc::new(Relay::new(Arc::clone(&book), Vendors::new()?, Stopping(phases)));
+    let relay = Arc::new(Relay::new(
+        Arc::clone(&book),
+        Vendors::new()?,
+        Stopping(phases),
+    ));
     let router = Router::new()
         .route("/healthz", get(StatusCode::OK))
         .route("/api/hello", get(StatusCode::OK))

@@ -45,41 +45,41 @@ pub(crate) fn has_to_be_renewed(sign_in: &SignIn, now: i64) -> bool {
 }
 
 impl Vendors {
-pub(crate) async fn renew(&self, sign_in: &SignIn, now: i64) -> Result<SignIn, Problem> {
-    let refresh = sign_in.refresh.as_ref().ok_or(Problem::Refused)?;
-    let response = self
-        .http
-        .post(self.token_url())
-        .timeout(PATIENCE)
-        .json(&json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh.expose(),
-            "client_id": CODEX_CLIENT_ID,
-        }))
-        .send()
-        .await?;
-    let status = response.status();
-    let answer: Value = response.json().await?;
-    if !status.is_success() {
-        // Everything else passes: https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/manager.rs
-        let is_final = status == StatusCode::UNAUTHORIZED
-            || ["/error", "/error/code", "/code"].iter().any(|pointer| {
-                let code = field(&answer, pointer);
-                code == "invalid_grant" || code.starts_with("refresh_token_")
+    pub(crate) async fn renew(&self, sign_in: &SignIn, now: i64) -> Result<SignIn, Problem> {
+        let refresh = sign_in.refresh.as_ref().ok_or(Problem::Refused)?;
+        let response = self
+            .http
+            .post(self.token_url())
+            .timeout(PATIENCE)
+            .json(&json!({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh.expose(),
+                "client_id": CODEX_CLIENT_ID,
+            }))
+            .send()
+            .await?;
+        let status = response.status();
+        let answer: Value = response.json().await?;
+        if !status.is_success() {
+            // Everything else passes: https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/manager.rs
+            let is_final = status == StatusCode::UNAUTHORIZED
+                || ["/error", "/error/code", "/code"].iter().any(|pointer| {
+                    let code = field(&answer, pointer);
+                    code == "invalid_grant" || code.starts_with("refresh_token_")
+                });
+            return Err(if is_final {
+                Problem::Refused
+            } else {
+                Problem::Unreachable
             });
-        return Err(if is_final {
-            Problem::Refused
-        } else {
-            Problem::Unreachable
-        });
+        }
+        let fresh = from_tokens(&answer, now)?;
+        Ok(SignIn {
+            refresh: fresh.refresh.or_else(|| sign_in.refresh.clone()),
+            identity: fresh.identity.or_else(|| sign_in.identity.clone()),
+            ..fresh
+        })
     }
-    let fresh = from_tokens(&answer, now)?;
-    Ok(SignIn {
-        refresh: fresh.refresh.or_else(|| sign_in.refresh.clone()),
-        identity: fresh.identity.or_else(|| sign_in.identity.clone()),
-        ..fresh
-    })
-}
 
     fn token_url(&self) -> String {
         format!("{}/oauth/token", self.openai_accounts)
@@ -132,81 +132,83 @@ pub(crate) struct DeviceCode {
 }
 
 impl Vendors {
-pub(crate) async fn ask_for_a_code(&self) -> Result<DeviceCode, Problem> {
-    let response = self
-        .http
-        .post(self.device_url("usercode"))
-        .timeout(PATIENCE)
-        .json(&json!({ "client_id": CODEX_CLIENT_ID }))
-        .send()
-        .await?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Err(Problem::CodesSwitchedOff);
+    pub(crate) async fn ask_for_a_code(&self) -> Result<DeviceCode, Problem> {
+        let response = self
+            .http
+            .post(self.device_url("usercode"))
+            .timeout(PATIENCE)
+            .json(&json!({ "client_id": CODEX_CLIENT_ID }))
+            .send()
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(Problem::CodesSwitchedOff);
+        }
+        let issued: Value = response.error_for_status()?.json().await?;
+        let user_code = match field(&issued, "/user_code") {
+            "" => field(&issued, "/usercode"),
+            code => code,
+        };
+        let every = issued.get("interval").and_then(|interval| {
+            interval
+                .as_u64()
+                .or_else(|| interval.as_str()?.trim().parse().ok())
+        });
+        Ok(DeviceCode {
+            user_code: user_code.to_owned(),
+            every: Duration::from_secs(every.unwrap_or(5).max(1)),
+            id: field(&issued, "/device_auth_id").to_owned(),
+        })
     }
-    let issued: Value = response.error_for_status()?.json().await?;
-    let user_code = match field(&issued, "/user_code") {
-        "" => field(&issued, "/usercode"),
-        code => code,
-    };
-    let every = issued.get("interval").and_then(|interval| {
-        interval
-            .as_u64()
-            .or_else(|| interval.as_str()?.trim().parse().ok())
-    });
-    Ok(DeviceCode {
-        user_code: user_code.to_owned(),
-        every: Duration::from_secs(every.unwrap_or(5).max(1)),
-        id: field(&issued, "/device_auth_id").to_owned(),
-    })
-}
 
-// `None` while the person has not entered the code yet.
-pub(crate) async fn is_code_entered(
-    &self,
-    code: &DeviceCode,
-    now: i64,
-) -> Result<Option<SignIn>, Problem> {
-    let response = self
-        .http
-        .post(self.device_url("token"))
-        .timeout(PATIENCE)
-        .json(&json!({ "device_auth_id": code.id, "user_code": code.user_code }))
-        .send()
-        .await?;
-    let status = response.status();
-    let grant: Value = response.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        let reason = match field(&grant, "/error") {
-            "" => field(&grant, "/error/code"),
-            reason => reason,
-        };
-        return match reason {
-            "expired_token" => Err(Problem::Expired),
-            "access_denied" => Err(Problem::Refused),
-            _ if matches!(status.as_u16(), 403 | 404) || reason.ends_with("pending") => Ok(None),
-            "slow_down" => Ok(None),
-            _ => Err(Problem::Unreachable),
-        };
+    // `None` while the person has not entered the code yet.
+    pub(crate) async fn is_code_entered(
+        &self,
+        code: &DeviceCode,
+        now: i64,
+    ) -> Result<Option<SignIn>, Problem> {
+        let response = self
+            .http
+            .post(self.device_url("token"))
+            .timeout(PATIENCE)
+            .json(&json!({ "device_auth_id": code.id, "user_code": code.user_code }))
+            .send()
+            .await?;
+        let status = response.status();
+        let grant: Value = response.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            let reason = match field(&grant, "/error") {
+                "" => field(&grant, "/error/code"),
+                reason => reason,
+            };
+            return match reason {
+                "expired_token" => Err(Problem::Expired),
+                "access_denied" => Err(Problem::Refused),
+                _ if matches!(status.as_u16(), 403 | 404) || reason.ends_with("pending") => {
+                    Ok(None)
+                }
+                "slow_down" => Ok(None),
+                _ => Err(Problem::Unreachable),
+            };
+        }
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("client_id", CODEX_CLIENT_ID),
+            ("code", field(&grant, "/authorization_code")),
+            ("redirect_uri", DEVICE_REDIRECT),
+            ("code_verifier", field(&grant, "/code_verifier")),
+        ];
+        let response = self
+            .http
+            .post(self.token_url())
+            .timeout(PATIENCE)
+            .form(&form)
+            .send()
+            .await?;
+        if response.status().is_client_error() {
+            return Err(Problem::Refused);
+        }
+        from_tokens(&response.error_for_status()?.json().await?, now).map(Some)
     }
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("client_id", CODEX_CLIENT_ID),
-        ("code", field(&grant, "/authorization_code")),
-        ("redirect_uri", DEVICE_REDIRECT),
-        ("code_verifier", field(&grant, "/code_verifier")),
-    ];
-    let response = self
-        .http
-        .post(self.token_url())
-        .timeout(PATIENCE)
-        .form(&form)
-        .send()
-        .await?;
-    if response.status().is_client_error() {
-        return Err(Problem::Refused);
-    }
-    from_tokens(&response.error_for_status()?.json().await?, now).map(Some)
-}
 }
 
 // What the owner pasted from `claude setup-token`, or a key: line breaks of the terminal and the
@@ -235,67 +237,71 @@ pub(crate) fn pasted(kind: Kind, text: &str, now: i64) -> Option<SignIn> {
 }
 
 impl Vendors {
-async fn list(&self, account: &Account) -> Result<(HeaderMap, Value), Problem> {
-    let mut headers = own_headers(account, None);
-    headers.remove(header::CONTENT_TYPE);
-    let response = self
-        .http
-        .get(self.models_url(account))
-        .headers(headers)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?;
-    match response.status().as_u16() {
-        200..300 => {}
-        401 => return Err(Problem::Refused),
-        _ => return Err(Problem::Unreachable),
+    async fn list(&self, account: &Account) -> Result<(HeaderMap, Value), Problem> {
+        let mut headers = own_headers(account, None);
+        headers.remove(header::CONTENT_TYPE);
+        let response = self
+            .http
+            .get(self.models_url(account))
+            .headers(headers)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        match response.status().as_u16() {
+            200..300 => {}
+            401 => return Err(Problem::Refused),
+            _ => return Err(Problem::Unreachable),
+        }
+        let headers = response.headers().clone();
+        Ok((headers, response.json().await?))
     }
-    let headers = response.headers().clone();
-    Ok((headers, response.json().await?))
-}
 
-// The best first.
-pub(crate) async fn models(&self, account: &Account) -> Result<Vec<String>, Problem> {
-    let (_, body) = self.list(account).await?;
-    let mut listed: Vec<&Value> = body
-        .get("models")
-        .or_else(|| body.get("data"))
-        .and_then(Value::as_array)
-        .map(|models| models.iter().collect())
-        .unwrap_or_default();
-    match account.kind {
-        Kind::ChatGptPlan => {
-            listed.retain(|m| m.get("visibility").is_none_or(|v| v == "list"));
-            listed.sort_by_key(|m| m.get("priority").and_then(Value::as_i64).unwrap_or(i64::MAX));
+    // The best first.
+    pub(crate) async fn models(&self, account: &Account) -> Result<Vec<String>, Problem> {
+        let (_, body) = self.list(account).await?;
+        let mut listed: Vec<&Value> = body
+            .get("models")
+            .or_else(|| body.get("data"))
+            .and_then(Value::as_array)
+            .map(|models| models.iter().collect())
+            .unwrap_or_default();
+        match account.kind {
+            Kind::ChatGptPlan => {
+                listed.retain(|m| m.get("visibility").is_none_or(|v| v == "list"));
+                listed.sort_by_key(|m| {
+                    m.get("priority")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(i64::MAX)
+                });
+            }
+            Kind::OpenAiKey => {
+                listed.retain(|m| field(m, "/id").starts_with("gpt-"));
+                listed.sort_by_key(|m| std::cmp::Reverse(m.get("created").and_then(Value::as_i64)));
+            }
+            Kind::ClaudePlan | Kind::AnthropicKey => {
+                listed.sort_by_key(|m| std::cmp::Reverse(field(m, "/created_at").to_owned()));
+            }
+            Kind::OtherPlan | Kind::OtherKey => {}
         }
-        Kind::OpenAiKey => {
-            listed.retain(|m| field(m, "/id").starts_with("gpt-"));
-            listed.sort_by_key(|m| std::cmp::Reverse(m.get("created").and_then(Value::as_i64)));
-        }
-        Kind::ClaudePlan | Kind::AnthropicKey => {
-            listed.sort_by_key(|m| std::cmp::Reverse(field(m, "/created_at").to_owned()));
-        }
-        Kind::OtherPlan | Kind::OtherKey => {}
+        Ok(listed
+            .into_iter()
+            .map(|m| match field(m, "/slug") {
+                "" => field(m, "/id"),
+                slug => slug,
+            })
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
-    Ok(listed
-        .into_iter()
-        .map(|m| match field(m, "/slug") {
-            "" => field(m, "/id"),
-            slug => slug,
-        })
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
 
-// Asked once, when the owner adds it. Who the vendor says it is, if it says so.
-pub(crate) async fn check(&self, account: &Account) -> Result<Option<String>, Problem> {
-    let (headers, _) = self.list(account).await?;
-    Ok(headers
-        .get("anthropic-organization-id")
-        .and_then(|id| id.to_str().ok())
-        .map(str::to_owned))
-}
+    // Asked once, when the owner adds it. Who the vendor says it is, if it says so.
+    pub(crate) async fn check(&self, account: &Account) -> Result<Option<String>, Problem> {
+        let (headers, _) = self.list(account).await?;
+        Ok(headers
+            .get("anthropic-organization-id")
+            .and_then(|id| id.to_str().ok())
+            .map(str::to_owned))
+    }
 }
 
 #[cfg(test)]

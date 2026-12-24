@@ -107,7 +107,11 @@ impl State {
                 decide::Account {
                     id: a.id,
                     kind: a.kind,
-                    models: a.other.as_ref().map(|o| o.models.clone()).unwrap_or_default(),
+                    models: a
+                        .other
+                        .as_ref()
+                        .map(|o| o.models.clone())
+                        .unwrap_or_default(),
                     reads: match a.kind {
                         Kind::ClaudePlan | Kind::AnthropicKey => CLAUDE_READS,
                         Kind::ChatGptPlan | Kind::OpenAiKey => GPT_READS,
