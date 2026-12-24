@@ -97,7 +97,8 @@ fn claude_stream() -> Vec<sse::Frame> {
             json!({ "type": "content_block_stop", "index": index }),
         ]
     };
-    let tool = |id: &str, name: &str| json!({ "type": "tool_use", "id": id, "name": name, "input": {} });
+    let tool =
+        |id: &str, name: &str| json!({ "type": "tool_use", "id": id, "name": name, "input": {} });
     let input = |json: &str| json!({ "type": "input_json_delta", "partial_json": json });
     let mut events = vec![json!({ "type": "message_start", "message":
         { "id": "msg_1", "model": "claude-opus-5-6", "usage": { "input_tokens": 3 } } })];
@@ -117,8 +118,10 @@ fn claude_stream() -> Vec<sse::Frame> {
         input(r#"{"input":"*** Begin"}"#),
     ));
     events.extend(block(3, tool("t2", "mcp__lab__add"), input(r#"{"a":1}"#)));
-    events.push(json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" },
-        "usage": { "output_tokens": 7 } }));
+    events.push(
+        json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" },
+        "usage": { "output_tokens": 7 } }),
+    );
     events.push(json!({ "type": "message_stop" }));
     frames(&events)
 }
@@ -144,7 +147,10 @@ fn a_claude_stream_reaches_codex_like_the_whole_answer() {
     let completed = events(&stream).pop().unwrap();
     let collected = collected(Api::Responses, Vendor::Messages, &claude_stream()).unwrap();
     assert_eq!(completed["response"], collected);
-    assert_eq!(collected, whole(Api::Responses, Vendor::Messages, &claude_answer()));
+    assert_eq!(
+        collected,
+        whole(Api::Responses, Vendor::Messages, &claude_answer())
+    );
 }
 
 #[test]
@@ -178,13 +184,20 @@ fn an_answer_that_names_no_model_is_the_stand_ins() {
 fn vendor_streams_become_the_clients_stream() {
     for (client, vendor, name) in [
         (Api::Messages, Vendor::ChatGpt, "openai-responses-text"),
-        (Api::Messages, Vendor::ChatGpt, "openai-responses-function_call"),
+        (
+            Api::Messages,
+            Vendor::ChatGpt,
+            "openai-responses-function_call",
+        ),
         (Api::Messages, Vendor::ChatGpt, "openai-responses-reasoning"),
         (Api::Messages, Vendor::Messages, "anthropic-thinking"),
         (Api::Messages, Vendor::Messages, "anthropic-tool_use"),
         (Api::Responses, Vendor::Messages, "anthropic-text"),
     ] {
-        assert_snapshot!(format!("{name}_{client:?}"), streamed(client, vendor, &fixture(name)));
+        assert_snapshot!(
+            format!("{name}_{client:?}"),
+            streamed(client, vendor, &fixture(name))
+        );
     }
 }
 

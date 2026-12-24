@@ -172,10 +172,7 @@ fn assistant(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
         content,
         |kind, mut block| {
             match kind {
-                "text" => out
-                    .request
-                    .items
-                    .push(Item::Assistant(block.need("text")?)),
+                "text" => out.request.items.push(Item::Assistant(block.need("text")?)),
                 "tool_use" => {
                     let input: &RawValue = block.need("input")?;
                     out.request.items.push(Item::ToolCall(ToolCall {
@@ -284,7 +281,12 @@ fn part(kind: &str, mut block: Fields<'_>, dropped: &mut Dropped) -> Result<Part
         "text" => Part::Text(block.need("text")?),
         "image" | "document" => {
             let source: Source = block.need("source")?;
-            let media = match (source.kind.as_str(), source.media_type, source.data, source.url) {
+            let media = match (
+                source.kind.as_str(),
+                source.media_type,
+                source.data,
+                source.url,
+            ) {
                 ("base64", Some(media_type), Some(data), _) => Media::Base64 { media_type, data },
                 ("url", _, _, Some(url)) => Media::Url(url),
                 ("text", _, Some(data), _) if kind == "document" => {

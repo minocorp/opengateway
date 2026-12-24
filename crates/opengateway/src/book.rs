@@ -27,6 +27,8 @@ const AN_AGENT_IS_WORKING: i64 = 5 * 60_000;
 const A_STOPPED_AGENT_WAITS: i64 = 12 * 3_600_000;
 const SHARES_SAVED_EVERY: i64 = 10_000;
 const CONVERSATION_TOUCHED_EVERY: i64 = 86_400_000;
+const CONVERSATION_KEPT: i64 = 30 * 86_400_000;
+const FORGOTTEN_EVERY: usize = 1_000;
 const CLAUDE_READS: u64 = 1_000_000;
 const GPT_READS: u64 = 400_000;
 
@@ -128,6 +130,16 @@ impl State {
                 }
             })
             .collect()
+    }
+
+    fn forget_finished_agents(&mut self, now: i64) {
+        self.working.retain(|_, w| {
+            let kept = match w.doing {
+                Doing::Asking | Doing::Waiting { .. } | Doing::Stopped => A_STOPPED_AGENT_WAITS,
+                Doing::Thinking => AN_AGENT_IS_WORKING,
+            };
+            now - w.at < kept
+        });
     }
 
     fn account(&self, id: AccountId) -> Option<&Arc<Account>> {
@@ -314,6 +326,9 @@ impl Book {
         };
         let now = crate::now();
         let mut state = locked(&self.state);
+        if state.working.len() >= FORGOTTEN_EVERY {
+            state.forget_finished_agents(now);
+        }
         let account = state.working.get(id).and_then(|w| w.account);
         state.working.insert(
             id.to_owned(),
@@ -374,6 +389,11 @@ impl Book {
                 && next.used_at - old.used_at < CONVERSATION_TOUCHED_EVERY
         });
         if !is_known {
+            if state.conversations.len() % FORGOTTEN_EVERY == FORGOTTEN_EVERY - 1 {
+                state
+                    .conversations
+                    .retain(|_, c| next.used_at - c.used_at < CONVERSATION_KEPT);
+            }
             state.conversations.insert(id.to_owned(), next.clone());
             self.write(Write::Conversation(id.to_owned(), next));
         }
@@ -432,13 +452,7 @@ impl Book {
     pub(crate) fn view(&self) -> View {
         let now = crate::now();
         let mut state = locked(&self.state);
-        state.working.retain(|_, w| {
-            now - w.at
-                < match w.doing {
-                    Doing::Asking | Doing::Waiting { .. } | Doing::Stopped => A_STOPPED_AGENT_WAITS,
-                    Doing::Thinking => AN_AGENT_IS_WORKING,
-                }
-        });
+        state.forget_finished_agents(now);
         View {
             now,
             accounts: state

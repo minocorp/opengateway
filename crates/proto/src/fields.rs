@@ -20,10 +20,7 @@ impl<'a> Fields<'a> {
         Ok(Self { at, map })
     }
 
-    pub(crate) fn take<T: Deserialize<'a>>(
-        &mut self,
-        key: &str,
-    ) -> Result<Option<T>, DecodeError> {
+    pub(crate) fn take<T: Deserialize<'a>>(&mut self, key: &str) -> Result<Option<T>, DecodeError> {
         match self.map.remove(key) {
             Some(raw) if raw.get() != "null" => serde_json::from_str(raw.get())
                 .map(Some)

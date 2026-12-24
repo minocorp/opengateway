@@ -2,7 +2,8 @@ use proto::{Api, Peek, peek, sealed};
 
 #[test]
 fn peek_reads_what_routing_needs() {
-    let body = br#"{"input":[{"type":"new"}],"model":"m","stream":true,"prompt_cache_key":"k","more":1}"#;
+    let body =
+        br#"{"input":[{"type":"new"}],"model":"m","stream":true,"prompt_cache_key":"k","more":1}"#;
     assert_eq!(
         peek(Api::Responses, body).unwrap(),
         Peek {

@@ -287,7 +287,12 @@ pub(crate) fn response(response: &Response, back: &Back) -> Bytes {
                     call.arguments = freeform_input(&call.arguments);
                 }
                 let prefix = if call.custom { "ctc" } else { "fc" };
-                call_item(&item_id(prefix, &response.id, index), &call, "completed", back)
+                call_item(
+                    &item_id(prefix, &response.id, index),
+                    &call,
+                    "completed",
+                    back,
+                )
             }
         })
         .collect();

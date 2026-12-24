@@ -2,9 +2,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use super::decode::{error_body, stop, tool_call};
-use super::encode::{
-    call_item, freeform_input, item_id, message_item, response_object, text_part,
-};
+use super::encode::{call_item, freeform_input, item_id, message_item, response_object, text_part};
 use super::types::{AnswerItem, Error, StreamEvent};
 use crate::ir::{Event, StopReason, ToolCall, Usage};
 use crate::translate::Back;
@@ -332,8 +330,7 @@ impl Encoder {
             self.close(index, out);
         }
         self.finished = true;
-        let response =
-            response_object(&self.id, &self.model, Some(stop), &self.output, self.usage);
+        let response = response_object(&self.id, &self.model, Some(stop), &self.output, self.usage);
         let name = response
             .get("status")
             .and_then(Value::as_str)

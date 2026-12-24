@@ -49,10 +49,7 @@ pub(crate) enum Item {
 pub(crate) enum Part {
     Text(String),
     Image(Media),
-    Document {
-        media: Media,
-        title: Option<String>,
-    },
+    Document { media: Media, title: Option<String> },
 }
 
 #[derive(Debug)]

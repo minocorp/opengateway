@@ -62,7 +62,11 @@ fn claude_code_capture_for_another_messages_plan() {
 
 #[test]
 fn codex_capture_with_namespaces_for_a_claude_plan() {
-    let (body, notes) = sent(Api::Responses, Vendor::Messages, &fixture("codex-namespaces"));
+    let (body, notes) = sent(
+        Api::Responses,
+        Vendor::Messages,
+        &fixture("codex-namespaces"),
+    );
     assert_json_snapshot!(json!({ "body": body, "notes": notes }));
 }
 
@@ -133,7 +137,11 @@ fn unknown_content_makes_the_request_unreadable() {
         json!({ "model": "m", "input": "hi", "previous_response_id": "resp_1" }),
     ];
     for body in responses {
-        let result = translate(Api::Responses, Vendor::Messages, body.to_string().as_bytes());
+        let result = translate(
+            Api::Responses,
+            Vendor::Messages,
+            body.to_string().as_bytes(),
+        );
         assert!(
             matches!(result, Err(DecodeError::Unsupported(_))),
             "{body}: {result:?}"
@@ -254,7 +262,11 @@ fn the_growing_conversation_is_cached() {
         .collect();
     assert_eq!(messages, [false, false, true, false, true]);
 
-    let unmarked = |body: &Value| body.to_string().replace(r#""cache_control":{"type":"ephemeral"},"#, "").replace(r#","cache_control":{"type":"ephemeral"}"#, "");
+    let unmarked = |body: &Value| {
+        body.to_string()
+            .replace(r#""cache_control":{"type":"ephemeral"},"#, "")
+            .replace(r#","cache_control":{"type":"ephemeral"}"#, "")
+    };
     let longer = unmarked(&turn(3)["messages"]);
     let shorter = unmarked(&body["messages"]);
     assert!(longer.starts_with(shorter.trim_end_matches(']')));
@@ -303,10 +315,12 @@ fn a_freeform_tool_takes_its_text_and_grammar_to_a_messages_vendor() {
 
 #[test]
 fn pictures_in_tool_results_cross_both_ways() {
-    let body = claude(&json!([{ "role": "user", "content": [{ "type": "tool_result",
+    let body = claude(
+        &json!([{ "role": "user", "content": [{ "type": "tool_result",
         "tool_use_id": "t", "is_error": true, "content": [
             { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA" } }
-        ] }] }]));
+        ] }] }]),
+    );
     let (responses, _) = sent(Api::Messages, Vendor::ChatGpt, &body);
     assert_eq!(
         responses["input"][0]["output"][0]["image_url"],
@@ -315,9 +329,11 @@ fn pictures_in_tool_results_cross_both_ways() {
     let (messages, _) = sent(Api::Messages, Vendor::Messages, &body);
     assert_eq!(messages["messages"][0]["content"][0]["is_error"], true);
 
-    let body = codex(&json!([{ "type": "function_call_output", "call_id": "t", "output": [
+    let body = codex(
+        &json!([{ "type": "function_call_output", "call_id": "t", "output": [
         { "type": "input_image", "detail": "high", "image_url": "data:image/png;base64,AA" }
-    ] }]));
+    ] }]),
+    );
     let (messages, notes) = sent(Api::Responses, Vendor::Messages, &body);
     assert_eq!(
         messages["messages"][0]["content"][0]["content"][0]["source"]["data"],
@@ -346,8 +362,7 @@ fn structured_output_crosses_both_ways() {
     assert_eq!(body["text"]["format"]["name"], "response");
 
     let mut body = codex(&json!("hi"));
-    body["text"] =
-        json!({ "format": { "type": "json_schema", "name": "n", "schema": schema, "strict": true } });
+    body["text"] = json!({ "format": { "type": "json_schema", "name": "n", "schema": schema, "strict": true } });
     let (body, _) = sent(Api::Responses, Vendor::Messages, &body);
     assert_eq!(body["output_config"]["format"]["schema"], schema);
 }

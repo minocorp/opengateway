@@ -423,6 +423,7 @@ impl Relay {
         let mut was_silent = false;
         let mut left: Option<Left> = None;
         let mut same_again = None;
+        let mut is_waiting = false;
         let mut stopping = self.stopping.clone();
         loop {
             let id = if let Some(id) = same_again.take() {
@@ -430,8 +431,14 @@ impl Relay {
             } else {
                 let changed = self.book.changed.notified();
                 match self.choose(ask, &cannot_read, patience, true) {
-                    Choice::Send { account, .. } => account,
+                    Choice::Send { account, .. } => {
+                        if std::mem::take(&mut is_waiting) {
+                            self.book.asks(&ask.asked(), Doing::Asking);
+                        }
+                        account
+                    }
                     Choice::Wait(until) => {
+                        is_waiting = true;
                         self.book.asks(&ask.asked(), Doing::Waiting { until });
                         let pause = u64::try_from(until - crate::now()).unwrap_or(0).max(50);
                         tokio::select! {
@@ -442,7 +449,7 @@ impl Relay {
                         continue;
                     }
                     Choice::Refuse(back) => {
-                        if let Some(words) = last_words {
+                        if let (Some(words), None) = (last_words, back) {
                             return words;
                         }
                         self.book.stopped(&ask.asked(), back);

@@ -153,10 +153,7 @@ impl Decoder {
             Self::Responses(decoder) => decoder.push(frame),
         }?;
         for event in &mut events {
-            if let Event::Start {
-                model: spoke,
-                ..
-            } = event
+            if let Event::Start { model: spoke, .. } = event
                 && spoke.is_empty()
             {
                 model.clone_into(spoke);
