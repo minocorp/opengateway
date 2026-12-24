@@ -8,6 +8,7 @@ use super::super::*;
 use super::account;
 
 #[derive(Clone, Copy)]
+#[expect(clippy::struct_excessive_bools, reason = "independent troubles")]
 struct Scale {
     length: i64,
     window5h: i64,
@@ -23,6 +24,7 @@ struct Scale {
     hangs: bool,
     // The paid keys run out of money now and then. Only at real scale do the waits of the rules fit.
     broke_keys: bool,
+    paid_keys: bool,
 }
 
 const LAB: Scale = Scale {
@@ -38,6 +40,7 @@ const LAB: Scale = Scale {
     plain: false,
     hangs: false,
     broke_keys: false,
+    paid_keys: true,
 };
 
 // Real windows: six agents that each ask every 20 to 100 seconds, day and night, for a week.
@@ -54,6 +57,7 @@ const REAL: Scale = Scale {
     plain: false,
     hangs: false,
     broke_keys: false,
+    paid_keys: true,
 };
 
 struct Dice(u64);
@@ -234,6 +238,9 @@ fn week(seed: u64, scale: Scale, rules: &Rules) -> Score {
         broke_until: [0; 2],
     };
     let mut accounts = accounts();
+    if !scale.paid_keys {
+        accounts.truncate(4);
+    }
     let mut outs = Vec::new();
     let mut score = Score::default();
     let mut agents: Vec<Agent> = (0..6)
@@ -423,6 +430,7 @@ fn week(seed: u64, scale: Scale, rules: &Rules) -> Score {
             agent.left = 0;
             if may
                 .iter()
+                .filter(|a| **a < accounts.len())
                 .any(|a| last_bad.get(*a).is_some_and(|bad| *bad < start))
             {
                 score.wrong += 1;
@@ -621,6 +629,16 @@ fn week_compared() {
                 plain: true,
                 hangs: true,
                 broke_keys: true,
+                ..REAL
+            },
+            20,
+        ),
+        (
+            "real, with hangs, no paid keys",
+            Scale {
+                plain: true,
+                hangs: true,
+                paid_keys: false,
                 ..REAL
             },
             20,

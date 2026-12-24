@@ -36,11 +36,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let logins = credentials.logins();
     let count = logins.len();
     let (lasting, outs) = store::Lasting::open(&dir, &logins, serve::now());
-    let sealing = match std::env::var("ENGINE_SEALED").as_deref() {
-        Ok("mark") => serve::Sealing::Mark,
-        Ok("neither") => serve::Sealing::Neither,
-        _ => serve::Sealing::Position,
-    };
     let (drain, draining) = watch::channel(false);
     let app = Arc::new(serve::App {
         conversations: store::Conversations::open(&dir, serve::now())?,
@@ -57,7 +52,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         outs: Mutex::new(outs),
         lasting,
-        sealing,
         usage: Mutex::new(vec![vendor::Usage::default(); count]),
         stand_ins: Mutex::new(HashMap::new()),
         renewals: (0..count).map(|_| Arc::default()).collect(),

@@ -27,13 +27,6 @@ const RENEW_BEFORE: i64 = 300_000;
 const HELD_SILENT: Duration = Duration::from_secs(50);
 const HELD_WITHOUT_STREAM: i64 = 90_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sealing {
-    Position,
-    Mark,
-    Neither,
-}
-
 #[derive(Debug)]
 pub(crate) struct Silence {
     pub(crate) anthropic: Duration,
@@ -52,7 +45,6 @@ pub(crate) struct App {
     pub(crate) usage: Mutex<Vec<vendor::Usage>>,
     pub(crate) stand_ins: Mutex<HashMap<usize, String>>,
     pub(crate) lasting: Lasting,
-    pub(crate) sealing: Sealing,
     pub(crate) renewals: Vec<Arc<tokio::sync::Mutex<()>>>,
     pub(crate) changed: Notify,
     pub(crate) draining: watch::Receiver<bool>,
@@ -417,11 +409,7 @@ async fn attempt(app: &Arc<App>, ask: &Ask, sent: Sent<'_>) -> Attempt {
                     &id,
                     Conversation {
                         account: name,
-                        sealed_from: match app.sealing {
-                            Sealing::Position => sealed_from,
-                            Sealing::Mark if sealed_from > 0 => usize::MAX,
-                            Sealing::Mark | Sealing::Neither => 0,
-                        },
+                        sealed_from,
                         used: now(),
                         refused: false,
                     },
@@ -659,13 +647,10 @@ async fn answer(app: &Arc<App>, ask: Ask) -> Response<Body> {
             && conversation
                 .as_ref()
                 .is_some_and(|c| c.account != login.name);
-        let kept = conversation.as_ref().map_or(0, |c| match app.sealing {
-            Sealing::Position if c.account == login.name && c.sealed_from <= history => {
-                c.sealed_from
-            }
-            Sealing::Mark if c.sealed_from > 0 => history,
-            Sealing::Position | Sealing::Mark | Sealing::Neither => 0,
-        });
+        let kept = conversation
+            .as_ref()
+            .filter(|c| c.account == login.name && c.sealed_from <= history)
+            .map_or(0, |c| c.sealed_from);
         let sealed_from = if unsealed.contains(&index) || moved {
             history
         } else {
@@ -699,23 +684,6 @@ async fn answer(app: &Arc<App>, ask: Ask) -> Response<Body> {
             ask.model.clone()
         } else {
             app.stand_in(index, &login).await.unwrap_or_default()
-        };
-        // Which sealed part a vendor dislikes it does not always say, so without the position
-        // every refusal of the client's own bytes is tried once more without any of them.
-        let verdict = match verdict {
-            Verdict::Invalid
-                if !translated
-                    && app.sealing != Sealing::Position
-                    && !unsealed.contains(&index)
-                    && unseal::without_sealed(ask.api, &ask.body, history).is_some() =>
-            {
-                Verdict::Sealed
-            }
-            verdict @ (Verdict::Out(_)
-            | Verdict::SignInRefused
-            | Verdict::Sealed
-            | Verdict::TooLong
-            | Verdict::Invalid) => verdict,
         };
         match verdict {
             Verdict::Out(trouble) => app.record(index, &model, trouble, sent_at),
