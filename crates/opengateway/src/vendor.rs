@@ -383,7 +383,10 @@ pub(crate) fn stream_refusal(kind: Kind, data: &Value, now: i64) -> Verdict {
     if is_about_money(code, message) {
         return Verdict::Out(Trouble::NoMoney);
     }
-    let wrapped = serde_json::json!({ "error": error });
+    let wrapped = serde_json::json!({
+        "error": { "type": code, "code": code, "message": message },
+        "metadata": data.get("metadata"),
+    });
     let trouble = if kind.is_other() {
         others::trouble(429, &HeaderMap::new(), &wrapped, now)
     } else {
