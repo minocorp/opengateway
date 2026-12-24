@@ -1,653 +1,280 @@
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::types::{
-    CallOutputItem, ContentPart, CustomCallItem, CustomTool, Extra, FunctionCallItem, FunctionTool,
-    MessageItem, OutputItem, OutputPart, ReasoningConfig, ReasoningItem, ReasoningTextPart,
-    Request, ResponseBody, SummaryPart, TextConfig, TypeHead, WireError, WireUsage,
-};
-use crate::codec::{DecodeError, DecodeResult, Decoded as DecodedRequest, Note};
-use crate::envelope;
-use crate::error::{ErrorBody, ErrorKind};
+use super::types::{Answer, AnswerItem, Error};
+use crate::error::{DecodeError, ErrorBody, ErrorKind};
+use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
-    Effort, Item, Media, Origin, Part, Reasoning, Request as IrRequest, Response, Role, Speed,
-    StopReason, StructuredOutput, Tool, ToolCall, ToolChoice, ToolKind, ToolResult, Usage,
+    Decoded, Format, Input, Item, Media, Output, Part, Response, StopReason, Tool, ToolCall,
+    ToolChoice, ToolResult, call_id,
 };
-use crate::raw::RawJson;
-use crate::reject::Rejection;
 
-const SEALED_PREFIX: &str = "gw1:";
-const TRANSPORT_FIELDS: &[&str] = &[
-    "store",
-    "stream_options",
-    "client_metadata",
-    "metadata",
-    "safety_identifier",
-    "prompt_cache_retention",
-];
-const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
-
-enum Decoded {
-    Developer(Vec<Part>),
-    Item(Item),
-}
-
-pub fn decode_request(body: &[u8]) -> Result<IrRequest, Rejection> {
-    decode_request_with_notes(body).map(|decoded| decoded.request)
-}
-
-pub fn decode_request_with_notes(body: &[u8]) -> DecodeResult {
-    let wire: Request = serde_json::from_slice(body).map_err(|error| invalid(&error))?;
-    reject_extra(&wire.extra, TRANSPORT_FIELDS, "")?;
-    let mut notes = Vec::new();
-    note_extra(&wire.extra, &mut notes);
-    if wire.previous_response_id.is_some() {
-        return Err(Rejection::unsupported("previous_response_id"));
-    }
-    check_include(wire.include.as_deref())?;
-    let (effort, reasoning_summary) = decode_reasoning_config(wire.reasoning)?;
-    let tools = wire
-        .tools
-        .unwrap_or_default()
-        .iter()
-        .map(|raw| decode_tool(raw))
-        .collect::<Result<Vec<_>, _>>()?;
-    let tool_choice = wire
-        .tool_choice
-        .as_ref()
-        .map(decode_tool_choice)
-        .transpose()?;
-    let (system, items) = decode_input(&wire.input, wire.instructions)?;
-    let structured_output = decode_text_config(wire.text, &mut notes)?;
-    notes.sort_unstable();
-    notes.dedup();
-    Ok(DecodedRequest {
-        request: IrRequest {
-            model: wire.model,
-            system,
-            items,
-            tools,
-            tool_choice,
-            parallel_tool_calls: wire.parallel_tool_calls,
-            max_output_tokens: wire.max_output_tokens,
-            temperature: wire.temperature,
-            top_p: wire.top_p,
-            stop: Vec::new(),
-            effort,
-            thinking: None,
-            reasoning_summary,
-            speed: decode_speed(wire.service_tier.as_deref())?,
-            structured_output,
-            stream: wire.stream.unwrap_or(false),
-            cache_key: wire.prompt_cache_key,
-            user: wire.user,
-        },
-        notes,
-    })
-}
-
-fn note_extra(extra: &Extra, notes: &mut Vec<Note>) {
-    if extra.get("metadata").is_some_and(|value| !value.is_null()) {
-        notes.push(Note::MetadataDropped);
-    }
-    if extra
-        .get("safety_identifier")
-        .is_some_and(|value| !value.is_null())
-    {
-        notes.push(Note::SafetyIdentifierDropped);
-    }
-    if extra
-        .get("prompt_cache_retention")
-        .is_some_and(|value| !value.is_null())
-    {
-        notes.push(Note::CacheRetentionDropped);
-    }
-}
-
-pub fn decode_response(body: &[u8]) -> Result<Response, DecodeError> {
-    let wire: ResponseBody = serde_json::from_slice(body)?;
-    match wire.status.as_deref() {
-        None | Some("completed" | "incomplete") => {}
-        Some("failed") => {
-            let error = wire.error.as_ref();
-            return Err(DecodeError::Event(format!(
-                "response failed: {}",
-                error
-                    .and_then(|e| e.message.as_deref())
-                    .unwrap_or("no message")
-            )));
+pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
+    let mut out = Decoded::default();
+    let mut top = Fields::new(body, "")?;
+    top.ignore(&[
+        "store",
+        "include",
+        "metadata",
+        "client_metadata",
+        "stream_options",
+    ]);
+    // These name content the server holds, which no other account can read.
+    // https://platform.openai.com/docs/api-reference/responses/create
+    for key in ["previous_response_id", "conversation", "prompt"] {
+        if top.take::<&RawValue>(key)?.is_some() {
+            return Err(unsupported(format!("`{key}`")));
         }
-        Some(other) => return Err(DecodeError::Event(format!("response status {other}"))),
     }
-    let incomplete = wire.status.as_deref() == Some("incomplete");
-    let reason = wire
-        .incomplete_details
-        .as_ref()
-        .and_then(|details| details.reason.as_deref());
-    let (output, refused, tool_called) = output_items(wire.output);
-    let stop = if incomplete {
-        incomplete_stop(reason)?
-    } else {
-        completed_stop(refused, tool_called)
-    };
-    Ok(Response {
-        id: wire.id,
-        model: wire.model,
-        output,
-        stop,
-        usage: wire.usage.as_ref().map_or_default(usage),
-    })
-}
-
-pub(super) fn usage(wire: &WireUsage) -> Usage {
-    let details = wire.input_tokens_details.as_ref();
-    let cached = details.map_or(0, |d| d.cached_tokens);
-    let written = details.and_then(|d| d.cache_write_tokens).unwrap_or(0);
-    Usage {
-        input_uncached: wire
-            .input_tokens
-            .saturating_sub(cached)
-            .saturating_sub(written),
-        cache_read: cached,
-        cache_write: written,
-        output: wire.output_tokens,
-        reasoning: wire
-            .output_tokens_details
-            .as_ref()
-            .and_then(|d| d.reasoning_tokens),
+    out.request.model = top.need("model")?;
+    out.request.max_output_tokens = top.take("max_output_tokens")?;
+    out.request.temperature = top.take("temperature")?;
+    out.request.top_p = top.take("top_p")?;
+    out.request.stream = top.take("stream")?.unwrap_or(false);
+    out.request.parallel_tool_calls = top.take("parallel_tool_calls")?;
+    out.request.cache_key = top.take("prompt_cache_key")?;
+    out.request
+        .system
+        .extend(top.take::<String>("instructions")?);
+    for raw in top.take::<Vec<&RawValue>>("tools")?.unwrap_or_default() {
+        tool(raw, None, &mut out)?;
     }
-}
-
-pub(super) fn completed_stop(refused: bool, tool_called: bool) -> StopReason {
-    if refused {
-        StopReason::Refusal
-    } else if tool_called {
-        StopReason::ToolUse
-    } else {
-        StopReason::EndTurn
+    if let Some(raw) = top.take::<&RawValue>("tool_choice")? {
+        tool_choice(raw, &mut out);
     }
-}
-
-pub(super) fn incomplete_stop(reason: Option<&str>) -> Result<StopReason, DecodeError> {
-    match reason {
-        Some("max_output_tokens") => Ok(StopReason::MaxTokens),
-        Some("content_filter") => Ok(StopReason::ContentFilter),
-        Some(other) => Err(DecodeError::Event(format!("incomplete reason {other}"))),
-        None => Err(DecodeError::Event("incomplete without reason".to_owned())),
+    if let Some(raw) = top.take::<&RawValue>("reasoning")? {
+        let mut reasoning = Fields::new(raw.get(), "reasoning.")?;
+        reasoning.ignore(&["summary", "generate_summary", "context"]);
+        out.request.effort = reasoning.take("effort")?;
+        reasoning.finish(&mut out.dropped);
     }
-}
-
-pub(super) fn error_body(code: Option<&str>, message: Option<&str>) -> ErrorBody {
-    let (status, kind) = match code {
-        Some("rate_limit_exceeded") => (429, ErrorKind::RateLimit),
-        Some("usage_limit_reached" | "insufficient_quota") => (429, ErrorKind::UsageLimit),
-        Some("server_is_overloaded" | "slow_down") => (503, ErrorKind::Overloaded),
-        Some("invalid_api_key") => (401, ErrorKind::Authentication),
-        Some(
-            "context_length_exceeded"
-            | "invalid_prompt"
-            | "invalid_request"
-            | "invalid_request_error",
-        ) => (400, ErrorKind::InvalidRequest),
-        Some(_) | None => (500, ErrorKind::Server),
-    };
-    ErrorBody::new(status, kind, message.unwrap_or("upstream error"))
-}
-
-pub(super) fn wire_error_body(error: Option<&WireError>) -> ErrorBody {
-    error_body(
-        error.and_then(|e| e.code.as_deref()),
-        error.and_then(|e| e.message.as_deref()),
-    )
-}
-
-pub(super) fn reasoning_origin(id: &str, encrypted: Option<String>) -> Origin {
-    Origin::OpenAi {
-        id: Some(id.to_owned()).filter(|id| !id.is_empty()),
-        encrypted,
+    if let Some(raw) = top.take::<&RawValue>("text")? {
+        text_config(raw, &mut out)?;
     }
+    match Content::of(top.need("input")?)? {
+        Content::Text(text) => out.request.items.push(Item::User(vec![Part::Text(text)])),
+        Content::List(raws) => {
+            for raw in raws {
+                item(raw, &mut out)?;
+            }
+        }
+    }
+    top.finish(&mut out.dropped);
+    out.request.lift_leading_system();
+    Ok(out)
 }
 
-pub(super) fn join_summary(parts: &[SummaryPart]) -> String {
-    parts
-        .iter()
-        .map(|SummaryPart::SummaryText { text }| text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+fn unsupported(what: impl Into<String>) -> DecodeError {
+    DecodeError::Unsupported(what.into())
 }
 
-pub(super) fn join_reasoning_text(parts: &[ReasoningTextPart]) -> String {
-    parts
-        .iter()
-        .map(|ReasoningTextPart::ReasoningText { text }| text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-fn output_items(output: Vec<OutputItem>) -> (Vec<Item>, bool, bool) {
-    let mut items = Vec::new();
-    let mut refused = false;
-    let mut tool_called = false;
-    for item in output {
-        match item {
-            OutputItem::Message { content, .. } => {
-                let mut parts = Vec::new();
-                for part in content {
-                    match part {
-                        OutputPart::OutputText { text, .. } => parts.push(Part::Text(text)),
-                        OutputPart::Refusal { refusal } => {
-                            refused = true;
-                            parts.push(Part::Text(refusal));
-                        }
-                    }
-                }
-                items.push(Item::Message {
-                    role: Role::Assistant,
-                    parts,
+fn text_config(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut text = Fields::new(raw.get(), "text.")?;
+    if let Some(raw) = text.take::<&RawValue>("format")? {
+        let mut format = Fields::new(raw.get(), "text.format.")?;
+        match format.kind()?.as_str() {
+            "text" => {}
+            "json_schema" => {
+                format.ignore(&["description"]);
+                out.request.format = Some(Format {
+                    name: format.take("name")?,
+                    schema: format.need("schema")?,
+                    strict: format.take("strict")?,
                 });
             }
-            OutputItem::Reasoning {
-                id,
-                summary,
-                content,
-                encrypted_content,
-                ..
-            } => {
-                let text = content.as_deref().map_or_default(join_reasoning_text);
-                items.push(Item::Reasoning(Reasoning {
-                    text,
-                    summary: summary
-                        .into_iter()
-                        .map(|SummaryPart::SummaryText { text }| text)
-                        .collect(),
-                    origin: reasoning_origin(&id, encrypted_content),
-                }));
+            other => return Err(unsupported(format!("output format `{other}`"))),
+        }
+        format.finish(&mut out.dropped);
+    }
+    text.finish(&mut out.dropped);
+    Ok(())
+}
+
+fn tool(raw: &RawValue, space: Option<&str>, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut tool = Fields::new(raw.get(), "tools.")?;
+    let input = match tool.kind()?.as_str() {
+        "function" => Input::Json {
+            schema: tool.take("parameters")?,
+            strict: tool.take("strict")?.unwrap_or(false),
+        },
+        "custom" => Input::Text {
+            format: tool.take("format")?,
+        },
+        "namespace" if space.is_none() => {
+            let name: String = tool.need("name")?;
+            for raw in tool.need::<Vec<&RawValue>>("tools")? {
+                self::tool(raw, Some(&name), out)?;
             }
-            OutputItem::FunctionCall {
-                call_id,
+            tool.ignore(&["description"]);
+            tool.finish(&mut out.dropped);
+            return Ok(());
+        }
+        // These run at OpenAI.
+        // https://platform.openai.com/docs/guides/tools
+        kind @ ("web_search" | "web_search_preview" | "file_search" | "code_interpreter"
+        | "image_generation" | "mcp") => {
+            out.dropped.insert(format!("tools.{kind}"));
+            return Ok(());
+        }
+        other => return Err(unsupported(format!("tool type `{other}`"))),
+    };
+    let mut name: String = tool.need("name")?;
+    if let Some(space) = space {
+        name = join(space, &name, out);
+    }
+    let description = tool.take("description")?;
+    tool.finish(&mut out.dropped);
+    out.request.declare(Tool {
+        name,
+        description,
+        input,
+    });
+    Ok(())
+}
+
+fn join(space: &str, name: &str, out: &mut Decoded) -> String {
+    // Codex's default namespace; its tools are known by their bare names.
+    // https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/spec.rs
+    let joined = if space == "functions" {
+        name.to_owned()
+    } else {
+        format!("{space}__{name}")
+    };
+    out.namespaces
+        .insert(joined.clone(), (space.to_owned(), name.to_owned()));
+    joined
+}
+
+fn tool_choice(raw: &RawValue, out: &mut Decoded) {
+    #[derive(Deserialize)]
+    struct Named {
+        name: String,
+    }
+    out.request.tool_choice = match raw.get() {
+        r#""auto""# => Some(ToolChoice::Auto),
+        r#""none""# => Some(ToolChoice::None),
+        r#""required""# => Some(ToolChoice::Required),
+        other => serde_json::from_str::<Named>(other)
+            .ok()
+            .map(|choice| ToolChoice::Named(choice.name)),
+    };
+    if out.request.tool_choice.is_none() {
+        out.dropped.insert("tool_choice".to_owned());
+    }
+}
+
+fn item(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut item = Fields::new(raw.get(), "input.")?;
+    item.ignore(&["id", "status"]);
+    let kind = item.kind()?;
+    match kind.as_str() {
+        "" | "message" => message(&mut item, out)?,
+        "reasoning" => {
+            out.reasoning = true;
+            return Ok(());
+        }
+        "function_call" | "custom_tool_call" => {
+            let custom = kind == "custom_tool_call";
+            let id = item.need("call_id")?;
+            let mut name: String = item.need("name")?;
+            if let Some(space) = item.take::<String>("namespace")? {
+                name = join(&space, &name, out);
+            }
+            let arguments = item.need(if custom { "input" } else { "arguments" })?;
+            out.request.items.push(Item::ToolCall(ToolCall {
+                id,
                 name,
                 arguments,
-                ..
-            } => {
-                tool_called = true;
-                items.push(Item::ToolCall(ToolCall {
-                    id: call_id,
-                    name,
-                    kind: ToolKind::Function,
-                    arguments,
-                }));
-            }
-            OutputItem::CustomToolCall {
-                call_id,
-                name,
-                input,
-                ..
-            } => {
-                tool_called = true;
-                items.push(Item::ToolCall(ToolCall {
-                    id: call_id,
-                    name,
-                    kind: ToolKind::Custom,
-                    arguments: input,
-                }));
-            }
+                custom,
+            }));
         }
-    }
-    (items, refused, tool_called)
-}
-
-fn invalid(error: &serde_json::Error) -> Rejection {
-    Rejection::unsupported(format!("invalid request: {error}"))
-}
-
-fn parse<T: DeserializeOwned>(text: &str) -> Result<T, Rejection> {
-    serde_json::from_str(text).map_err(|error| invalid(&error))
-}
-
-fn reject_extra(extra: &Extra, ignored: &[&str], context: &str) -> Result<(), Rejection> {
-    match extra.keys().find(|key| !ignored.contains(&key.as_str())) {
-        Some(key) => Err(Rejection::unsupported(format!("{context}{key}"))),
-        None => Ok(()),
-    }
-}
-
-fn raw_json(raw: &RawValue) -> Result<RawJson, Rejection> {
-    RawJson::parse(raw.get().to_owned()).map_err(|error| invalid(&error))
-}
-
-fn check_include(include: Option<&[String]>) -> Result<(), Rejection> {
-    match include
-        .unwrap_or_default()
-        .iter()
-        .find(|value| value.as_str() != ENCRYPTED_REASONING)
-    {
-        Some(value) => Err(Rejection::unsupported(format!("include {value}"))),
-        None => Ok(()),
-    }
-}
-
-fn decode_reasoning_config(
-    config: Option<ReasoningConfig>,
-) -> Result<(Option<Effort>, bool), Rejection> {
-    let Some(config) = config else {
-        return Ok((None, false));
-    };
-    reject_extra(&config.extra, &[], "reasoning.")?;
-    let effort = match config.effort.as_deref() {
-        Some(value) => Some(
-            Effort::parse(value)
-                .ok_or_else(|| Rejection::unsupported(format!("reasoning.effort {value}")))?,
-        ),
-        None => None,
-    };
-    let summary = config
-        .summary
-        .as_deref()
-        .is_some_and(|value| value != "none");
-    Ok((effort, summary))
-}
-
-fn decode_speed(tier: Option<&str>) -> Result<Option<Speed>, Rejection> {
-    match tier {
-        None | Some("auto" | "default") => Ok(None),
-        Some("priority" | "fast") => Ok(Some(Speed::Fast)),
-        Some(other) => Err(Rejection::unsupported(format!("service_tier {other}"))),
-    }
-}
-
-fn decode_text_config(
-    text: Option<TextConfig>,
-    notes: &mut Vec<Note>,
-) -> Result<Option<StructuredOutput>, Rejection> {
-    let Some(text) = text else {
-        return Ok(None);
-    };
-    reject_extra(&text.extra, &[], "text.")?;
-    if text.verbosity.is_some() {
-        notes.push(Note::VerbosityDropped);
-    }
-    let Some(format) = text.format else {
-        return Ok(None);
-    };
-    reject_extra(&format.extra, &[], "text.format.")?;
-    match format.kind.as_str() {
-        "text" => Ok(None),
-        "json_schema" => {
-            let schema = format
-                .schema
-                .as_deref()
-                .ok_or_else(|| Rejection::unsupported("text.format.schema"))?;
-            Ok(Some(StructuredOutput {
-                name: format.name,
-                schema: raw_json(schema)?,
-                strict: format.strict,
-            }))
-        }
-        other => Err(Rejection::unsupported(format!("text.format.type {other}"))),
-    }
-}
-
-fn decode_tool(raw: &RawValue) -> Result<Tool, Rejection> {
-    let head: TypeHead = parse(raw.get())?;
-    match head.kind.as_deref() {
-        Some("function") => {
-            let tool: FunctionTool = parse(raw.get())?;
-            reject_extra(&tool.extra, &["type"], "tools.function.")?;
-            let parameters = tool
-                .parameters
-                .as_deref()
-                .ok_or_else(|| Rejection::unsupported("tools.function.parameters"))?;
-            Ok(Tool::Function {
-                name: tool.name,
-                description: tool.description,
-                parameters: raw_json(parameters)?,
-                strict: tool.strict,
-            })
-        }
-        Some("custom") => {
-            let tool: CustomTool = parse(raw.get())?;
-            reject_extra(&tool.extra, &["type"], "tools.custom.")?;
-            Ok(Tool::Custom {
-                name: tool.name,
-                description: tool.description,
-                format: tool.format.as_deref().map(raw_json).transpose()?,
-            })
-        }
-        Some(other) => Ok(Tool::Hosted {
-            kind: other.to_owned(),
-        }),
-        None => Err(Rejection::unsupported("tool without type")),
-    }
-}
-
-fn decode_tool_choice(value: &Value) -> Result<ToolChoice, Rejection> {
-    if let Some(mode) = value.as_str() {
-        return match mode {
-            "auto" => Ok(ToolChoice::Auto),
-            "none" => Ok(ToolChoice::None),
-            "required" => Ok(ToolChoice::Required),
-            other => Err(Rejection::unsupported(format!("tool_choice {other}"))),
-        };
-    }
-    if let Some(object) = value.as_object()
-        && let Some(kind) = object.get("type").and_then(Value::as_str)
-        && matches!(kind, "function" | "custom")
-        && object.len() == 2
-        && let Some(name) = object.get("name").and_then(Value::as_str)
-    {
-        return Ok(ToolChoice::Named(name.to_owned()));
-    }
-    Err(Rejection::unsupported("tool_choice"))
-}
-
-fn decode_input(
-    input: &RawValue,
-    instructions: Option<String>,
-) -> Result<(Vec<Part>, Vec<Item>), Rejection> {
-    let mut system: Vec<Part> = instructions
-        .filter(|text| !text.is_empty())
-        .map(Part::Text)
-        .into_iter()
-        .collect();
-    if input.get().trim_start().starts_with('"') {
-        let text: String = parse(input.get())?;
-        let item = Item::Message {
-            role: Role::User,
-            parts: vec![Part::Text(text)],
-        };
-        return Ok((system, vec![item]));
-    }
-    let raws: Vec<Box<RawValue>> = parse(input.get())?;
-    let mut items = Vec::new();
-    let mut leading = true;
-    for raw in &raws {
-        match decode_item(raw)? {
-            Decoded::Developer(parts) if leading => system.extend(parts),
-            Decoded::Developer(parts) => items.push(Item::System { parts }),
-            Decoded::Item(item) => {
-                leading = false;
-                items.push(item);
-            }
-        }
-    }
-    Ok((system, items))
-}
-
-fn decode_item(raw: &RawValue) -> Result<Decoded, Rejection> {
-    let head: TypeHead = parse(raw.get())?;
-    match head.kind.as_deref().unwrap_or("message") {
-        "message" => {
-            let message: MessageItem = parse(raw.get())?;
-            reject_extra(&message.extra, &["type", "id", "status"], "input.message.")?;
-            let parts = decode_content(&message.content)?;
-            match message.role.as_str() {
-                "user" => Ok(Decoded::Item(Item::Message {
-                    role: Role::User,
-                    parts,
-                })),
-                "assistant" => Ok(Decoded::Item(Item::Message {
-                    role: Role::Assistant,
-                    parts,
-                })),
-                "developer" | "system" => Ok(Decoded::Developer(parts)),
-                other => Err(Rejection::unsupported(format!("message role {other}"))),
-            }
-        }
-        "reasoning" => {
-            let item: ReasoningItem = parse(raw.get())?;
-            reject_extra(&item.extra, &["type", "status"], "input.reasoning.")?;
-            decode_reasoning_item(item).map(Decoded::Item)
-        }
-        "function_call" => {
-            let call: FunctionCallItem = parse(raw.get())?;
-            reject_extra(
-                &call.extra,
-                &["type", "id", "status"],
-                "input.function_call.",
-            )?;
-            Ok(Decoded::Item(Item::ToolCall(ToolCall {
-                id: call.call_id,
-                name: call.name,
-                kind: ToolKind::Function,
-                arguments: call.arguments,
-            })))
-        }
-        "custom_tool_call" => {
-            let call: CustomCallItem = parse(raw.get())?;
-            reject_extra(
-                &call.extra,
-                &["type", "id", "status"],
-                "input.custom_tool_call.",
-            )?;
-            Ok(Decoded::Item(Item::ToolCall(ToolCall {
-                id: call.call_id,
-                name: call.name,
-                kind: ToolKind::Custom,
-                arguments: call.input,
-            })))
-        }
-        "function_call_output" => decode_call_output(raw, ToolKind::Function),
-        "custom_tool_call_output" => decode_call_output(raw, ToolKind::Custom),
-        other => Err(Rejection::unsupported(format!("input item type {other}"))),
-    }
-}
-
-fn decode_call_output(raw: &RawValue, kind: ToolKind) -> Result<Decoded, Rejection> {
-    let output: CallOutputItem = parse(raw.get())?;
-    reject_extra(
-        &output.extra,
-        &["type", "id", "status"],
-        "input.call_output.",
-    )?;
-    Ok(Decoded::Item(Item::ToolResult(ToolResult {
-        call_id: output.call_id,
-        kind,
-        parts: decode_content(&output.output)?,
-        is_error: false,
-    })))
-}
-
-fn decode_reasoning_item(item: ReasoningItem) -> Result<Item, Rejection> {
-    let sealed = item
-        .encrypted_content
-        .as_deref()
-        .filter(|value| value.starts_with(SEALED_PREFIX));
-    let origin = if let Some(value) = sealed {
-        envelope::open(value).ok_or(Rejection::ThinkingSignature)?
-    } else {
-        Origin::OpenAi {
-            id: item.id.filter(|id| !id.is_empty()),
-            encrypted: item.encrypted_content,
-        }
-    };
-    Ok(Item::Reasoning(Reasoning {
-        text: item.content.as_deref().map_or_default(join_reasoning_text),
-        summary: item
-            .summary
-            .into_iter()
-            .map(|SummaryPart::SummaryText { text }| text)
-            .collect(),
-        origin,
-    }))
-}
-
-fn decode_content(raw: &RawValue) -> Result<Vec<Part>, Rejection> {
-    if raw.get().trim_start().starts_with('"') {
-        return Ok(vec![Part::Text(parse(raw.get())?)]);
-    }
-    let parts: Vec<ContentPart> = parse(raw.get())?;
-    parts.into_iter().map(decode_part).collect()
-}
-
-fn decode_part(part: ContentPart) -> Result<Part, Rejection> {
-    match part {
-        ContentPart::InputText { text, extra } => {
-            reject_extra(&extra, &[], "input_text.")?;
-            Ok(Part::Text(text))
-        }
-        ContentPart::OutputText {
-            text,
-            annotations,
-            logprobs,
-            extra,
-        } => {
-            reject_extra(&extra, &[], "output_text.")?;
-            if annotations.is_some_and(|a| !a.is_empty()) {
-                return Err(Rejection::unsupported("output_text.annotations"));
-            }
-            if logprobs.is_some_and(|l| !l.is_empty()) {
-                return Err(Rejection::unsupported("output_text.logprobs"));
-            }
-            Ok(Part::Text(text))
-        }
-        ContentPart::InputImage {
-            image_url,
-            detail,
-            file_id,
-            extra,
-        } => {
-            reject_extra(&extra, &[], "input_image.")?;
-            if file_id.is_some() {
-                return Err(Rejection::unsupported("input_image.file_id"));
-            }
-            if let Some(detail) = detail
-                && detail != "auto"
-            {
-                return Err(Rejection::unsupported(format!(
-                    "input_image.detail {detail}"
-                )));
-            }
-            let url = image_url.ok_or_else(|| Rejection::unsupported("input_image.image_url"))?;
-            Ok(Part::Image(decode_media(&url)?))
-        }
-        ContentPart::InputFile {
-            file_data,
-            file_url,
-            filename,
-            file_id,
-            extra,
-        } => {
-            reject_extra(&extra, &[], "input_file.")?;
-            if file_id.is_some() {
-                return Err(Rejection::unsupported("input_file.file_id"));
-            }
-            let media = match (file_data, file_url) {
-                (Some(data), None) => decode_media(&data)?,
-                (None, Some(url)) => decode_media(&url)?,
-                (Some(_), Some(_)) | (None, None) => {
-                    return Err(Rejection::unsupported("input_file source"));
-                }
+        "function_call_output" | "custom_tool_call_output" => {
+            let result = ToolResult {
+                id: item.need("call_id")?,
+                parts: content(item.need("output")?, &mut out.dropped)?,
+                is_error: false,
+                custom: kind == "custom_tool_call_output",
             };
-            Ok(Part::Document(crate::ir::Document {
-                media,
-                title: filename,
-            }))
+            out.request.items.push(Item::ToolResult(result));
         }
+        "additional_tools" => {
+            item.ignore(&["role"]);
+            for raw in item.need::<Vec<&RawValue>>("tools")? {
+                tool(raw, None, out)?;
+            }
+        }
+        // A search OpenAI ran; its findings are in the answer that follows it.
+        "web_search_call" => {
+            #[derive(Default, Deserialize)]
+            struct Action {
+                query: Option<String>,
+                url: Option<String>,
+            }
+            let action: Action = item.take("action")?.unwrap_or_default();
+            let what = action.query.or(action.url).unwrap_or_default();
+            out.request
+                .items
+                .push(Item::Assistant(format!("(searched the web: {what})")));
+        }
+        other => return Err(unsupported(format!("input item `{other}`"))),
     }
+    item.finish(&mut out.dropped);
+    Ok(())
 }
 
-fn decode_media(url: &str) -> Result<Media, Rejection> {
+fn message(item: &mut Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> {
+    let role: String = item.need("role")?;
+    let parts = content(item.need("content")?, &mut out.dropped)?;
+    if role == "user" {
+        out.request.items.push(Item::User(parts));
+        return Ok(());
+    }
+    let wrap = match role.as_str() {
+        "assistant" => Item::Assistant,
+        "developer" | "system" => Item::System,
+        other => return Err(unsupported(format!("role `{other}`"))),
+    };
+    for part in parts {
+        let Part::Text(text) = part else {
+            return Err(unsupported(format!("media in a {role} message")));
+        };
+        out.request.items.push(wrap(text));
+    }
+    Ok(())
+}
+
+fn content(raw: &RawValue, dropped: &mut Dropped) -> Result<Vec<Part>, DecodeError> {
+    let raws = match Content::of(raw)? {
+        Content::Text(text) => return Ok(vec![Part::Text(text)]),
+        Content::List(raws) => raws,
+    };
+    let mut parts = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let mut part = Fields::new(raw.get(), "content.")?;
+        part.ignore(&["annotations", "logprobs", "detail"]);
+        parts.push(match part.kind()?.as_str() {
+            "input_text" | "output_text" | "text" => Part::Text(part.need("text")?),
+            "refusal" => Part::Text(part.need("refusal")?),
+            "input_image" => Part::Image(media(&part.need::<String>("image_url")?)?),
+            "input_file" => {
+                let url: Option<String> = match part.take("file_data")? {
+                    Some(data) => Some(data),
+                    None => part.take("file_url")?,
+                };
+                let url = url.ok_or_else(|| unsupported("a file held by the vendor"))?;
+                Part::Document {
+                    media: media(&url)?,
+                    title: part.take("filename")?,
+                }
+            }
+            other => return Err(unsupported(format!("content part `{other}`"))),
+        });
+        part.finish(dropped);
+    }
+    Ok(parts)
+}
+
+fn media(url: &str) -> Result<Media, DecodeError> {
     if let Some(rest) = url.strip_prefix("data:")
         && let Some((media_type, data)) = rest.split_once(";base64,")
     {
@@ -659,5 +286,87 @@ fn decode_media(url: &str) -> Result<Media, Rejection> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return Ok(Media::Url(url.to_owned()));
     }
-    Err(Rejection::unsupported("media url scheme"))
+    Err(unsupported("a media url that is neither data nor http"))
+}
+
+pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
+    let answer: Answer = serde_json::from_slice(body)?;
+    if answer.status.as_deref() == Some("failed") {
+        return Err(unsupported("a failed answer"));
+    }
+    let mut output = Vec::new();
+    let mut refused = false;
+    let mut called = false;
+    for item in answer.output {
+        match item.kind.as_str() {
+            "message" => {
+                for part in item.content.unwrap_or_default() {
+                    refused |= part.refusal.is_some();
+                    output.extend(part.text.or(part.refusal).map(Output::Text));
+                }
+            }
+            "function_call" | "custom_tool_call" => {
+                called = true;
+                output.push(Output::ToolCall(tool_call(item)));
+            }
+            "reasoning" => {}
+            other => return Err(unsupported(format!("answer item `{other}`"))),
+        }
+    }
+    let incomplete = (answer.status.as_deref() == Some("incomplete")).then(|| {
+        answer
+            .incomplete_details
+            .and_then(|details| details.reason)
+            .unwrap_or_default()
+    });
+    Ok(Response {
+        id: answer.id,
+        model: answer.model,
+        output,
+        stop: stop(incomplete, refused, called),
+        usage: answer.usage.map_or_default(Into::into),
+    })
+}
+
+pub(super) fn tool_call(item: AnswerItem) -> ToolCall {
+    let custom = item.kind == "custom_tool_call";
+    ToolCall {
+        id: call_id(item.call_id),
+        name: item.name,
+        arguments: if custom { item.input } else { item.arguments },
+        custom,
+    }
+}
+
+// `incomplete` holds the reason when the answer is one.
+pub(super) fn stop(incomplete: Option<String>, refused: bool, called: bool) -> StopReason {
+    match incomplete {
+        Some(reason) if reason == "content_filter" => StopReason::ContentFilter,
+        Some(_) => StopReason::MaxTokens,
+        None if refused => StopReason::Refusal,
+        None if called => StopReason::ToolUse,
+        None => StopReason::EndTurn,
+    }
+}
+
+pub(super) fn error_body(error: Option<Error>) -> ErrorBody {
+    let (code, message) = error.map_or((None, None), |error| (error.code, error.message));
+    let message = message.unwrap_or_else(|| "upstream error".to_owned());
+    let (status, kind) = match code.as_deref() {
+        Some("rate_limit_exceeded") => (429, ErrorKind::RateLimit),
+        Some("usage_limit_reached" | "insufficient_quota") => (429, ErrorKind::UsageLimit),
+        Some("server_is_overloaded" | "slow_down") => (503, ErrorKind::Overloaded),
+        // Claude Code compacts the conversation when the message opens with these words.
+        // https://platform.claude.com/docs/en/api/errors
+        Some("context_length_exceeded") => {
+            return ErrorBody::new(
+                400,
+                ErrorKind::InvalidRequest,
+                format!("prompt is too long: {message}"),
+            );
+        }
+        Some("invalid_prompt" | "invalid_request_error") => (400, ErrorKind::InvalidRequest),
+        Some(_) | None => (500, ErrorKind::Server),
+    };
+    ErrorBody::new(status, kind, message)
 }

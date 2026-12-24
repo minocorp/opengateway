@@ -1,9 +1,21 @@
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use crate::api::Api;
-use crate::reject::Rejection;
-use crate::sse;
+use crate::{Api, sse};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DecodeError {
+    #[error("invalid json: {0}")]
+    Json(String),
+    #[error("cannot translate {0}")]
+    Unsupported(String),
+}
+
+impl From<serde_json::Error> for DecodeError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error.to_string())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorBody {
@@ -35,27 +47,43 @@ impl ErrorBody {
         }
     }
 
-    pub fn rejected(rejection: &Rejection, client: Api) -> Self {
-        Self::new(400, ErrorKind::InvalidRequest, rejection.message(client))
+    pub(crate) fn broke_off() -> Self {
+        Self::new(502, ErrorKind::Server, "the answer broke off upstream")
     }
 
     pub fn json(&self, api: Api) -> Bytes {
         Bytes::from(self.value(api).to_string())
     }
 
+    // The end of a stream that has already begun.
     pub fn sse(&self, api: Api) -> Bytes {
         match api {
             Api::Messages => sse::frame(Some("error"), &self.value(api).to_string()),
             Api::Responses => {
                 let event = json!({
-                    "type": "error",
-                    "code": self.openai_code(),
-                    "message": self.message,
+                    "type": "response.failed",
+                    "response": {
+                        "id": "resp_gateway",
+                        "object": "response",
+                        "status": "failed",
+                        "error": self.stream_error(),
+                    },
                 });
-                sse::frame(Some("error"), &event.to_string())
+                sse::frame(Some("response.failed"), &event.to_string())
             }
-            Api::Chat => sse::frame(None, &self.value(api).to_string()),
         }
+    }
+
+    // Codex loses the message of a flat `error` event, and retries a failed response unless its
+    // code names a request that can never work.
+    // https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs
+    pub(crate) fn stream_error(&self) -> Value {
+        let code = if self.kind == ErrorKind::InvalidRequest {
+            "invalid_prompt"
+        } else {
+            "server_error"
+        };
+        json!({ "code": code, "message": self.message })
     }
 
     fn value(&self, api: Api) -> Value {
@@ -64,12 +92,9 @@ impl ErrorBody {
                 "type": "error",
                 "error": { "type": self.anthropic_type(), "message": self.message },
             }),
-            Api::Responses | Api::Chat => {
-                let mut error = json!({
-                    "message": self.message,
-                    "type": self.openai_type(),
-                    "code": self.openai_code(),
-                });
+            Api::Responses => {
+                let (kind, code) = self.openai_type_and_code();
+                let mut error = json!({ "message": self.message, "type": kind, "code": code });
                 if let (Some(resets_at), Some(map)) = (self.resets_at, error.as_object_mut()) {
                     map.insert("resets_at".to_owned(), json!(resets_at));
                 }
@@ -90,57 +115,16 @@ impl ErrorBody {
         }
     }
 
-    fn openai_type(&self) -> &'static str {
+    fn openai_type_and_code(&self) -> (&'static str, &'static str) {
         match self.kind {
-            ErrorKind::InvalidRequest | ErrorKind::NotFound => "invalid_request_error",
-            ErrorKind::Authentication => "authentication_error",
-            ErrorKind::Permission => "permission_error",
-            ErrorKind::RateLimit => "rate_limit_error",
-            ErrorKind::UsageLimit => "usage_limit_reached",
-            ErrorKind::Overloaded | ErrorKind::Server => "server_error",
+            ErrorKind::InvalidRequest => ("invalid_request_error", "invalid_request"),
+            ErrorKind::Authentication => ("authentication_error", "invalid_api_key"),
+            ErrorKind::Permission => ("permission_error", "permission_denied"),
+            ErrorKind::NotFound => ("invalid_request_error", "model_not_found"),
+            ErrorKind::RateLimit => ("rate_limit_error", "rate_limit_exceeded"),
+            ErrorKind::UsageLimit => ("usage_limit_reached", "usage_limit_reached"),
+            ErrorKind::Overloaded => ("server_error", "server_is_overloaded"),
+            ErrorKind::Server => ("server_error", "server_error"),
         }
-    }
-
-    fn openai_code(&self) -> &'static str {
-        match self.kind {
-            ErrorKind::InvalidRequest => "invalid_request",
-            ErrorKind::Authentication => "invalid_api_key",
-            ErrorKind::Permission => "permission_denied",
-            ErrorKind::NotFound => "model_not_found",
-            ErrorKind::RateLimit => "rate_limit_exceeded",
-            ErrorKind::UsageLimit => "usage_limit_reached",
-            ErrorKind::Overloaded => "server_is_overloaded",
-            ErrorKind::Server => "server_error",
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn messages_error_has_anthropic_shape() {
-        let body = ErrorBody::new(429, ErrorKind::UsageLimit, "limit");
-        let value: Value = serde_json::from_slice(&body.json(Api::Messages)).unwrap();
-        assert_eq!(value["type"], "error");
-        assert_eq!(value["error"]["type"], "rate_limit_error");
-    }
-
-    #[test]
-    fn responses_usage_limit_carries_resets_at() {
-        let body = ErrorBody {
-            resets_at: Some(1_700_000_000),
-            ..ErrorBody::new(429, ErrorKind::UsageLimit, "limit")
-        };
-        let value: Value = serde_json::from_slice(&body.json(Api::Responses)).unwrap();
-        assert_eq!(value["error"]["type"], "usage_limit_reached");
-        assert_eq!(value["error"]["resets_at"], 1_700_000_000);
-    }
-
-    #[test]
-    fn rejection_message_is_the_bare_class_token_for_messages() {
-        let body = ErrorBody::rejected(&Rejection::Effort, Api::Messages);
-        assert_eq!(body.message, "capability_rejected: effort_unsupported");
     }
 }

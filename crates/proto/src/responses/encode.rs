@@ -1,510 +1,307 @@
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use super::types::{
-    IncompleteDetails, InputItem, InputPart, InputTokensDetails, OutputItem, OutputPart,
-    OutputTokensDetails, ReasoningOut, ReasoningTextPart, RequestBody, ResponseObject, SummaryPart,
-    TextFormatOut, TextOut, ToolOut, WireError, WireUsage,
-};
-use crate::codec::{EncodeOptions, EncodeResult, Encoded, Note};
-use crate::envelope;
-use crate::features::ThinkingKind;
-use crate::ir::{
-    Effort, Item, Media, Origin, Part, Reasoning, Request, Response, Role, Speed, StopReason,
-    Thinking, Tool, ToolCall, ToolChoice, ToolKind, ToolResult, Usage,
-};
-use crate::reject::Rejection;
+use super::types::{Format, Item, Part, Reasoning, Request, Text, Tool};
+use crate::fields::Dropped;
+use crate::ir::{self, Input, Media, Output, Response, StopReason, ToolCall, Usage};
+use crate::translate::{Back, Note, Vendor};
 
-pub(super) enum State {
-    InProgress,
-    Completed,
-    Incomplete(&'static str),
-    Failed(WireError),
-}
-
-pub(super) fn state_of(stop: StopReason) -> State {
-    match stop {
-        StopReason::EndTurn
-        | StopReason::ToolUse
-        | StopReason::StopSequence
-        | StopReason::Refusal => State::Completed,
-        StopReason::MaxTokens => State::Incomplete("max_output_tokens"),
-        StopReason::ContentFilter => State::Incomplete("content_filter"),
-        StopReason::ContextWindow => State::Failed(WireError {
-            code: Some("context_length_exceeded".to_owned()),
-            message: Some("the context window was exceeded".to_owned()),
-        }),
-    }
-}
-
-pub(super) fn response_object(
-    id: &str,
+pub(crate) fn request(
+    request: &ir::Request,
     model: &str,
-    state: State,
-    output: Vec<OutputItem>,
-    usage: Option<&Usage>,
-) -> ResponseObject {
-    let (status, error, incomplete_details) = match state {
-        State::InProgress => ("in_progress", None, None),
-        State::Completed => ("completed", None, None),
-        State::Incomplete(reason) => (
-            "incomplete",
-            None,
-            Some(IncompleteDetails {
-                reason: Some(reason.to_owned()),
-            }),
-        ),
-        State::Failed(error) => ("failed", Some(error), None),
-    };
-    ResponseObject {
-        id: id.to_owned(),
-        object: "response",
-        created_at: 0,
-        status,
-        error,
-        incomplete_details,
-        model: model.to_owned(),
-        output,
-        usage: usage.map(usage_to_wire),
-    }
-}
-
-pub(super) fn usage_to_wire(usage: &Usage) -> WireUsage {
-    WireUsage {
-        input_tokens: usage.input_total(),
-        input_tokens_details: Some(InputTokensDetails {
-            cached_tokens: usage.cache_read,
-            cache_write_tokens: Some(usage.cache_write).filter(|written| *written > 0),
-        }),
-        output_tokens: usage.output,
-        output_tokens_details: usage.reasoning.map(|tokens| OutputTokensDetails {
-            reasoning_tokens: Some(tokens),
-        }),
-        total_tokens: Some(usage.input_total() + usage.output),
-    }
-}
-
-pub(super) fn sealed_origin(origin: Option<&Origin>) -> String {
-    envelope::seal(origin.unwrap_or(&Origin::Plain))
-}
-
-pub(super) fn item_id(prefix: &str, output_index: impl std::fmt::Display) -> String {
-    format!("{prefix}_{output_index}")
-}
-
-pub fn encode_response(response: &Response) -> Bytes {
-    let output = response
-        .output
-        .iter()
-        .filter_map(|item| match item {
-            Item::Message {
-                role: Role::Assistant,
-                parts,
-            } => Some(OutputItem::Message {
-                id: String::new(),
-                role: "assistant".to_owned(),
-                content: parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        Part::Text(text) => Some(OutputPart::OutputText {
-                            text: text.clone(),
-                            annotations: Vec::new(),
-                        }),
-                        Part::Image(_) | Part::Document(_) => None,
-                    })
-                    .collect(),
-                status: Some("completed".to_owned()),
-            }),
-            Item::Reasoning(reasoning) => Some(reasoning_output(reasoning)),
-            Item::ToolCall(call) => Some(call_output(call)),
-            Item::Message {
-                role: Role::User, ..
-            }
-            | Item::System { .. }
-            | Item::ToolResult(_) => None,
-        })
-        .enumerate()
-        .map(|(index, item)| with_id(item, index))
-        .collect();
-    let object = response_object(
-        &response.id,
-        &response.model,
-        state_of(response.stop),
-        output,
-        Some(&response.usage),
-    );
-    Bytes::from(serde_json::to_vec(&object).unwrap_or_default())
-}
-
-fn with_id(item: OutputItem, index: usize) -> OutputItem {
-    match item {
-        OutputItem::Message {
-            role,
-            content,
-            status,
-            ..
-        } => OutputItem::Message {
-            id: item_id("msg", index),
-            role,
-            content,
-            status,
-        },
-        OutputItem::Reasoning {
-            summary,
-            content,
-            encrypted_content,
-            status,
-            ..
-        } => OutputItem::Reasoning {
-            id: item_id("rs", index),
-            summary,
-            content,
-            encrypted_content,
-            status,
-        },
-        OutputItem::FunctionCall {
-            call_id,
-            name,
-            arguments,
-            status,
-            ..
-        } => OutputItem::FunctionCall {
-            id: item_id("fc", index),
-            call_id,
-            name,
-            arguments,
-            status,
-        },
-        OutputItem::CustomToolCall {
-            call_id,
-            name,
-            input,
-            status,
-            ..
-        } => OutputItem::CustomToolCall {
-            id: item_id("ctc", index),
-            call_id,
-            name,
-            input,
-            status,
-        },
-    }
-}
-
-fn reasoning_output(reasoning: &Reasoning) -> OutputItem {
-    OutputItem::Reasoning {
-        id: String::new(),
-        summary: reasoning
-            .summary
-            .iter()
-            .map(|text| SummaryPart::SummaryText { text: text.clone() })
-            .collect(),
-        content: reasoning_text(&reasoning.text),
-        encrypted_content: Some(sealed_origin(Some(&reasoning.origin))),
-        status: Some("completed".to_owned()),
-    }
-}
-
-fn call_output(call: &ToolCall) -> OutputItem {
-    match call.kind {
-        ToolKind::Function => OutputItem::FunctionCall {
-            id: String::new(),
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            arguments: call.arguments.clone(),
-            status: Some("completed".to_owned()),
-        },
-        ToolKind::Custom => OutputItem::CustomToolCall {
-            id: String::new(),
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            input: call.arguments.clone(),
-            status: Some("completed".to_owned()),
-        },
-    }
-}
-
-pub fn encode_request(request: &Request, options: &EncodeOptions) -> EncodeResult {
-    if !request.stop.is_empty() {
-        return Err(Rejection::unsupported("stop sequences"));
-    }
-    let adaptive = match request.thinking {
-        None => false,
-        Some(Thinking::Adaptive) => true,
-        Some(thinking @ Thinking::Enabled { .. }) => {
-            return Err(Rejection::ThinkingType(thinking.kind()));
-        }
-        Some(Thinking::Disabled) => {
-            return Err(Rejection::unsupported(format!(
-                "thinking type {}",
-                ThinkingKind::Disabled.as_str()
-            )));
+    vendor: Vendor,
+    cache_key: Option<&str>,
+    dropped: &mut Dropped,
+    notes: &mut Vec<Note>,
+) -> serde_json::Result<Vec<u8>> {
+    let chatgpt = vendor == Vendor::ChatGpt;
+    let mut unsent = |name: &str, present: bool| {
+        if present {
+            dropped.insert(name.to_owned());
         }
     };
-    let mut notes = Vec::new();
-    if options.force_stream && !request.stream {
-        notes.push(Note::StreamForced);
-    }
-    let instructions = if options.hoist_instructions {
-        let joined = request
-            .system
-            .iter()
-            .filter_map(|part| match part {
-                Part::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
-                Part::Text(_) | Part::Image(_) | Part::Document(_) => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        Some(if joined.is_empty() {
-            "You are a helpful coding assistant.".to_owned()
-        } else {
-            joined
-        })
-    } else {
-        None
+    unsent("stop_sequences", !request.stop.is_empty());
+    // Reasoning models refuse sampling options.
+    // https://platform.openai.com/docs/guides/reasoning
+    unsent("temperature", request.temperature.is_some());
+    unsent("top_p", request.top_p.is_some());
+    // The ChatGPT backend refuses a limit on the answer; Codex sends none.
+    // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+    unsent("max_tokens", chatgpt && request.max_output_tokens.is_some());
+    let effort = match request.effort.as_deref() {
+        // Not every model has a level above `xhigh`.
+        Some("max" | "ultra") => {
+            notes.push(Note::EffortAdjusted);
+            Some("xhigh")
+        }
+        None if matches!(request.thinking, Some(ir::Thinking::Disabled)) => Some("low"),
+        effort => effort,
     };
-    let input = encode_input(request, options.hoist_instructions, &mut notes)?;
-    let summary = (adaptive || request.reasoning_summary).then_some("auto");
-    let effort = request.effort.map(Effort::as_str);
-    let tools = request
-        .tools
-        .iter()
-        .map(encode_tool)
-        .collect::<Result<Vec<_>, _>>()?;
-    let body = RequestBody {
-        model: &request.model,
-        instructions,
+    let mut instructions = request.system.join("\n\n");
+    // The ChatGPT backend refuses a request without instructions.
+    // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+    if instructions.is_empty() && chatgpt {
+        "You are a helpful coding assistant.".clone_into(&mut instructions);
+    }
+    let tools = request.tools.iter().map(tool).collect::<Vec<_>>();
+    let tool_choice = request
+        .tool_choice
+        .as_ref()
+        .filter(|_| !tools.is_empty())
+        .and_then(|choice| tool_choice(choice, &request.tools));
+    serde_json::to_vec(&Request {
+        model,
+        instructions: Some(instructions).filter(|text| !text.is_empty()),
         tools,
-        tool_choice: request
-            .tool_choice
-            .as_ref()
-            .map(|choice| encode_tool_choice(choice, &request.tools)),
+        tool_choice,
         parallel_tool_calls: request.parallel_tool_calls,
-        reasoning: (effort.is_some() || summary.is_some())
-            .then_some(ReasoningOut { effort, summary }),
-        text: encode_text(request)?,
-        store: false,
-        include: ["reasoning.encrypted_content"],
-        service_tier: request.speed.map(|speed| match speed {
-            Speed::Fast => "priority",
+        reasoning: effort.map(|effort| Reasoning { effort }),
+        text: request.format.as_ref().map(|format| Text {
+            format: Format {
+                kind: "json_schema",
+                name: format.name.as_deref().unwrap_or("response"),
+                schema: &format.schema,
+                strict: format.strict.unwrap_or(false),
+            },
         }),
-        max_output_tokens: request.max_output_tokens,
-        temperature: request.temperature,
-        top_p: request.top_p,
-        prompt_cache_key: options
-            .cache_key
-            .as_deref()
-            .or(request.cache_key.as_deref()),
-        user: request.user.as_deref(),
-        stream: request.stream || options.force_stream,
-        input,
-    };
-    let bytes = serde_json::to_vec(&body)
-        .map_err(|error| Rejection::unsupported(format!("serialize request: {error}")))?;
-    Ok(Encoded {
-        body: Bytes::from(bytes),
-        notes,
+        store: false,
+        // The ChatGPT backend answers only as a stream.
+        // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+        stream: request.stream || chatgpt,
+        max_output_tokens: request.max_output_tokens.filter(|_| !chatgpt),
+        prompt_cache_key: cache_key.or(request.cache_key.as_deref()),
+        input: request.items.iter().map(item).collect(),
     })
 }
 
-fn encode_text(request: &Request) -> Result<Option<TextOut<'_>>, Rejection> {
-    let Some(output) = &request.structured_output else {
-        return Ok(None);
-    };
-    let name = output.name.as_deref().ok_or(Rejection::StructuredOutputs)?;
-    Ok(Some(TextOut {
-        format: TextFormatOut {
-            r#type: "json_schema",
+fn tool(tool: &ir::Tool) -> Tool<'_> {
+    let name = &tool.name;
+    let description = tool.description.as_deref();
+    match &tool.input {
+        Input::Json { schema, strict } => Tool::Function {
             name,
-            schema: &output.schema,
-            strict: output.strict,
+            description,
+            parameters: schema.as_deref(),
+            // Left out it means true here, and false in the Messages API.
+            // https://platform.openai.com/docs/api-reference/responses/create
+            strict: *strict,
         },
-    }))
-}
-
-fn encode_tool(tool: &Tool) -> Result<ToolOut<'_>, Rejection> {
-    match tool {
-        Tool::Function {
+        Input::Text { format } => Tool::Custom {
             name,
             description,
-            parameters,
-            strict,
-        } => Ok(ToolOut::Function {
-            name,
-            description: description.as_deref(),
-            parameters,
-            // The Responses API defaults function tool `strict` to true, while Messages and
-            // Chat tools without the flag are non-strict.
-            // https://platform.openai.com/docs/api-reference/responses/create#responses-create-tools
-            strict: strict.unwrap_or(false),
-        }),
-        Tool::Custom {
-            name,
-            description,
-            format,
-        } => Ok(ToolOut::Custom {
-            name,
-            description: description.as_deref(),
-            format: format.as_ref(),
-        }),
-        Tool::Hosted { kind } => Err(Rejection::unsupported(format!("hosted tool {kind}"))),
+            format: format.as_deref(),
+        },
     }
 }
 
-fn encode_tool_choice(choice: &ToolChoice, tools: &[Tool]) -> Value {
-    match choice {
-        ToolChoice::Auto => json!("auto"),
-        ToolChoice::None => json!("none"),
-        ToolChoice::Required => json!("required"),
-        ToolChoice::Named(name) => {
-            let custom = tools
-                .iter()
-                .any(|tool| matches!(tool, Tool::Custom { name: n, .. } if n == name));
-            json!({ "type": if custom { "custom" } else { "function" }, "name": name })
+fn tool_choice(choice: &ir::ToolChoice, tools: &[ir::Tool]) -> Option<Value> {
+    Some(match choice {
+        ir::ToolChoice::Auto => json!("auto"),
+        ir::ToolChoice::None => json!("none"),
+        ir::ToolChoice::Required => json!("required"),
+        ir::ToolChoice::Named(name) => {
+            let tool = tools.iter().find(|tool| tool.name == *name)?;
+            let kind = match tool.input {
+                Input::Json { .. } => "function",
+                Input::Text { .. } => "custom",
+            };
+            json!({ "type": kind, "name": name })
+        }
+    })
+}
+
+fn item(item: &ir::Item) -> Item<'_> {
+    match item {
+        ir::Item::User(parts) => Item::Message {
+            role: "user",
+            content: parts.iter().map(part).collect(),
+        },
+        ir::Item::System(text) => Item::Message {
+            role: "developer",
+            content: vec![Part::InputText { text }],
+        },
+        ir::Item::Assistant(text) => Item::Message {
+            role: "assistant",
+            content: vec![Part::OutputText { text }],
+        },
+        ir::Item::ToolCall(call) if call.custom => Item::CustomToolCall {
+            call_id: &call.id,
+            name: &call.name,
+            input: &call.arguments,
+        },
+        ir::Item::ToolCall(call) => Item::FunctionCall {
+            call_id: &call.id,
+            name: &call.name,
+            arguments: &call.arguments,
+        },
+        // There is no error flag here; the words of the error are in the output.
+        ir::Item::ToolResult(result) => {
+            let call_id = &result.id;
+            let output = result.parts.iter().map(part).collect();
+            if result.custom {
+                Item::CustomToolCallOutput { call_id, output }
+            } else {
+                Item::FunctionCallOutput { call_id, output }
+            }
         }
     }
 }
 
-fn encode_input<'a>(
-    request: &'a Request,
-    hoist_instructions: bool,
-    notes: &mut Vec<Note>,
-) -> Result<Vec<InputItem<'a>>, Rejection> {
-    let mut input = Vec::with_capacity(request.items.len() + 1);
-    if !hoist_instructions && !request.system.is_empty() {
-        input.push(developer_message(&request.system)?);
-    }
-    for item in &request.items {
-        input.push(match item {
-            Item::Message {
-                role: Role::User,
-                parts,
-            } => InputItem::Message {
-                role: "user",
-                content: parts.iter().map(input_part).collect::<Result<_, _>>()?,
-            },
-            Item::Message {
-                role: Role::Assistant,
-                parts,
-            } => InputItem::Message {
-                role: "assistant",
-                content: parts.iter().map(output_part).collect::<Result<_, _>>()?,
-            },
-            Item::System { parts } => developer_message(parts)?,
-            Item::Reasoning(reasoning) => encode_reasoning(reasoning)?,
-            Item::ToolCall(call) => match call.kind {
-                ToolKind::Function => InputItem::FunctionCall {
-                    call_id: &call.id,
-                    name: &call.name,
-                    arguments: &call.arguments,
-                },
-                ToolKind::Custom => InputItem::CustomToolCall {
-                    call_id: &call.id,
-                    name: &call.name,
-                    input: &call.arguments,
-                },
-            },
-            Item::ToolResult(result) => encode_result(result, notes)?,
-        });
-    }
-    Ok(input)
-}
-
-fn developer_message(parts: &[Part]) -> Result<InputItem<'_>, Rejection> {
-    let content = parts
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => Ok(InputPart::InputText { text }),
-            Part::Image(_) => Err(Rejection::ImageBlock),
-            Part::Document(_) => Err(Rejection::DocumentBlock),
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(InputItem::Message {
-        role: "developer",
-        content,
-    })
-}
-
-fn encode_reasoning(reasoning: &Reasoning) -> Result<InputItem<'_>, Rejection> {
-    let Origin::OpenAi { id, encrypted } = &reasoning.origin else {
-        return Err(Rejection::ThinkingSignature);
-    };
-    Ok(InputItem::Reasoning {
-        id: id.as_deref(),
-        summary: reasoning
-            .summary
-            .iter()
-            .map(|text| SummaryPart::SummaryText { text: text.clone() })
-            .collect(),
-        content: reasoning_text(&reasoning.text),
-        encrypted_content: encrypted.as_deref(),
-    })
-}
-
-fn encode_result<'a>(
-    result: &'a ToolResult,
-    notes: &mut Vec<Note>,
-) -> Result<InputItem<'a>, Rejection> {
-    if result.is_error && !notes.contains(&Note::ToolErrorFlagDropped) {
-        notes.push(Note::ToolErrorFlagDropped);
-    }
-    let output = result
-        .parts
-        .iter()
-        .map(input_part)
-        .collect::<Result<_, _>>()?;
-    Ok(match result.kind {
-        ToolKind::Function => InputItem::FunctionCallOutput {
-            call_id: &result.call_id,
-            output,
-        },
-        ToolKind::Custom => InputItem::CustomToolCallOutput {
-            call_id: &result.call_id,
-            output,
-        },
-    })
-}
-
-fn output_part(part: &Part) -> Result<InputPart<'_>, Rejection> {
+fn part(part: &ir::Part) -> Part<'_> {
     match part {
-        Part::Text(text) => Ok(InputPart::OutputText { text }),
-        Part::Image(_) => Err(Rejection::ImageBlock),
-        Part::Document(_) => Err(Rejection::DocumentBlock),
-    }
-}
-
-fn input_part(part: &Part) -> Result<InputPart<'_>, Rejection> {
-    match part {
-        Part::Text(text) => Ok(InputPart::InputText { text }),
-        Part::Image(media) => Ok(InputPart::InputImage {
-            image_url: media_url(media),
-        }),
-        Part::Document(document) => match &document.media {
-            Media::Base64 { .. } => Ok(InputPart::InputFile {
-                file_data: Some(media_url(&document.media)),
+        ir::Part::Text(text) => Part::InputText { text },
+        ir::Part::Image(media) => Part::InputImage {
+            image_url: url(media),
+        },
+        ir::Part::Document { media, title } => match media {
+            // A file sent as data needs a name.
+            // https://platform.openai.com/docs/guides/pdf-files
+            Media::Base64 { .. } => Part::InputFile {
+                file_data: Some(url(media)),
                 file_url: None,
-                filename: Some(document.title.as_deref().ok_or(Rejection::DocumentBlock)?),
-            }),
-            Media::Url(url) => Ok(InputPart::InputFile {
+                filename: Some(title.as_deref().unwrap_or("document.pdf")),
+            },
+            Media::Url(link) => Part::InputFile {
                 file_data: None,
-                file_url: Some(url),
-                filename: document.title.as_deref(),
-            }),
+                file_url: Some(link),
+                filename: title.as_deref(),
+            },
         },
     }
 }
 
-fn media_url(media: &Media) -> String {
+fn url(media: &Media) -> String {
     match media {
         Media::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
         Media::Url(url) => url.clone(),
     }
 }
 
-fn reasoning_text(text: &str) -> Option<Vec<ReasoningTextPart>> {
-    (!text.is_empty()).then(|| {
-        vec![ReasoningTextPart::ReasoningText {
-            text: text.to_owned(),
-        }]
+// Ids of items come back in later requests, where OpenAI refuses one that appears twice.
+pub(super) fn item_id(prefix: &str, response: &str, index: usize) -> String {
+    format!("{prefix}_{response}_{index}")
+}
+
+pub(super) fn message_item(id: &str, text: &str, status: &str) -> Value {
+    let content = if status == "completed" {
+        vec![text_part(text)]
+    } else {
+        Vec::new()
+    };
+    json!({ "type": "message", "id": id, "role": "assistant", "status": status, "content": content })
+}
+
+pub(super) fn text_part(text: &str) -> Value {
+    json!({ "type": "output_text", "text": text, "annotations": [] })
+}
+
+// A freeform tool went to the vendor as a function taking one string.
+pub(super) fn freeform_input(arguments: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Wrapped {
+        input: String,
+    }
+    serde_json::from_str::<Wrapped>(arguments)
+        .map_or_else(|_| arguments.to_owned(), |wrapped| wrapped.input)
+}
+
+pub(super) fn call_item(id: &str, call: &ToolCall, status: &str, back: &Back) -> Value {
+    let (kind, key) = if call.custom {
+        ("custom_tool_call", "input")
+    } else {
+        ("function_call", "arguments")
+    };
+    let mut item = json!({ "type": kind, "id": id, "call_id": call.id, "status": status });
+    if let Some(map) = item.as_object_mut() {
+        map.insert(key.to_owned(), call.arguments.as_str().into());
+        if let Some((space, name)) = back.namespaces.get(&call.name) {
+            map.insert("namespace".to_owned(), space.as_str().into());
+            map.insert("name".to_owned(), name.as_str().into());
+        } else {
+            map.insert("name".to_owned(), call.name.as_str().into());
+        }
+    }
+    item
+}
+
+pub(super) fn response_object(
+    id: &str,
+    model: &str,
+    stop: Option<StopReason>,
+    output: &[Value],
+    usage: Option<Usage>,
+) -> Value {
+    let (status, error, incomplete) = match stop {
+        None => ("in_progress", None, None),
+        Some(
+            StopReason::EndTurn
+            | StopReason::ToolUse
+            | StopReason::StopSequence
+            | StopReason::Refusal,
+        ) => ("completed", None, None),
+        Some(StopReason::MaxTokens) => ("incomplete", None, Some("max_output_tokens")),
+        Some(StopReason::ContentFilter) => ("incomplete", None, Some("content_filter")),
+        Some(StopReason::ContextWindow) => (
+            "failed",
+            Some(json!({
+                "code": "context_length_exceeded",
+                "message": "the context window was exceeded",
+            })),
+            None,
+        ),
+    };
+    json!({
+        "id": id,
+        "object": "response",
+        "created_at": 0,
+        "status": status,
+        "error": error,
+        "incomplete_details": incomplete.map(|reason| json!({ "reason": reason })),
+        "model": model,
+        "output": output,
+        "usage": usage.map(|usage| {
+            let input = usage.input_uncached + usage.cache_read + usage.cache_write;
+            json!({
+                "input_tokens": input,
+                "input_tokens_details": { "cached_tokens": usage.cache_read },
+                "output_tokens": usage.output,
+                "total_tokens": input + usage.output,
+            })
+        }),
     })
+}
+
+pub(crate) fn response(response: &Response, back: &Back) -> Bytes {
+    let output: Vec<Value> = response
+        .output
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            Output::Text(text) => {
+                message_item(&item_id("msg", &response.id, index), text, "completed")
+            }
+            Output::ToolCall(call) => {
+                let mut call = call.clone();
+                if back.custom.contains(&call.name) {
+                    call.custom = true;
+                    call.arguments = freeform_input(&call.arguments);
+                }
+                let prefix = if call.custom { "ctc" } else { "fc" };
+                call_item(
+                    &item_id(prefix, &response.id, index),
+                    &call,
+                    "completed",
+                    back,
+                )
+            }
+        })
+        .collect();
+    let object = response_object(
+        &response.id,
+        &response.model,
+        Some(response.stop),
+        &output,
+        Some(response.usage),
+    );
+    Bytes::from(object.to_string())
 }

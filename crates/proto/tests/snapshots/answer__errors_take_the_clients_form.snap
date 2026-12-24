@@ -1,0 +1,12 @@
+---
+source: crates/proto/tests/answer.rs
+expression: "[limit.json(Api::Messages), limit.json(Api::Responses),\nlimit.sse(Api::Messages),\nlimit.sse(Api::Responses),].map(|bytes|\nString::from_utf8(bytes.to_vec()).unwrap()).join(\"\\n\")"
+---
+{"error":{"message":"used up","type":"rate_limit_error"},"type":"error"}
+{"error":{"code":"usage_limit_reached","message":"used up","resets_at":1700000000,"type":"usage_limit_reached"}}
+event: error
+data: {"error":{"message":"used up","type":"rate_limit_error"},"type":"error"}
+
+
+event: response.failed
+data: {"response":{"error":{"code":"server_error","message":"used up"},"id":"resp_gateway","object":"response","status":"failed"},"type":"response.failed"}

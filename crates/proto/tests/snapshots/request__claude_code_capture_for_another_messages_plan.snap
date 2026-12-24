@@ -1,0 +1,331 @@
+---
+source: crates/proto/tests/request.rs
+expression: "json!({ \"body\": body, \"notes\": notes })"
+---
+{
+  "body": {
+    "max_tokens": 128000,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "<system-reminder>\nAttribution for git commits and pull reque…",
+            "type": "text"
+          },
+          {
+            "text": "LAB:work do the lab work",
+            "type": "text"
+          },
+          {
+            "text": "# Environment\nYou have been invoked in the following environ…",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      },
+      {
+        "content": [
+          {
+            "id": "toolu_26_0",
+            "input": {
+              "command": "echo step-1a",
+              "description": "lab step"
+            },
+            "name": "Bash",
+            "type": "tool_use"
+          },
+          {
+            "id": "toolu_26_1",
+            "input": {
+              "command": "echo step-1b",
+              "description": "lab step"
+            },
+            "name": "Bash",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "step-1b",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_26_1",
+            "type": "tool_result"
+          },
+          {
+            "content": [
+              {
+                "text": "step-1a",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_26_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      {
+        "content": [
+          {
+            "id": "toolu_27_0",
+            "input": {
+              "file_path": "/work/lab.png"
+            },
+            "name": "Read",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "source": {
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==",
+                  "media_type": "image/png",
+                  "type": "base64"
+                },
+                "type": "image"
+              }
+            ],
+            "tool_use_id": "toolu_27_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      {
+        "content": [
+          {
+            "id": "toolu_28_0",
+            "input": {
+              "command": "cat /nope-lab",
+              "description": "lab step"
+            },
+            "name": "Bash",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "Exit code 1\ncat: /nope-lab: No such file or directory",
+                "type": "text"
+              }
+            ],
+            "is_error": true,
+            "tool_use_id": "toolu_28_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      {
+        "content": [
+          {
+            "id": "toolu_29_0",
+            "input": {
+              "command": "seq 1 5000",
+              "description": "lab step"
+            },
+            "name": "Bash",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23\n…",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_29_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      {
+        "content": [
+          {
+            "id": "toolu_30_0",
+            "input": {
+              "max_results": 5,
+              "query": "select:mcp__lab__add"
+            },
+            "name": "ToolSearch",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "The tool mcp__lab__add is now available.",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_30_0",
+            "type": "tool_result"
+          },
+          {
+            "text": "Tool loaded.",
+            "type": "text"
+          },
+          {
+            "cache_control": {
+              "type": "ephemeral"
+            },
+            "text": "The user hasn't heard from you in a while. As you continue, …",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      },
+      {
+        "content": [
+          {
+            "id": "toolu_31_0",
+            "input": {
+              "a": 19,
+              "b": 23
+            },
+            "name": "mcp__lab__add",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      {
+        "content": [
+          {
+            "cache_control": {
+              "type": "ephemeral"
+            },
+            "content": [
+              {
+                "text": "lab-sum-42",
+                "type": "text"
+              }
+            ],
+            "tool_use_id": "toolu_31_0",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "claude-opus-5-6",
+    "output_config": {
+      "effort": "medium"
+    },
+    "stream": true,
+    "system": [
+      {
+        "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        "type": "text"
+      },
+      {
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "text": "\nYou are an agent working with the user toward their goals, …",
+        "type": "text"
+      }
+    ],
+    "thinking": {
+      "type": "adaptive"
+    },
+    "tools": [
+      {
+        "description": "Executes a bash command and returns its output.\n\n- `cd` carr…",
+        "input_schema": {
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "dangerouslyDisableSandbox": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": "string"
+            },
+            "run_in_background": {
+              "type": "boolean"
+            },
+            "timeout": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "Bash"
+      },
+      {
+        "description": "Fetches full schema definitions for deferred tools so they c…",
+        "input_schema": {
+          "properties": {
+            "max_results": {
+              "type": "number"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "ToolSearch"
+      },
+      {
+        "description": "Reserved placeholder that keeps deferred tool loading active…",
+        "input_schema": {
+          "properties": {},
+          "type": "object"
+        },
+        "name": "DeferredToolPlaceholder"
+      },
+      {
+        "cache_control": {
+          "type": "ephemeral"
+        },
+        "description": "Adds two numbers.",
+        "input_schema": {
+          "properties": {
+            "a": {
+              "type": "number"
+            },
+            "b": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "name": "mcp__lab__add"
+      }
+    ]
+  },
+  "notes": [
+    "earlier reasoning left out",
+    "dropped context_management"
+  ]
+}
