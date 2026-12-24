@@ -1,612 +1,387 @@
-use std::collections::BTreeMap;
-
-use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::types::{
-    BlockHead, CacheControl, ContextManagementIn, DocumentIn, ImageIn, MediaSourceIn, MessageIn,
-    MetadataIn, OutputConfigIn, RedactedThinkingIn, ResponseIn, ResponseRedactedIn, ResponseTextIn,
-    ResponseThinkingIn, ResponseToolUseIn, RoleIn, TextIn, ThinkingBlockIn, ThinkingIn,
-    ToolChoiceIn, ToolHead, ToolIn, ToolResultIn, ToolUseIn, UsageIn,
-};
-use crate::codec::{DecodeError, DecodeResult, Decoded, Note};
-use crate::envelope;
+use super::types::{Answer, stop_reason};
+use crate::DecodeError;
+use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
-    Document, Effort, Item, Media, Origin, Part, Reasoning, Request, Response, Role, Speed,
-    StopReason, StructuredOutput, Thinking, Tool, ToolCall, ToolChoice, ToolKind, ToolResult,
-    Usage,
+    Decoded, Format, Input, Item, Media, Output, Part, Response, Tool, ToolCall, ToolChoice,
+    ToolResult, call_id,
 };
-use crate::reject::Rejection;
 
-const KNOWN_FIELDS: [&str; 16] = [
-    "model",
-    "messages",
-    "system",
-    "tools",
-    "tool_choice",
-    "max_tokens",
-    "temperature",
-    "top_p",
-    "stop_sequences",
-    "thinking",
-    "output_config",
-    "speed",
-    "metadata",
-    "stream",
-    "cache_control",
-    "context_management",
-];
-
-// Field and block to anthropic-beta pairs, from the Claude Code gateway document and the beta
-// list in the Claude Code 2.1.325 binary.
-// https://platform.claude.com/docs/en/api/beta-headers
-const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
-const MCP_SERVERS_BETA: &str = "mcp-servers-2025-12-04";
-const MID_CONVERSATION_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
-const ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
-const TOOL_SEARCH_BETA: &str = "tool-search-tool-2025-10-19";
-const FILES_API_BETA: &str = "files-api-2025-04-14";
-
-fn beta(value: &str) -> Rejection {
-    Rejection::BetaHeader(value.to_owned())
-}
-
-fn beta_for_field(key: &str) -> Option<&'static str> {
-    match key {
-        "mcp_servers" => Some(MCP_SERVERS_BETA),
-        _ => None,
-    }
-}
-
-fn parse<T: DeserializeOwned>(text: &str, context: &str) -> Result<T, Rejection> {
-    serde_json::from_str(text)
-        .map_err(|error| Rejection::unsupported(format!("{context}: {error}")))
-}
-
-struct Fields(BTreeMap<String, Box<RawValue>>);
-
-impl Fields {
-    fn reject_unknown(&self) -> Result<(), Rejection> {
-        if let Some(value) = self.0.keys().find_map(|key| beta_for_field(key)) {
-            return Err(beta(value));
-        }
-        match self
-            .0
-            .keys()
-            .find(|key| !KNOWN_FIELDS.contains(&key.as_str()))
-        {
-            Some(key) => Err(Rejection::unsupported(format!("unknown field {key}"))),
-            None => Ok(()),
+pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
+    let mut out = Decoded::default();
+    let mut top = Fields::new(body, "")?;
+    top.ignore(&["metadata", "cache_control"]);
+    out.request.model = top.need("model")?;
+    out.request.max_output_tokens = top.take("max_tokens")?;
+    out.request.temperature = top.take("temperature")?;
+    out.request.top_p = top.take("top_p")?;
+    out.request.stop = top.take("stop_sequences")?.unwrap_or_default();
+    out.request.stream = top.take("stream")?.unwrap_or(false);
+    if let Some(raw) = top.take::<&RawValue>("system")? {
+        for part in parts(raw, &mut out.dropped)? {
+            let Part::Text(text) = part else {
+                return Err(unsupported("media in the system prompt"));
+            };
+            // Claude Code's billing line is for Anthropic alone, and changes under a warm cache.
+            // https://code.claude.com/docs/en/env-vars (CLAUDE_CODE_ATTRIBUTION_HEADER)
+            if !text.starts_with("x-anthropic-billing-header:") {
+                out.request.system.push(text);
+            }
         }
     }
-
-    fn take<T: DeserializeOwned>(&mut self, key: &str) -> Result<Option<T>, Rejection> {
-        match self.0.remove(key) {
-            Some(raw) if raw.get() != "null" => parse(raw.get(), key).map(Some),
-            Some(_) | None => Ok(None),
+    for raw in top.take::<Vec<&RawValue>>("tools")?.unwrap_or_default() {
+        tool(raw, &mut out)?;
+    }
+    if let Some(raw) = top.take::<&RawValue>("tool_choice")? {
+        tool_choice(raw, &mut out)?;
+    }
+    if let Some(raw) = top.take::<&RawValue>("thinking")? {
+        out.request.thinking = serde_json::from_str(raw.get()).ok();
+        if out.request.thinking.is_none() {
+            out.dropped.insert("thinking".to_owned());
         }
     }
-
-    fn require<T: DeserializeOwned>(&mut self, key: &str) -> Result<T, Rejection> {
-        self.take(key)?
-            .ok_or_else(|| Rejection::unsupported(format!("missing field {key}")))
+    if let Some(raw) = top.take::<&RawValue>("output_config")? {
+        output_config(raw, &mut out)?;
     }
+    messages(&top.need::<Vec<&RawValue>>("messages")?, &mut out)?;
+    top.finish(&mut out.dropped);
+    out.request.lift_leading_system();
+    Ok(out)
 }
 
-enum Block {
-    Part(Part),
-    Reasoning(Reasoning),
-    ToolCall(ToolCall),
-    ToolResult(ToolResult),
+fn unsupported(what: impl Into<String>) -> DecodeError {
+    DecodeError::Unsupported(what.into())
 }
 
-pub fn decode_request(body: &[u8]) -> Result<Request, Rejection> {
-    decode_request_with_notes(body).map(|decoded| decoded.request)
-}
-
-pub fn decode_request_with_notes(body: &[u8]) -> DecodeResult {
-    let map: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body)
-        .map_err(|error| Rejection::unsupported(format!("invalid json: {error}")))?;
-    let mut fields = Fields(map);
-    fields.reject_unknown()?;
-
-    let mut notes = Vec::new();
-    let cache_control: Option<CacheControl> = fields.take("cache_control")?;
-    note_cache(cache_control.as_ref(), &mut notes);
-    check_context_management(fields.take("context_management")?, &mut notes)?;
-
-    let model: String = fields.require("model")?;
-    let system = decode_system(fields.take("system")?, &mut notes)?;
-    let messages: Vec<MessageIn> = fields.require("messages")?;
-    let mut items = Vec::new();
-    for message in messages {
-        items.extend(decode_message(&message, &mut notes)?);
+fn output_config(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut config = Fields::new(raw.get(), "output_config.")?;
+    if let Some(effort) = config.take("effort")? {
+        out.request.effort = Some(effort);
     }
-    let tools = fields
-        .take::<Vec<Box<RawValue>>>("tools")?
-        .unwrap_or_default()
-        .iter()
-        .map(|raw| decode_tool(raw, &mut notes))
-        .collect::<Result<Vec<_>, _>>()?;
-    let (tool_choice, parallel_tool_calls) = decode_tool_choice(fields.take("tool_choice")?);
-    let (thinking, reasoning_summary) = decode_thinking(fields.take("thinking")?);
-    let (effort, structured_output) =
-        decode_output_config(fields.take("output_config")?, &mut notes)?;
-    let speed = decode_speed(fields.take::<String>("speed")?.as_deref())?;
-    // Claude Code fills metadata.user_id with its device, account and session ids. It identifies the
-    // client to Anthropic only, so it is not forwarded to other upstreams.
-    fields.take::<MetadataIn>("metadata")?;
-    let user = None;
-
-    notes.sort_unstable();
-    notes.dedup();
-    Ok(Decoded {
-        request: Request {
-            model,
-            system,
-            items,
-            tools,
-            tool_choice,
-            parallel_tool_calls,
-            max_output_tokens: fields.take("max_tokens")?,
-            temperature: fields.take("temperature")?,
-            top_p: fields.take("top_p")?,
-            stop: fields.take("stop_sequences")?.unwrap_or_default(),
-            effort,
-            thinking,
-            reasoning_summary,
-            speed,
-            structured_output,
-            stream: fields.take("stream")?.unwrap_or(false),
-            cache_key: None,
-            user,
-        },
-        notes,
-    })
+    if let Some(raw) = config.take::<&RawValue>("format")? {
+        let mut format = Fields::new(raw.get(), "output_config.format.")?;
+        let kind = format.kind()?;
+        if kind != "json_schema" {
+            return Err(unsupported(format!("output format `{kind}`")));
+        }
+        out.request.format = Some(Format {
+            name: None,
+            schema: format.need("schema")?,
+            strict: None,
+        });
+        format.finish(&mut out.dropped);
+    }
+    config.finish(&mut out.dropped);
+    Ok(())
 }
 
-fn check_context_management(
-    config: Option<ContextManagementIn>,
-    notes: &mut Vec<Note>,
-) -> Result<(), Rejection> {
-    let Some(config) = config else {
-        return Ok(());
-    };
-    let all_clear_hints = config.edits.iter().all(|edit| {
-        edit.kind.starts_with("clear_thinking_") || edit.kind.starts_with("clear_tool_uses_")
-    });
-    if !all_clear_hints {
-        return Err(beta(CONTEXT_MANAGEMENT_BETA));
+fn messages(raws: &[&RawValue], out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut messages = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let mut message = Fields::new(raw.get(), "messages.")?;
+        let role: String = message.need("role")?;
+        messages.push((role, message));
     }
-    if !config.edits.is_empty() {
-        notes.push(Note::ContextManagementDropped);
+    let last_user = messages.iter().rposition(|(role, _)| role == "user");
+    for (at, (role, mut message)) in messages.into_iter().enumerate() {
+        if let Some(raw) = message.take::<&RawValue>("output_config")? {
+            output_config(raw, out)?;
+        }
+        // A turn-scoped message is read only while no user message follows it.
+        // https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+        let cleared = message.take::<String>("clear_at")?.as_deref() == Some("next_user_message")
+            && last_user.is_some_and(|last| at < last);
+        let content = message.take::<&RawValue>("content")?;
+        message.finish(&mut out.dropped);
+        let Some(content) = content.filter(|_| !cleared) else {
+            continue;
+        };
+        match role.as_str() {
+            "user" => user(content, out)?,
+            "assistant" => assistant(content, out)?,
+            "system" => system(content, out)?,
+            other => return Err(unsupported(format!("role `{other}`"))),
+        }
     }
     Ok(())
 }
 
-fn decode_system(
-    raw: Option<Box<RawValue>>,
-    notes: &mut Vec<Note>,
-) -> Result<Vec<Part>, Rejection> {
-    let Some(raw) = raw else {
-        return Ok(Vec::new());
-    };
-    content_blocks(&raw, notes)?
-        .into_iter()
-        .map(|block| match block {
-            Block::Part(part @ Part::Text(_)) => Ok(part),
-            Block::Part(Part::Image(_) | Part::Document(_))
-            | Block::Reasoning(_)
-            | Block::ToolCall(_)
-            | Block::ToolResult(_) => Err(Rejection::unsupported("system block must be text")),
-        })
-        .collect()
+// Each block with its type and the fields still to read.
+fn blocks<'a>(
+    raw: &'a RawValue,
+    mut each: impl FnMut(&str, Fields<'a>) -> Result<(), DecodeError>,
+    text: impl FnOnce(String),
+) -> Result<(), DecodeError> {
+    match Content::of(raw)? {
+        Content::Text(value) => text(value),
+        Content::List(raws) => {
+            for raw in raws {
+                let mut block = Fields::new(raw.get(), "content.")?;
+                block.ignore(&["cache_control", "citations"]);
+                let kind = block.kind()?;
+                each(&kind, block)?;
+            }
+        }
+    }
+    Ok(())
 }
 
-fn decode_message(message: &MessageIn, notes: &mut Vec<Note>) -> Result<Vec<Item>, Rejection> {
-    if message.output_config.is_some() {
-        notes.push(Note::PerTurnControlDropped);
-    }
-    let blocks = content_blocks(&message.content, notes)?;
-    match message.role {
-        RoleIn::User => user_items(blocks),
-        RoleIn::Assistant => assistant_items(blocks),
-        RoleIn::System => system_items(blocks),
-    }
-}
-
-fn flush(items: &mut Vec<Item>, parts: &mut Vec<Part>, role: Role) {
+fn user(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut parts = Vec::new();
+    let mut whole = None;
+    blocks(
+        content,
+        |kind, mut block| {
+            if kind == "tool_result" {
+                if !parts.is_empty() {
+                    out.request
+                        .items
+                        .push(Item::User(std::mem::take(&mut parts)));
+                }
+                let result = ToolResult {
+                    id: block.need("tool_use_id")?,
+                    is_error: block.take("is_error")?.unwrap_or(false),
+                    parts: match block.take::<&RawValue>("content")? {
+                        Some(raw) => self::parts(raw, &mut out.dropped)?,
+                        None => Vec::new(),
+                    },
+                    custom: false,
+                };
+                out.request.items.push(Item::ToolResult(result));
+                block.finish(&mut out.dropped);
+            } else {
+                parts.push(part(kind, block, &mut out.dropped)?);
+            }
+            Ok(())
+        },
+        |text| whole = Some(text),
+    )?;
+    parts.extend(whole.map(Part::Text));
     if !parts.is_empty() {
-        items.push(Item::Message {
-            role,
-            parts: std::mem::take(parts),
-        });
+        out.request.items.push(Item::User(parts));
     }
+    Ok(())
 }
 
-fn user_items(blocks: Vec<Block>) -> Result<Vec<Item>, Rejection> {
-    let mut items = Vec::new();
-    let mut parts = Vec::new();
-    for block in blocks {
-        match block {
-            Block::Part(part) => parts.push(part),
-            Block::ToolResult(result) => {
-                flush(&mut items, &mut parts, Role::User);
-                items.push(Item::ToolResult(result));
+fn assistant(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut whole = None;
+    blocks(
+        content,
+        |kind, mut block| {
+            match kind {
+                "text" => out
+                    .request
+                    .items
+                    .push(Item::Assistant(block.need("text")?)),
+                "tool_use" => {
+                    let input: &RawValue = block.need("input")?;
+                    out.request.items.push(Item::ToolCall(ToolCall {
+                        id: block.need("id")?,
+                        name: block.need("name")?,
+                        arguments: input.get().to_owned(),
+                        custom: false,
+                    }));
+                }
+                "thinking" | "redacted_thinking" => {
+                    out.reasoning = true;
+                    return Ok(());
+                }
+                other => return Err(unsupported(format!("assistant block `{other}`"))),
             }
-            Block::Reasoning(_) | Block::ToolCall(_) => {
-                return Err(Rejection::unsupported("assistant block in user message"));
-            }
-        }
-    }
-    flush(&mut items, &mut parts, Role::User);
-    Ok(items)
+            block.finish(&mut out.dropped);
+            Ok(())
+        },
+        |text| whole = Some(text),
+    )?;
+    out.request.items.extend(whole.map(Item::Assistant));
+    Ok(())
 }
 
-fn assistant_items(blocks: Vec<Block>) -> Result<Vec<Item>, Rejection> {
-    let mut items = Vec::new();
-    let mut parts = Vec::new();
-    for block in blocks {
-        match block {
-            Block::Part(part @ Part::Text(_)) => parts.push(part),
-            Block::Part(Part::Image(_) | Part::Document(_)) => {
-                return Err(Rejection::unsupported("media in assistant message"));
-            }
-            Block::Reasoning(reasoning) => {
-                flush(&mut items, &mut parts, Role::Assistant);
-                items.push(Item::Reasoning(reasoning));
-            }
-            Block::ToolCall(call) => {
-                flush(&mut items, &mut parts, Role::Assistant);
-                items.push(Item::ToolCall(call));
-            }
-            Block::ToolResult(_) => {
-                return Err(Rejection::unsupported("tool_result in assistant message"));
-            }
-        }
-    }
-    flush(&mut items, &mut parts, Role::Assistant);
-    Ok(items)
+fn system(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut whole = None;
+    blocks(
+        content,
+        |kind, mut block| {
+            let text = match kind {
+                "text" => block.need("text")?,
+                "tool_addition" | "tool_removal" => tool_change(kind, &mut block, out)?,
+                other => return Err(unsupported(format!("system block `{other}`"))),
+            };
+            out.request.items.push(Item::System(text));
+            block.finish(&mut out.dropped);
+            Ok(())
+        },
+        |text| whole = Some(text),
+    )?;
+    out.request.items.extend(whole.map(Item::System));
+    Ok(())
 }
 
-fn system_items(blocks: Vec<Block>) -> Result<Vec<Item>, Rejection> {
-    let mut parts = Vec::new();
-    for block in blocks {
-        match block {
-            Block::Part(part @ Part::Text(_)) => parts.push(part),
-            Block::Part(Part::Image(_) | Part::Document(_))
-            | Block::Reasoning(_)
-            | Block::ToolCall(_)
-            | Block::ToolResult(_) => {
-                return Err(Rejection::unsupported("system message block must be text"));
-            }
+// Every declared tool is offered from the start, so a change is only worth saying.
+// https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+fn tool_change(
+    kind: &str,
+    block: &mut Fields<'_>,
+    out: &mut Decoded,
+) -> Result<String, DecodeError> {
+    let raw: &RawValue = block.need("tool")?;
+    let mut target = Fields::new(raw.get(), "content.tool.")?;
+    let name: String = match target.kind()?.as_str() {
+        "tool_reference" => target.need("name")?,
+        "tool_definition" => {
+            let definition: &RawValue = target.need("definition")?;
+            tool(definition, out)?;
+            Fields::new(definition.get(), "")?.need("name")?
         }
-    }
-    Ok(if parts.is_empty() {
-        Vec::new()
+        other => return Err(unsupported(format!("tool change `{other}`"))),
+    };
+    Ok(if kind == "tool_addition" {
+        available(&name)
     } else {
-        vec![Item::System { parts }]
+        format!("The tool {name} is no longer available.")
     })
 }
 
-fn content_blocks(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Vec<Block>, Rejection> {
-    if raw.get().trim_start().starts_with('"') {
-        let text: String = parse(raw.get(), "content")?;
-        return Ok(vec![Block::Part(Part::Text(text))]);
-    }
-    let raws: Vec<Box<RawValue>> = parse(raw.get(), "content")?;
-    raws.iter().map(|raw| parse_block(raw, notes)).collect()
+fn available(name: &str) -> String {
+    format!("The tool {name} is now available.")
 }
 
-fn note_cache(cache_control: Option<&CacheControl>, notes: &mut Vec<Note>) {
-    if matches!(cache_control, Some(CacheControl { scope: Some(_), .. })) {
-        notes.push(Note::CacheScopeDropped);
-    }
-}
-
-fn media(source: MediaSourceIn) -> Result<Media, Rejection> {
-    match source {
-        MediaSourceIn::Base64 { media_type, data } => Ok(Media::Base64 { media_type, data }),
-        MediaSourceIn::Url { url } => Ok(Media::Url(url)),
-        MediaSourceIn::File { .. } => Err(beta(FILES_API_BETA)),
-    }
-}
-
-fn reasoning_origin(signature: String) -> Origin {
-    envelope::open(&signature).unwrap_or(Origin::Anthropic { signature })
-}
-
-fn redacted_origin(data: String) -> Origin {
-    envelope::open(&data).unwrap_or(Origin::AnthropicRedacted { data })
-}
-
-fn parse_block(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Block, Rejection> {
-    let text = raw.get();
-    let head: BlockHead = parse(text, "content block")?;
-    match head.kind.as_str() {
-        "text" => {
-            let block: TextIn = parse(text, "text block")?;
-            note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::Part(Part::Text(block.text)))
-        }
-        "image" => {
-            let block: ImageIn = parse(text, "image block")?;
-            note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::Part(Part::Image(media(block.source)?)))
-        }
-        "document" => {
-            let block: DocumentIn = parse(text, "document block")?;
-            note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::Part(Part::Document(Document {
-                media: media(block.source)?,
-                title: block.title,
-            })))
-        }
-        "thinking" => {
-            let block: ThinkingBlockIn = parse(text, "thinking block")?;
-            Ok(Block::Reasoning(Reasoning {
-                text: block.thinking,
-                summary: Vec::new(),
-                origin: reasoning_origin(block.signature),
-            }))
-        }
-        "redacted_thinking" => {
-            let block: RedactedThinkingIn = parse(text, "redacted_thinking block")?;
-            Ok(Block::Reasoning(Reasoning {
-                text: String::new(),
-                summary: Vec::new(),
-                origin: redacted_origin(block.data),
-            }))
-        }
-        "tool_use" => {
-            let block: ToolUseIn = parse(text, "tool_use block")?;
-            note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::ToolCall(ToolCall {
-                id: block.id,
-                name: block.name,
-                kind: ToolKind::Function,
-                arguments: block.input.as_str().to_owned(),
-            }))
-        }
-        "tool_result" => {
-            let block: ToolResultIn = parse(text, "tool_result block")?;
-            note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::ToolResult(ToolResult {
-                call_id: block.tool_use_id,
-                kind: ToolKind::Function,
-                parts: tool_result_parts(block.content.as_deref(), notes)?,
-                is_error: block.is_error.unwrap_or(false),
-            }))
-        }
-        "tool_changes" => Err(beta(MID_CONVERSATION_TOOL_CHANGES_BETA)),
-        "tool_reference" => Err(beta(TOOL_SEARCH_BETA)),
-        other => Err(Rejection::unsupported(format!(
-            "content block type {other}"
-        ))),
-    }
-}
-
-fn tool_result_parts(
-    content: Option<&RawValue>,
-    notes: &mut Vec<Note>,
-) -> Result<Vec<Part>, Rejection> {
-    let Some(raw) = content else {
-        return Ok(Vec::new());
-    };
-    if raw.get().trim_start().starts_with('"') {
-        let text: String = parse(raw.get(), "tool_result content")?;
-        return Ok(if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Part::Text(text)]
-        });
-    }
-    content_blocks(raw, notes)?
-        .into_iter()
-        .map(|block| match block {
-            Block::Part(part) => Ok(part),
-            Block::Reasoning(_) | Block::ToolCall(_) | Block::ToolResult(_) => Err(
-                Rejection::unsupported("tool_result content must be text, image or document"),
-            ),
-        })
-        .collect()
-}
-
-fn decode_tool(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Tool, Rejection> {
-    let head: ToolHead = parse(raw.get(), "tool")?;
-    if let Some(kind) = head.kind
-        && kind != "custom"
-    {
-        return Ok(Tool::Hosted { kind });
-    }
-    let tool: ToolIn = parse(raw.get(), "tool")?;
-    if tool.defer_loading.is_some()
-        || tool.allowed_callers.is_some()
-        || tool.input_examples.is_some()
-    {
-        return Err(beta(ADVANCED_TOOL_USE_BETA));
-    }
-    note_cache(tool.cache_control.as_ref(), notes);
-    Ok(Tool::Function {
-        name: tool.name,
-        description: tool.description,
-        parameters: tool.input_schema,
-        strict: tool.strict,
-    })
-}
-
-fn decode_tool_choice(choice: Option<ToolChoiceIn>) -> (Option<ToolChoice>, Option<bool>) {
-    let Some(choice) = choice else {
-        return (None, None);
-    };
-    let (choice, disable) = match choice {
-        ToolChoiceIn::Auto {
-            disable_parallel_tool_use,
-        } => (ToolChoice::Auto, disable_parallel_tool_use),
-        ToolChoiceIn::Any {
-            disable_parallel_tool_use,
-        } => (ToolChoice::Required, disable_parallel_tool_use),
-        ToolChoiceIn::Tool {
-            name,
-            disable_parallel_tool_use,
-        } => (ToolChoice::Named(name), disable_parallel_tool_use),
-        ToolChoiceIn::None => (ToolChoice::None, None),
-    };
-    (Some(choice), disable.map(|disable| !disable))
-}
-
-fn decode_thinking(thinking: Option<ThinkingIn>) -> (Option<Thinking>, bool) {
-    match thinking {
-        None => (None, false),
-        Some(ThinkingIn::Adaptive { display }) => (
-            Some(Thinking::Adaptive),
-            display.as_deref() != Some("omitted"),
-        ),
-        Some(ThinkingIn::Enabled { budget_tokens, .. }) => {
-            (Some(Thinking::Enabled { budget_tokens }), false)
-        }
-        Some(ThinkingIn::Disabled) => (Some(Thinking::Disabled), false),
-    }
-}
-
-fn decode_output_config(
-    config: Option<OutputConfigIn>,
-    notes: &mut Vec<Note>,
-) -> Result<(Option<Effort>, Option<StructuredOutput>), Rejection> {
-    let Some(config) = config else {
-        return Ok((None, None));
-    };
-    if config.task_budget.is_some() {
-        notes.push(Note::TaskBudgetDropped);
-    }
-    let effort = config
-        .effort
-        .map(|value| {
-            Effort::parse(&value).ok_or_else(|| Rejection::unsupported(format!("effort {value}")))
-        })
-        .transpose()?;
-    let structured_output = config
-        .format
-        .map(|format| match format.kind.as_str() {
-            "json_schema" => Ok(StructuredOutput {
-                name: None,
-                schema: format.schema,
-                strict: None,
-            }),
-            other => Err(Rejection::unsupported(format!("output format {other}"))),
-        })
-        .transpose()?;
-    Ok((effort, structured_output))
-}
-
-fn decode_speed(speed: Option<&str>) -> Result<Option<Speed>, Rejection> {
-    match speed {
-        None | Some("standard") => Ok(None),
-        Some("fast") => Ok(Some(Speed::Fast)),
-        Some(other) => Err(Rejection::unsupported(format!("speed {other}"))),
-    }
-}
-
-pub fn decode_response(body: &[u8]) -> Result<Response, DecodeError> {
-    let wire: ResponseIn = serde_json::from_slice(body)?;
-    let stop = wire
-        .stop_reason
-        .as_deref()
-        .ok_or_else(|| DecodeError::Event("missing stop_reason".to_owned()))
-        .and_then(stop_reason)?;
-    let mut output = Vec::new();
+fn parts(raw: &RawValue, dropped: &mut Dropped) -> Result<Vec<Part>, DecodeError> {
     let mut parts = Vec::new();
-    for raw in &wire.content {
-        match response_block(raw)? {
-            ResponseBlock::Text(text) => parts.push(Part::Text(text)),
-            ResponseBlock::Item(item) => {
-                flush(&mut output, &mut parts, Role::Assistant);
-                output.push(item);
+    let mut whole = None;
+    blocks(
+        raw,
+        |kind, mut block| {
+            parts.push(if kind == "tool_reference" {
+                let text = available(&block.need::<String>("tool_name")?);
+                block.finish(dropped);
+                Part::Text(text)
+            } else {
+                part(kind, block, dropped)?
+            });
+            Ok(())
+        },
+        |text| whole = Some(text),
+    )?;
+    parts.extend(whole.map(Part::Text));
+    Ok(parts)
+}
+
+#[derive(Deserialize)]
+struct Source {
+    #[serde(rename = "type")]
+    kind: String,
+    media_type: Option<String>,
+    data: Option<String>,
+    url: Option<String>,
+}
+
+fn part(kind: &str, mut block: Fields<'_>, dropped: &mut Dropped) -> Result<Part, DecodeError> {
+    let part = match kind {
+        "text" => Part::Text(block.need("text")?),
+        "image" | "document" => {
+            let source: Source = block.need("source")?;
+            let media = match (source.kind.as_str(), source.media_type, source.data, source.url) {
+                ("base64", Some(media_type), Some(data), _) => Media::Base64 { media_type, data },
+                ("url", _, _, Some(url)) => Media::Url(url),
+                ("text", _, Some(data), _) if kind == "document" => {
+                    let title = block.take::<String>("title")?;
+                    block.finish(dropped);
+                    return Ok(Part::Text(match title {
+                        Some(title) => format!("{title}\n\n{data}"),
+                        None => data,
+                    }));
+                }
+                (other, ..) => return Err(unsupported(format!("{kind} source `{other}`"))),
+            };
+            if kind == "image" {
+                Part::Image(media)
+            } else {
+                Part::Document {
+                    media,
+                    title: block.take("title")?,
+                }
             }
         }
+        other => return Err(unsupported(format!("content block `{other}`"))),
+    };
+    block.finish(dropped);
+    Ok(part)
+}
+
+fn tool(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut tool = Fields::new(raw.get(), "tools.")?;
+    tool.ignore(&["cache_control", "defer_loading"]);
+    let kind = tool.kind()?;
+    if !kind.is_empty() && kind != "custom" {
+        // These run at Anthropic; the other tools Anthropic defines run in the agent.
+        // https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools
+        let hosted = ["web_search", "web_fetch", "code_execution", "tool_search"];
+        if hosted.iter().any(|prefix| kind.starts_with(prefix)) {
+            out.dropped.insert(format!("tools.{kind}"));
+            return Ok(());
+        }
+        return Err(unsupported(format!("tool type `{kind}`")));
     }
-    flush(&mut output, &mut parts, Role::Assistant);
-    Ok(Response {
-        id: wire.id,
-        model: wire.model,
-        output,
-        stop,
-        usage: usage(&wire.usage),
-    })
+    let declared = Tool {
+        name: tool.need("name")?,
+        description: tool.take("description")?,
+        input: Input::Json {
+            schema: Some(tool.need("input_schema")?),
+            strict: tool.take("strict")?.unwrap_or(false),
+        },
+    };
+    tool.finish(&mut out.dropped);
+    out.request.declare(declared);
+    Ok(())
 }
 
-enum ResponseBlock {
-    Text(String),
-    Item(Item),
+fn tool_choice(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
+    let mut choice = Fields::new(raw.get(), "tool_choice.")?;
+    out.request.tool_choice = match choice.kind()?.as_str() {
+        "auto" => Some(ToolChoice::Auto),
+        "none" => Some(ToolChoice::None),
+        "any" => Some(ToolChoice::Required),
+        "tool" => Some(ToolChoice::Named(choice.need("name")?)),
+        _ => {
+            out.dropped.insert("tool_choice".to_owned());
+            None
+        }
+    };
+    out.request.parallel_tool_calls = choice
+        .take::<bool>("disable_parallel_tool_use")?
+        .map(|disable| !disable);
+    choice.finish(&mut out.dropped);
+    Ok(())
 }
 
-fn response_block(raw: &RawValue) -> Result<ResponseBlock, DecodeError> {
-    let text = raw.get();
-    let head: BlockHead = serde_json::from_str(text)?;
-    Ok(match head.kind.as_str() {
-        "text" => ResponseBlock::Text(serde_json::from_str::<ResponseTextIn>(text)?.text),
-        "thinking" => {
-            let block: ResponseThinkingIn = serde_json::from_str(text)?;
-            ResponseBlock::Item(Item::Reasoning(Reasoning {
-                text: block.thinking,
-                summary: Vec::new(),
-                origin: reasoning_origin(block.signature.unwrap_or_default()),
-            }))
-        }
-        "redacted_thinking" => {
-            let block: ResponseRedactedIn = serde_json::from_str(text)?;
-            ResponseBlock::Item(Item::Reasoning(Reasoning {
-                text: String::new(),
-                summary: Vec::new(),
-                origin: redacted_origin(block.data),
-            }))
-        }
-        "tool_use" => {
-            let block: ResponseToolUseIn = serde_json::from_str(text)?;
-            ResponseBlock::Item(Item::ToolCall(ToolCall {
-                id: block.id,
+pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
+    let answer: Answer = serde_json::from_slice(body)?;
+    let mut output = Vec::new();
+    for block in answer.content {
+        match block.kind.as_str() {
+            "text" => output.push(Output::Text(block.text)),
+            "tool_use" => output.push(Output::ToolCall(ToolCall {
+                id: call_id(block.id),
                 name: block.name,
-                kind: ToolKind::Function,
-                arguments: block.input.as_str().to_owned(),
-            }))
+                arguments: block.input.map_or_default(|input| input.get().to_owned()),
+                custom: false,
+            })),
+            "thinking" | "redacted_thinking" => {}
+            other => return Err(unsupported(format!("answer block `{other}`"))),
         }
-        other => {
-            return Err(DecodeError::Event(format!(
-                "unsupported content block {other}"
-            )));
-        }
+    }
+    let stop = answer
+        .stop_reason
+        .ok_or_else(|| unsupported("an answer without a stop reason"))?;
+    Ok(Response {
+        id: answer.id,
+        model: answer.model,
+        output,
+        stop: stop_reason(&stop),
+        usage: answer.usage.into(),
     })
-}
-
-pub(super) fn stop_reason(value: &str) -> Result<StopReason, DecodeError> {
-    match value {
-        "end_turn" => Ok(StopReason::EndTurn),
-        "max_tokens" => Ok(StopReason::MaxTokens),
-        "tool_use" => Ok(StopReason::ToolUse),
-        "stop_sequence" => Ok(StopReason::StopSequence),
-        "refusal" => Ok(StopReason::Refusal),
-        "model_context_window_exceeded" => Ok(StopReason::ContextWindow),
-        other => Err(DecodeError::Event(format!("stop_reason {other}"))),
-    }
-}
-
-pub(super) fn usage(wire: &UsageIn) -> Usage {
-    let mut usage = Usage::default();
-    merge_usage(&mut usage, wire);
-    usage
-}
-
-pub(super) fn merge_usage(usage: &mut Usage, wire: &UsageIn) {
-    if let Some(value) = wire.input {
-        usage.input_uncached = value;
-    }
-    if let Some(value) = wire.cache_read {
-        usage.cache_read = value;
-    }
-    if let Some(value) = wire.cache_write {
-        usage.cache_write = value;
-    }
-    if let Some(value) = wire.output {
-        usage.output = value;
-    }
 }

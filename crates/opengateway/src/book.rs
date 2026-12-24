@@ -1,0 +1,628 @@
+mod accounts;
+mod history;
+
+use std::collections::HashMap;
+use std::fs::{self, File, TryLockError};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use anyhow::Context as _;
+use rusqlite::Connection;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
+
+pub(crate) use accounts::{Account, Computer, Other, Role, Secret, Share, Shares, SignIn};
+pub(crate) use history::{
+    Agent, Answer, Conversation, Day, Event, Failure, Happened, History, Left, PaidUse, Reason,
+};
+
+use crate::decide::{
+    self, AccountId, Call, Choice, Kind, Out, Question, Trouble, Why, answered, decide, knocked,
+    record,
+};
+use history::{Write, Writer};
+
+const AN_AGENT_IS_WORKING: i64 = 5 * 60_000;
+const A_STOPPED_AGENT_WAITS: i64 = 12 * 3_600_000;
+const SHARES_SAVED_EVERY: i64 = 10_000;
+const CONVERSATION_TOUCHED_EVERY: i64 = 86_400_000;
+const CLAUDE_READS: u64 = 1_000_000;
+const GPT_READS: u64 = 400_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doing {
+    Asking,
+    Waiting { until: i64 },
+    Stopped,
+    Thinking,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Working {
+    pub(crate) computer: String,
+    pub(crate) program: String,
+    pub(crate) model: String,
+    pub(crate) account: Option<AccountId>,
+    pub(crate) doing: Doing,
+    pub(crate) at: i64,
+}
+
+#[derive(Debug)]
+struct State {
+    accounts: Vec<Arc<Account>>,
+    shares: HashMap<AccountId, Shares>,
+    shares_saved_at: HashMap<AccountId, i64>,
+    outs: Vec<Out>,
+    // The vendor's own sentence for an account it refuses.
+    words: HashMap<AccountId, String>,
+    computers: Vec<Computer>,
+    conversations: HashMap<String, Conversation>,
+    working: HashMap<String, Working>,
+    address: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Book {
+    state: Mutex<State>,
+    db: Arc<Mutex<Connection>>,
+    writer: Mutex<Option<Writer>>,
+    pub(crate) history: History,
+    pub(crate) changed: Notify,
+    _lock: File,
+}
+
+// Everything the pages and the agents' messages are made from.
+#[derive(Debug, Clone)]
+pub(crate) struct View {
+    pub(crate) now: i64,
+    pub(crate) accounts: Vec<Seen>,
+    pub(crate) computers: Vec<Computer>,
+    pub(crate) working: Vec<Working>,
+    pub(crate) address: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Seen {
+    pub(crate) account: Arc<Account>,
+    pub(crate) shares: Option<Shares>,
+    pub(crate) outs: Vec<Out>,
+    pub(crate) words: Option<String>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn hashed(key: &str) -> [u8; 32] {
+    Sha256::digest(key.as_bytes()).into()
+}
+
+impl State {
+    fn for_the_rule(&self) -> Vec<decide::Account> {
+        self.accounts
+            .iter()
+            .map(|a| {
+                let shares = self.shares.get(&a.id);
+                decide::Account {
+                    id: a.id,
+                    kind: a.kind,
+                    models: a.other.as_ref().map(|o| o.models.clone()).unwrap_or_default(),
+                    reads: match a.kind {
+                        Kind::ClaudePlan | Kind::AnthropicKey => CLAUDE_READS,
+                        Kind::ChatGptPlan | Kind::OpenAiKey => GPT_READS,
+                        Kind::OtherPlan | Kind::OtherKey => a.other.as_ref().map_or(0, |o| o.reads),
+                    },
+                    ends_at: shares.and_then(|s| {
+                        s.windows
+                            .iter()
+                            .max_by_key(|w| w.window_minutes)
+                            .and_then(|w| w.ends_at)
+                    }),
+                    extra_until: shares.and_then(|s| s.extra_until),
+                    paused: a.paused,
+                }
+            })
+            .collect()
+    }
+
+    fn account(&self, id: AccountId) -> Option<&Arc<Account>> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    fn label(&self, id: AccountId) -> Option<String> {
+        self.account(id).map(|a| a.label())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Asked<'a> {
+    pub(crate) computer: &'a str,
+    pub(crate) program: &'a str,
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) conversation: Option<&'a str>,
+    pub(crate) model: &'a str,
+}
+
+impl Book {
+    pub(crate) fn open(home: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(home).with_context(|| format!("cannot make {}", home.display()))?;
+        fs::set_permissions(home, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot protect {}", home.display()))?;
+        let lock = File::create(home.join("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                anyhow::bail!("OpenGateway is already running with {}", home.display())
+            }
+            Err(TryLockError::Error(error)) => return Err(error).context("cannot lock the folder"),
+        }
+        let now = crate::now();
+        let db = accounts::open(&home.join("accounts.db")).context("cannot open accounts.db")?;
+        let loaded = accounts::load(&db).context("cannot read accounts.db")?;
+        let db = Arc::new(Mutex::new(db));
+        let path = home.join("history.db");
+        let (writer, conversations) =
+            history::open(&path, Arc::clone(&db), now).context("cannot open history.db")?;
+        for name in ["accounts.db", "history.db", "lock"] {
+            fs::set_permissions(home.join(name), fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(Self {
+            state: Mutex::new(State {
+                accounts: loaded.accounts.into_iter().map(Arc::new).collect(),
+                shares: loaded.shares.into_iter().collect(),
+                shares_saved_at: HashMap::new(),
+                outs: loaded.outs.into_iter().filter(|o| o.holds(now)).collect(),
+                words: HashMap::new(),
+                computers: loaded.computers,
+                conversations,
+                working: HashMap::new(),
+                address: loaded.address,
+            }),
+            db,
+            writer: Mutex::new(Some(writer)),
+            history: History::new(path),
+            changed: Notify::new(),
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn close(&self) {
+        let shares: Vec<_> = locked(&self.state)
+            .shares
+            .iter()
+            .map(|(id, shares)| (*id, shares.clone()))
+            .collect();
+        for (id, shares) in shares {
+            self.write(Write::Shares(id, shares));
+        }
+        if let Some(writer) = locked(&self.writer).take() {
+            writer.finish();
+        }
+    }
+
+    fn write(&self, write: Write) {
+        if let Some(writer) = &*locked(&self.writer) {
+            writer.send(write);
+        }
+    }
+
+    pub(crate) fn happened(&self, event: Event) {
+        self.write(Write::Event(crate::now(), event));
+    }
+
+    pub(crate) fn whose_key(&self, key: &str) -> Option<Computer> {
+        let hash = hashed(key);
+        locked(&self.state)
+            .computers
+            .iter()
+            .find(|c| c.key_hash == hash)
+            .cloned()
+    }
+
+    pub(crate) fn account(&self, id: AccountId) -> Option<Arc<Account>> {
+        locked(&self.state).account(id).cloned()
+    }
+
+    pub(crate) fn conversation(&self, id: &str) -> Option<Conversation> {
+        locked(&self.state).conversations.get(id).cloned()
+    }
+
+    pub(crate) fn choose(&self, question: &Question<'_>, may_knock: bool) -> Choice {
+        let now = crate::now();
+        let mut state = locked(&self.state);
+        let accounts = state.for_the_rule();
+        let choice = decide(question, &accounts, &state.outs, now);
+        if may_knock
+            && let Choice::Send {
+                account,
+                knock: true,
+            } = choice
+        {
+            knocked(&mut state.outs, account, now);
+        }
+        choice
+    }
+
+    pub(crate) fn has_model(&self, account: AccountId, model: &str) -> bool {
+        let accounts = locked(&self.state).for_the_rule();
+        accounts
+            .iter()
+            .find(|a| a.id == account)
+            .is_some_and(|a| decide::has_model(a, model, &accounts))
+    }
+
+    pub(crate) fn failed(&self, call: &Call<'_>, trouble: Trouble, words: Option<String>) {
+        let mut state = locked(&self.state);
+        let Some(out) = record(&mut state.outs, call, trouble, crate::now()) else {
+            return;
+        };
+        if let (Why::Refused | Why::SignIn, Some(words)) = (out.why, &words) {
+            state.words.insert(call.account, words.clone());
+        }
+        if out.times == 0
+            && let Some(account) = state.label(call.account)
+        {
+            self.write(Write::Event(
+                out.since,
+                Event::WentOut {
+                    account,
+                    reason: Reason {
+                        why: out.why,
+                        window_minutes: out.window_minutes,
+                    },
+                    model: out.model.clone(),
+                    until: out.time_is_named.then_some(out.until),
+                    words,
+                },
+            ));
+        }
+        self.save_outs(&state);
+    }
+
+    // Short troubles are not worth a write: they are over before the next start.
+    fn save_outs(&self, state: &State) {
+        let lasting: Vec<Out> = state
+            .outs
+            .iter()
+            .filter(|out| !matches!(out.why, Why::Outage | Why::Silent))
+            .cloned()
+            .collect();
+        self.write(Write::Outs(lasting));
+    }
+
+    pub(crate) fn saw(&self, account: AccountId, shares: Shares) {
+        let mut state = locked(&self.state);
+        let due = state
+            .shares_saved_at
+            .get(&account)
+            .is_none_or(|at| shares.seen_at - at >= SHARES_SAVED_EVERY);
+        if due {
+            state.shares_saved_at.insert(account, shares.seen_at);
+            self.write(Write::Shares(account, shares.clone()));
+        }
+        state.shares.insert(account, shares);
+    }
+
+    pub(crate) fn asks(&self, asked: &Asked<'_>, doing: Doing) {
+        let Some(id) = asked.agent else {
+            return;
+        };
+        let now = crate::now();
+        let mut state = locked(&self.state);
+        let account = state.working.get(id).and_then(|w| w.account);
+        state.working.insert(
+            id.to_owned(),
+            Working {
+                computer: asked.computer.to_owned(),
+                program: asked.program.to_owned(),
+                model: asked.model.to_owned(),
+                account,
+                doing,
+                at: now,
+            },
+        );
+    }
+
+    pub(crate) fn has_asked(&self, agent: &str) {
+        if let Some(working) = locked(&self.state).working.get_mut(agent)
+            && working.doing != Doing::Stopped
+        {
+            working.doing = Doing::Thinking;
+            working.at = crate::now();
+        }
+    }
+
+    // The answer has begun: from here on the conversation belongs to this account.
+    pub(crate) fn belongs(&self, asked: &Asked<'_>, account: AccountId, sealed_from: usize) {
+        let now = crate::now();
+        let mut state = locked(&self.state);
+        if let Some(working) = asked.agent.and_then(|id| state.working.get_mut(id)) {
+            working.account = Some(account);
+        }
+        let Some(id) = asked.conversation else {
+            return;
+        };
+        let next = Conversation {
+            account,
+            sealed_from,
+            called_invalid: false,
+            used_at: now,
+        };
+        self.keep(&mut state, id, next);
+    }
+
+    pub(crate) fn called_invalid(&self, id: &str, account: AccountId, sealed_from: usize) {
+        let next = Conversation {
+            account,
+            sealed_from,
+            called_invalid: true,
+            used_at: crate::now(),
+        };
+        self.keep(&mut locked(&self.state), id, next);
+    }
+
+    fn keep(&self, state: &mut State, id: &str, next: Conversation) {
+        let is_known = state.conversations.get(id).is_some_and(|old| {
+            old.account == next.account
+                && old.sealed_from == next.sealed_from
+                && old.called_invalid == next.called_invalid
+                && next.used_at - old.used_at < CONVERSATION_TOUCHED_EVERY
+        });
+        if !is_known {
+            state.conversations.insert(id.to_owned(), next.clone());
+            self.write(Write::Conversation(id.to_owned(), next));
+        }
+    }
+
+    pub(crate) fn why_out(&self, account: AccountId, model: &str) -> Option<Reason> {
+        let now = crate::now();
+        locked(&self.state)
+            .outs
+            .iter()
+            .find(|out| out.covers(account, model) && out.holds(now))
+            .map(|out| Reason {
+                why: out.why,
+                window_minutes: out.window_minutes,
+            })
+    }
+
+    pub(crate) fn answered(&self, call: &Call<'_>, answer: Answer) {
+        let mut state = locked(&self.state);
+        if !answered(&mut state.outs, call).is_empty() {
+            state.words.remove(&call.account);
+            self.save_outs(&state);
+        }
+        drop(state);
+        if let (Some(conversation), Some(left)) = (&answer.conversation, &answer.left)
+            && left.why.is_some()
+        {
+            self.write(Write::Moved {
+                from: left.account.clone(),
+                agent: Agent {
+                    conversation: conversation.clone(),
+                    program: answer.program.clone(),
+                    account: Some(answer.account.clone()),
+                    until: None,
+                },
+            });
+        }
+        self.write(Write::Answer(answer));
+        self.changed.notify_waiters();
+    }
+
+    pub(crate) fn stopped(&self, asked: &Asked<'_>, back: Option<(i64, AccountId)>) {
+        self.asks(asked, Doing::Stopped);
+        let account = back.and_then(|(_, id)| locked(&self.state).label(id));
+        self.write(Write::Stopped {
+            at: crate::now(),
+            agent: Agent {
+                conversation: asked.agent.unwrap_or(asked.computer).to_owned(),
+                program: asked.program.to_owned(),
+                account,
+                until: back.map(|(until, _)| until),
+            },
+        });
+    }
+
+    pub(crate) fn view(&self) -> View {
+        let now = crate::now();
+        let mut state = locked(&self.state);
+        state.working.retain(|_, w| {
+            now - w.at
+                < match w.doing {
+                    Doing::Asking | Doing::Waiting { .. } | Doing::Stopped => A_STOPPED_AGENT_WAITS,
+                    Doing::Thinking => AN_AGENT_IS_WORKING,
+                }
+        });
+        View {
+            now,
+            accounts: state
+                .accounts
+                .iter()
+                .map(|account| Seen {
+                    shares: state.shares.get(&account.id).cloned(),
+                    outs: state
+                        .outs
+                        .iter()
+                        .filter(|out| out.account == account.id && out.holds(now))
+                        .cloned()
+                        .collect(),
+                    words: state.words.get(&account.id).cloned(),
+                    account: Arc::clone(account),
+                })
+                .collect(),
+            computers: state.computers.clone(),
+            working: state.working.values().cloned().collect(),
+            address: state.address.clone(),
+        }
+    }
+
+    pub(crate) fn add_account(
+        &self,
+        name: &str,
+        kind: Kind,
+        sign_in: SignIn,
+        other: Option<Other>,
+    ) -> anyhow::Result<Arc<Account>> {
+        let mut state = locked(&self.state);
+        let id = accounts::add_account(&locked(&self.db), name, kind, &sign_in, other.as_ref())?;
+        let account = Arc::new(Account {
+            id,
+            name: name.to_owned(),
+            kind,
+            sign_in,
+            other,
+            paused: false,
+        });
+        state.accounts.push(Arc::clone(&account));
+        drop(state);
+        self.happened(Event::AccountAdded {
+            account: account.label(),
+        });
+        self.changed.notify_waiters();
+        Ok(account)
+    }
+
+    // On disk before anybody uses it: the vendor has already forgotten the old one.
+    pub(crate) fn renew(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<()> {
+        accounts::save_sign_in(&locked(&self.db), id, &sign_in)?;
+        self.edit(id, |account| account.sign_in = sign_in);
+        Ok(())
+    }
+
+    pub(crate) fn sign_in_again(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<()> {
+        self.renew(id, sign_in)?;
+        let mut state = locked(&self.state);
+        state
+            .outs
+            .retain(|out| out.account != id || !matches!(out.why, Why::SignIn | Why::Refused));
+        state.words.remove(&id);
+        self.save_outs(&state);
+        let label = state.label(id);
+        drop(state);
+        if let Some(account) = label {
+            self.happened(Event::SignedInAgain { account });
+        }
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    fn edit(&self, id: AccountId, change: impl FnOnce(&mut Account)) -> Option<Arc<Account>> {
+        let mut state = locked(&self.state);
+        let slot = state.accounts.iter_mut().find(|a| a.id == id)?;
+        change(Arc::make_mut(slot));
+        Some(Arc::clone(slot))
+    }
+
+    pub(crate) fn rename(&self, id: AccountId, name: &str) -> anyhow::Result<()> {
+        let from = self.account(id).map(|a| a.label());
+        let account = self.edit(id, |account| name.clone_into(&mut account.name));
+        if let (Some(from), Some(account)) = (from, account) {
+            accounts::save_account(&locked(&self.db), &account)?;
+            self.write(Write::Renamed {
+                from,
+                to: account.label(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pause(&self, id: AccountId, paused: bool) -> anyhow::Result<()> {
+        if let Some(account) = self.edit(id, |account| account.paused = paused) {
+            accounts::save_account(&locked(&self.db), &account)?;
+            let account = account.label();
+            self.happened(if paused {
+                Event::Paused { account }
+            } else {
+                Event::Resumed { account }
+            });
+        }
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) fn remove_account(&self, id: AccountId) -> anyhow::Result<()> {
+        let mut state = locked(&self.state);
+        let label = state.label(id);
+        accounts::remove_account(&locked(&self.db), id)?;
+        state.accounts.retain(|a| a.id != id);
+        state.outs.retain(|out| out.account != id);
+        state.shares.remove(&id);
+        drop(state);
+        if let Some(account) = label {
+            self.happened(Event::AccountRemoved { account });
+        }
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) fn add_computer(
+        &self,
+        wanted: &str,
+        role: Role,
+        key: &str,
+        zone: Option<&str>,
+    ) -> anyhow::Result<Computer> {
+        let mut state = locked(&self.state);
+        let name = std::iter::once(wanted.to_owned())
+            .chain((2..).map(|n| format!("{wanted} {n}")))
+            .find(|name| state.computers.iter().all(|c| c.name != *name))
+            .unwrap_or_default();
+        let key_hash = hashed(key);
+        let id = accounts::add_computer(&locked(&self.db), &name, role, key_hash, zone)?;
+        let computer = Computer {
+            id,
+            name: name.clone(),
+            role,
+            key_hash,
+            zone: zone.map(str::to_owned),
+        };
+        state.computers.push(computer.clone());
+        drop(state);
+        self.happened(match role {
+            Role::Computer => Event::Joined { computer: name },
+            Role::Program => Event::KeyMade { computer: name },
+            Role::Page => Event::MayLook { computer: name },
+        });
+        Ok(computer)
+    }
+
+    pub(crate) fn is_in_zone(&self, id: i64, zone: &str) -> anyhow::Result<()> {
+        let mut state = locked(&self.state);
+        if let Some(computer) = state.computers.iter_mut().find(|c| c.id == id)
+            && computer.zone.as_deref() != Some(zone)
+        {
+            accounts::save_zone(&locked(&self.db), id, zone)?;
+            computer.zone = Some(zone.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shut_out(&self, id: i64) -> anyhow::Result<Option<Computer>> {
+        let mut state = locked(&self.state);
+        accounts::remove_computer(&locked(&self.db), id)?;
+        let Some(at) = state.computers.iter().position(|c| c.id == id) else {
+            return Ok(None);
+        };
+        let computer = state.computers.remove(at);
+        state.working.retain(|_, w| w.computer != computer.name);
+        drop(state);
+        self.happened(Event::ShutOut {
+            computer: computer.name.clone(),
+        });
+        Ok(Some(computer))
+    }
+
+    pub(crate) fn is_reached_at(&self, address: &str) -> anyhow::Result<()> {
+        let mut state = locked(&self.state);
+        if state.address.as_deref() != Some(address) {
+            accounts::save_address(&locked(&self.db), address)?;
+            state.address = Some(address.to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

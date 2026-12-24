@@ -1,375 +1,296 @@
-use std::borrow::Cow;
-
 use bytes::Bytes;
+use serde_json::value::RawValue;
+use serde_json::{json, value::to_raw_value};
 
 use super::types::{
-    BlockOut, CacheControl, FormatOut, MessageOut, MetadataOut, OutputConfigOut, RequestOut,
-    ResponseOut, SourceOut, ThinkingOut, ToolChoiceOut, ToolInputOut, ToolOut, UsageOut,
+    Block, Body, CacheControl, Format, Message, OutputConfig, Request, Source, Tool, ToolChoice,
+    stop_reason_name,
 };
-use crate::codec::{EncodeOptions, EncodeResult, Encoded, Note};
-use crate::envelope;
-use crate::ir::{
-    Document, Effort, Item, Media, Origin, Part, Reasoning, Request, Response, Role, Speed,
-    StopReason, Thinking, Tool, ToolCall, ToolChoice, ToolKind, ToolResult, Usage,
-};
-use crate::raw::RawJson;
-use crate::reject::Rejection;
+use crate::fields::Dropped;
+use crate::ir::{self, Input, Item, Media, Output, Part, Response};
+use crate::translate::Note;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
-    User,
-    Assistant,
-}
+// The API refuses a request without `max_tokens`, which Codex does not send.
+// https://platform.claude.com/docs/en/api/messages
+const MAX_TOKENS: u32 = 32_000;
 
-impl Side {
-    fn role(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Assistant => "assistant",
+pub(crate) fn request(
+    request: &ir::Request,
+    model: &str,
+    dropped: &mut Dropped,
+    notes: &mut Vec<Note>,
+) -> serde_json::Result<Vec<u8>> {
+    let effort = request.effort.as_deref().and_then(|asked| {
+        let effort = match asked {
+            "none" | "minimal" => "low",
+            "low" | "medium" | "high" | "xhigh" | "max" => asked,
+            "ultra" => "max",
+            _ => {
+                dropped.insert("effort".to_owned());
+                return None;
+            }
+        };
+        if effort != asked {
+            notes.push(Note::EffortAdjusted);
+        }
+        Some(effort)
+    });
+    let format = request.format.as_ref().map(|format| Format {
+        kind: "json_schema",
+        schema: &format.schema,
+    });
+    let empty = to_raw_value(&json!({ "type": "object", "properties": {} }))?;
+    let custom = custom_schema()?;
+    let mut tools = Vec::with_capacity(request.tools.len());
+    for tool in &request.tools {
+        let (description, input_schema) = match &tool.input {
+            Input::Json { schema, strict } => {
+                if *strict {
+                    dropped.insert("tools.strict".to_owned());
+                }
+                let schema = schema.as_deref().unwrap_or(&empty);
+                (tool.description.clone(), schema)
+            }
+            Input::Text { format } => {
+                let description = with_grammar(tool.description.as_deref(), format.as_deref());
+                (description, &*custom)
+            }
+        };
+        tools.push(Tool {
+            name: &tool.name,
+            description,
+            input_schema,
+            cache_control: None,
+        });
+    }
+    let tool_choice = tool_choice(request, !tools.is_empty());
+    if let Some(last) = tools.last_mut() {
+        last.cache_control = Some(CacheControl::EPHEMERAL);
+    }
+    let mut system: Vec<Block<'_>> = request.system.iter().filter_map(|t| text(t)).collect();
+    if let Some(last) = system.last_mut() {
+        last.cache_control = Some(CacheControl::EPHEMERAL);
+    }
+    let mut messages = messages(&request.items)?;
+    // A vendor that refuses a prefilled answer still reads it as its own earlier turn.
+    // https://platform.claude.com/docs/en/build-with-claude/working-with-messages
+    if messages.last().is_some_and(|last| {
+        last.role == "assistant"
+            && !last
+                .content
+                .iter()
+                .any(|block| matches!(block.body, Body::ToolUse { .. }))
+    }) {
+        messages.push(Message {
+            role: "user",
+            content: text("Continue.").into_iter().collect(),
+        });
+        notes.push(Note::PrefillContinued);
+    }
+    // The newest turn writes the cache; the one before it is where the last request wrote, which
+    // the lookback of 20 blocks may not reach after many tool calls.
+    // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+    for message in messages
+        .iter_mut()
+        .rev()
+        .filter(|message| message.role == "user")
+        .take(2)
+    {
+        if let Some(last) = message.content.last_mut() {
+            last.cache_control = Some(CacheControl::EPHEMERAL);
         }
     }
-}
-
-pub fn encode_request(request: &Request, options: &EncodeOptions) -> EncodeResult {
-    let max_tokens = request
-        .max_output_tokens
-        .or(options.default_max_output)
-        .ok_or_else(|| {
-            Rejection::unsupported(
-                "max_tokens is required: set max_output for this model in catalog.override.toml",
-            )
-        })?;
-    let effort = match request.effort {
-        None => None,
-        Some(Effort::None | Effort::Minimal) => return Err(Rejection::Effort),
-        Some(
-            effort @ (Effort::Low | Effort::Medium | Effort::High | Effort::Xhigh | Effort::Max),
-        ) => Some(effort.as_str()),
-    };
-    let format = request.structured_output.as_ref().map(|output| FormatOut {
-        kind: "json_schema",
-        schema: &output.schema,
-    });
-    let output_config =
-        (effort.is_some() || format.is_some()).then_some(OutputConfigOut { effort, format });
-
-    let tools = encode_tools(&request.tools)?;
-    let mut notes = Vec::new();
-    let stream = request.stream || options.force_stream;
-    if options.force_stream && !request.stream {
-        notes.push(Note::StreamForced);
-    }
-
-    let body = RequestOut {
-        model: &request.model,
-        max_tokens,
-        stream,
-        thinking: encode_thinking(request),
-        output_config,
+    serde_json::to_vec(&Request {
+        model,
+        max_tokens: request.max_output_tokens.unwrap_or(MAX_TOKENS),
+        stream: request.stream,
+        thinking: request.thinking.as_ref(),
+        output_config: (effort.is_some() || format.is_some())
+            .then_some(OutputConfig { effort, format }),
         temperature: request.temperature,
         top_p: request.top_p,
         stop_sequences: &request.stop,
-        speed: request.speed.map(|speed| match speed {
-            Speed::Fast => "fast",
-        }),
-        metadata: request
-            .user
-            .as_deref()
-            .map(|user_id| MetadataOut { user_id }),
-        tool_choice: encode_tool_choice(request, !tools.is_empty())?,
-        cache_control: CacheControl::ephemeral(),
+        tool_choice,
         tools,
-        system: encode_system(&request.system)?,
-        messages: encode_messages(&request.items)?,
-    };
-    let body = serde_json::to_vec(&body)
-        .map_err(|error| Rejection::unsupported(format!("serialize request: {error}")))?;
-    Ok(Encoded {
-        body: Bytes::from(body),
-        notes,
+        system,
+        messages,
     })
 }
 
-fn encode_thinking(request: &Request) -> Option<ThinkingOut> {
-    request.thinking.map(|thinking| match thinking {
-        Thinking::Adaptive => ThinkingOut::Adaptive,
-        Thinking::Enabled { budget_tokens } => ThinkingOut::Enabled { budget_tokens },
-        Thinking::Disabled => ThinkingOut::Disabled,
-    })
+fn custom_schema() -> serde_json::Result<Box<RawValue>> {
+    to_raw_value(&json!({
+        "type": "object",
+        "properties": { "input": { "type": "string" } },
+        "required": ["input"],
+    }))
 }
 
-fn encode_tools(tools: &[Tool]) -> Result<Vec<ToolOut<'_>>, Rejection> {
-    let mut out = tools
-        .iter()
-        .map(|tool| match tool {
-            Tool::Function {
-                name,
-                description,
-                parameters,
-                strict,
-            } => Ok(ToolOut {
-                name,
-                description: description.as_deref(),
-                input_schema: parameters,
-                strict: *strict,
-                cache_control: None,
-            }),
-            Tool::Custom { .. } => Err(Rejection::unsupported("custom tool")),
-            Tool::Hosted { kind } => Err(Rejection::unsupported(format!("hosted tool {kind}"))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if let Some(last) = out.last_mut() {
-        last.cache_control = Some(CacheControl::ephemeral());
+// The grammar of a freeform tool is all that says how its text has to look.
+fn with_grammar(description: Option<&str>, format: Option<&RawValue>) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Grammar {
+        definition: String,
     }
-    Ok(out)
+    let grammar = format.and_then(|raw| serde_json::from_str::<Grammar>(raw.get()).ok());
+    match grammar {
+        None => description.map(str::to_owned),
+        Some(grammar) => Some(format!(
+            "{}\n\nThe input must match this grammar:\n{}",
+            description.unwrap_or_default(),
+            grammar.definition
+        )),
+    }
 }
 
-fn encode_tool_choice(
-    request: &Request,
-    has_tools: bool,
-) -> Result<Option<ToolChoiceOut<'_>>, Rejection> {
+fn tool_choice(request: &ir::Request, has_tools: bool) -> Option<ToolChoice<'_>> {
     let disable = (request.parallel_tool_calls == Some(false)).then_some(true);
-    let choice = request.tool_choice.as_ref().unwrap_or(&ToolChoice::Auto);
-    if !has_tools {
-        return match choice {
-            ToolChoice::Auto | ToolChoice::None => Ok(None),
-            ToolChoice::Required | ToolChoice::Named(_) => {
-                Err(Rejection::unsupported("tool_choice without tools"))
+    let (kind, name) = match &request.tool_choice {
+        _ if !has_tools => return None,
+        Some(ir::ToolChoice::None) => ("none", None),
+        Some(ir::ToolChoice::Required) => ("any", None),
+        Some(ir::ToolChoice::Named(name)) if request.tools.iter().any(|t| t.name == *name) => {
+            ("tool", Some(name.as_str()))
+        }
+        None if disable.is_none() => return None,
+        Some(ir::ToolChoice::Auto | ir::ToolChoice::Named(_)) | None => ("auto", None),
+    };
+    Some(ToolChoice {
+        kind,
+        name,
+        disable_parallel_tool_use: disable.filter(|_| kind != "none"),
+    })
+}
+
+// Anthropic refuses a text block without anything to read.
+// https://platform.claude.com/docs/en/api/messages
+fn text(text: &str) -> Option<Block<'_>> {
+    (!text.trim().is_empty()).then(|| Body::Text { text }.into())
+}
+
+fn messages(items: &[Item]) -> serde_json::Result<Vec<Message<'_>>> {
+    let mut messages: Vec<Message<'_>> = Vec::new();
+    for item in items {
+        let (role, content): (_, Vec<Block<'_>>) = match item {
+            Item::User(parts) => ("user", parts.iter().filter_map(part).collect()),
+            Item::System(value) => ("user", text(value).into_iter().collect()),
+            Item::Assistant(value) => ("assistant", text(value).into_iter().collect()),
+            Item::ToolCall(call) => {
+                let body = Body::ToolUse {
+                    id: &call.id,
+                    name: &call.name,
+                    input: input(&call.arguments, call.custom)?,
+                };
+                ("assistant", vec![body.into()])
+            }
+            Item::ToolResult(result) => {
+                let body = Body::ToolResult {
+                    tool_use_id: &result.id,
+                    content: result.parts.iter().filter_map(part).collect(),
+                    is_error: result.is_error,
+                };
+                ("user", vec![body.into()])
             }
         };
-    }
-    Ok(match choice {
-        ToolChoice::Auto => {
-            (request.tool_choice.is_some() || disable.is_some()).then_some(ToolChoiceOut::Auto {
-                disable_parallel_tool_use: disable,
-            })
-        }
-        ToolChoice::None => Some(ToolChoiceOut::None),
-        ToolChoice::Required => Some(ToolChoiceOut::Any {
-            disable_parallel_tool_use: disable,
-        }),
-        ToolChoice::Named(name) => Some(ToolChoiceOut::Tool {
-            name,
-            disable_parallel_tool_use: disable,
-        }),
-    })
-}
-
-fn encode_system(parts: &[Part]) -> Result<Vec<BlockOut<'_>>, Rejection> {
-    let mut blocks = Vec::new();
-    for part in parts {
-        match part {
-            Part::Text(text) => {
-                if let Some(block) = text_block(text) {
-                    blocks.push(block);
-                }
-            }
-            Part::Image(_) => return Err(Rejection::ImageBlock),
-            Part::Document(_) => return Err(Rejection::DocumentBlock),
-        }
-    }
-    if let Some(BlockOut::Text { cache_control, .. }) = blocks.last_mut() {
-        *cache_control = Some(CacheControl::ephemeral());
-    }
-    Ok(blocks)
-}
-
-// Anthropic rejects empty text blocks with a 400.
-// https://platform.claude.com/docs/en/api/errors
-fn text_block(text: &str) -> Option<BlockOut<'_>> {
-    (!text.is_empty()).then_some(BlockOut::Text {
-        text,
-        cache_control: None,
-    })
-}
-
-fn encode_messages(items: &[Item]) -> Result<Vec<MessageOut<'_>>, Rejection> {
-    let mut messages: Vec<(Side, Vec<BlockOut<'_>>)> = Vec::new();
-    for item in items {
-        let (side, blocks) = encode_item(item)?;
-        if blocks.is_empty() {
+        if content.is_empty() {
             continue;
         }
         match messages.last_mut() {
-            Some((last, existing)) if *last == side => existing.extend(blocks),
-            Some(_) | None => messages.push((side, blocks)),
+            Some(last) if last.role == role => last.content.extend(content),
+            Some(_) | None => messages.push(Message { role, content }),
         }
     }
-    Ok(messages
-        .into_iter()
-        .map(|(side, mut content)| {
-            content.sort_by_key(|block| !block.is_tool_result());
-            MessageOut {
-                role: side.role(),
-                content,
-            }
-        })
-        .collect())
-}
-
-fn encode_item(item: &Item) -> Result<(Side, Vec<BlockOut<'_>>), Rejection> {
-    match item {
-        Item::Message { role, parts } => {
-            let (side, text_only) = match role {
-                Role::User => (Side::User, false),
-                Role::Assistant => (Side::Assistant, true),
-            };
-            Ok((side, encode_parts(parts, text_only)?))
-        }
-        Item::System { .. } => Err(Rejection::MidConvSystem),
-        Item::Reasoning(reasoning) => Ok((Side::Assistant, vec![encode_reasoning(reasoning)?])),
-        Item::ToolCall(call) => Ok((Side::Assistant, vec![encode_tool_call(call)?])),
-        Item::ToolResult(result) => Ok((Side::User, vec![encode_tool_result(result)?])),
+    // Results have to open the message that answers the calls.
+    // https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls
+    for message in &mut messages {
+        message
+            .content
+            .sort_by_key(|block| !matches!(block.body, Body::ToolResult { .. }));
     }
+    Ok(messages)
 }
 
-fn encode_parts(parts: &[Part], text_only: bool) -> Result<Vec<BlockOut<'_>>, Rejection> {
-    let mut blocks = Vec::new();
-    for part in parts {
-        match part {
-            Part::Text(text) => blocks.extend(text_block(text)),
-            Part::Image(_) if text_only => return Err(Rejection::ImageBlock),
-            Part::Document(_) if text_only => return Err(Rejection::DocumentBlock),
-            Part::Image(media) => blocks.push(BlockOut::Image {
-                source: source(media),
-            }),
-            Part::Document(Document { media, title }) => blocks.push(BlockOut::Document {
-                source: source(media),
-                title: title.as_deref(),
-            }),
+// A tool input has to be an object; whatever else a model wrote is kept inside one.
+fn input(arguments: &str, custom: bool) -> serde_json::Result<Box<RawValue>> {
+    if !custom {
+        if arguments.is_empty() {
+            return to_raw_value(&json!({}));
+        }
+        if arguments.trim_start().starts_with('{')
+            && let Ok(raw) = serde_json::from_str::<Box<RawValue>>(arguments)
+        {
+            return Ok(raw);
         }
     }
-    Ok(blocks)
+    to_raw_value(&json!({ "input": arguments }))
 }
 
-fn source(media: &Media) -> SourceOut<'_> {
+fn part(part: &Part) -> Option<Block<'_>> {
+    let body = match part {
+        Part::Text(value) => return text(value),
+        Part::Image(media) => Body::Image {
+            source: source(media),
+        },
+        Part::Document { media, title } => Body::Document {
+            source: source(media),
+            title: title.as_deref(),
+        },
+    };
+    Some(body.into())
+}
+
+fn source(media: &Media) -> Source<'_> {
     match media {
-        Media::Base64 { media_type, data } => SourceOut::Base64 { media_type, data },
-        Media::Url(url) => SourceOut::Url { url },
+        Media::Base64 { media_type, data } => Source::Base64 { media_type, data },
+        Media::Url(url) => Source::Url { url },
     }
 }
 
-fn encode_reasoning(reasoning: &Reasoning) -> Result<BlockOut<'_>, Rejection> {
-    match &reasoning.origin {
-        Origin::Anthropic { signature } => Ok(BlockOut::Thinking {
-            thinking: Cow::Borrowed(&reasoning.text),
-            signature: Cow::Borrowed(signature),
-        }),
-        Origin::AnthropicRedacted { data } => Ok(BlockOut::RedactedThinking { data }),
-        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Plain => {
-            Err(Rejection::ThinkingSignature)
-        }
-    }
+#[derive(serde::Serialize)]
+struct Answer<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    model: &'a str,
+    content: Vec<Block<'a>>,
+    stop_reason: &'static str,
+    stop_sequence: Option<&'a str>,
+    usage: serde_json::Value,
 }
 
-fn tool_input(call: &ToolCall) -> Result<RawJson, Rejection> {
-    let invalid = || Rejection::unsupported(format!("arguments of tool call {}", call.id));
-    if !call.arguments.trim_start().starts_with('{') {
-        return Err(invalid());
-    }
-    RawJson::parse(call.arguments.clone()).map_err(|_| invalid())
+pub(super) fn usage(usage: ir::Usage) -> serde_json::Value {
+    json!({
+        "input_tokens": usage.input_uncached,
+        "cache_creation_input_tokens": usage.cache_write,
+        "cache_read_input_tokens": usage.cache_read,
+        "output_tokens": usage.output,
+    })
 }
 
-fn encode_tool_call(call: &ToolCall) -> Result<BlockOut<'_>, Rejection> {
-    match call.kind {
-        ToolKind::Function => Ok(BlockOut::ToolUse {
-            id: &call.id,
-            name: &call.name,
-            input: ToolInputOut::Raw(tool_input(call)?),
-        }),
-        ToolKind::Custom => Err(Rejection::unsupported("custom tool call")),
-    }
-}
-
-fn encode_tool_result(result: &ToolResult) -> Result<BlockOut<'_>, Rejection> {
-    match result.kind {
-        ToolKind::Function => Ok(BlockOut::ToolResult {
-            tool_use_id: &result.call_id,
-            content: encode_parts(&result.parts, false)?,
-            is_error: result.is_error,
-        }),
-        ToolKind::Custom => Err(Rejection::unsupported("custom tool result")),
-    }
-}
-
-pub fn encode_response(response: &Response) -> Bytes {
+pub(crate) fn response(response: &Response) -> serde_json::Result<Bytes> {
     let mut content = Vec::new();
     for item in &response.output {
         match item {
-            Item::Message { parts, .. } => {
-                for part in parts {
-                    if let Part::Text(text) = part {
-                        content.push(BlockOut::Text {
-                            text,
-                            cache_control: None,
-                        });
-                    }
+            Output::Text(value) => content.push(Body::Text { text: value }.into()),
+            Output::ToolCall(call) => content.push(
+                Body::ToolUse {
+                    id: &call.id,
+                    name: &call.name,
+                    input: input(&call.arguments, call.custom)?,
                 }
-            }
-            Item::Reasoning(reasoning) => content.push(client_reasoning(reasoning)),
-            Item::ToolCall(call) => content.push(BlockOut::ToolUse {
-                id: &call.id,
-                name: &call.name,
-                input: client_tool_input(&call.arguments),
-            }),
-            Item::System { .. } | Item::ToolResult(_) => {}
+                .into(),
+            ),
         }
     }
-    let body = ResponseOut {
+    serde_json::to_vec(&Answer {
         id: &response.id,
         kind: "message",
         role: "assistant",
         model: &response.model,
         content,
-        stop_reason: Some(stop_reason_name(response.stop)),
+        stop_reason: stop_reason_name(response.stop),
         stop_sequence: None,
-        usage: usage_out(&response.usage),
-    };
-    Bytes::from(serde_json::to_vec(&body).unwrap_or_default())
-}
-
-fn client_tool_input(arguments: &str) -> ToolInputOut {
-    if !arguments.trim_start().starts_with('{') {
-        return ToolInputOut::Empty;
-    }
-    RawJson::parse(arguments.to_owned()).map_or(ToolInputOut::Empty, ToolInputOut::Raw)
-}
-
-fn client_reasoning(reasoning: &Reasoning) -> BlockOut<'_> {
-    let thinking = if reasoning.text.is_empty() {
-        Cow::Owned(reasoning.summary.join("\n\n"))
-    } else {
-        Cow::Borrowed(reasoning.text.as_str())
-    };
-    match &reasoning.origin {
-        Origin::Anthropic { signature } => BlockOut::Thinking {
-            thinking,
-            signature: Cow::Borrowed(signature),
-        },
-        Origin::AnthropicRedacted { data } => BlockOut::RedactedThinking { data },
-        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Plain => BlockOut::Thinking {
-            thinking,
-            signature: Cow::Owned(envelope::seal(&reasoning.origin)),
-        },
-    }
-}
-
-pub(super) fn stop_reason_name(stop: StopReason) -> &'static str {
-    match stop {
-        StopReason::EndTurn => "end_turn",
-        StopReason::MaxTokens => "max_tokens",
-        StopReason::ToolUse => "tool_use",
-        StopReason::StopSequence => "stop_sequence",
-        StopReason::Refusal | StopReason::ContentFilter => "refusal",
-        StopReason::ContextWindow => "model_context_window_exceeded",
-    }
-}
-
-pub(super) fn usage_out(usage: &Usage) -> UsageOut {
-    UsageOut {
-        input: usage.input_uncached,
-        cache_write: usage.cache_write,
-        cache_read: usage.cache_read,
-        output: usage.output,
-    }
+        usage: usage(response.usage),
+    })
+    .map(Bytes::from)
 }

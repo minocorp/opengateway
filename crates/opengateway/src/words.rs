@@ -1,0 +1,89 @@
+pub(crate) mod time;
+
+use proto::{ErrorBody, ErrorKind};
+
+use crate::book::{Seen, View};
+use crate::decide::{AccountId, Why};
+use time::Clock;
+
+impl View {
+    pub(crate) fn label(&self, id: AccountId) -> Option<String> {
+        self.accounts
+            .iter()
+            .find(|seen| seen.account.id == id)
+            .map(|seen| seen.account.label())
+    }
+}
+
+fn is_out_only_by(seen: &Seen, test: fn(Why) -> bool) -> bool {
+    !seen.account.paused && !seen.outs.is_empty() && seen.outs.iter().all(|out| test(out.why))
+}
+
+// What an agent prints when nobody can answer.
+pub(crate) fn nothing_left(
+    view: &View,
+    back: Option<(i64, AccountId)>,
+    zone: Option<&str>,
+    address: &str,
+) -> ErrorBody {
+    let usable = |seen: &&Seen| !seen.account.paused;
+    if view.accounts.is_empty() {
+        let message = format!("No plan yet. Open {address}/admin and add one.");
+        return ErrorBody::new(403, ErrorKind::Permission, message);
+    }
+    if view
+        .accounts
+        .iter()
+        .any(|seen| is_out_only_by(seen, |why| matches!(why, Why::Outage | Why::Silent)))
+    {
+        return ErrorBody::new(529, ErrorKind::Overloaded, "No account answers right now.");
+    }
+    let sign_in = view
+        .accounts
+        .iter()
+        .filter(usable)
+        .find(|seen| is_out_only_by(seen, |why| matches!(why, Why::SignIn | Why::Refused)))
+        .map(|seen| {
+            let label = seen.account.label();
+            format!(" {label} needs a new sign-in: {address}/admin")
+        })
+        .unwrap_or_default();
+    let clock = Clock::new(view.now, zone);
+    if let Some((until, id)) = back {
+        let mut error = ErrorBody::new(
+            429,
+            ErrorKind::UsageLimit,
+            format!(
+                "Every plan is used up. {} is free first, at {} ({}). Then type \"continue\".{sign_in}",
+                view.label(id).unwrap_or_default(),
+                clock.when(until),
+                clock.distance(until),
+            ),
+        );
+        error.resets_at = u64::try_from((until + 999) / 1_000).ok();
+        return error;
+    }
+    if view
+        .accounts
+        .iter()
+        .any(|seen| is_out_only_by(seen, |why| why == Why::Limit))
+    {
+        let message = format!(
+            "Every plan is used up, and none says until when. Type \"continue\" in a while.{sign_in}"
+        );
+        return ErrorBody::new(429, ErrorKind::UsageLimit, message);
+    }
+    let message = if sign_in.is_empty() {
+        format!("No account can answer this. See {address}/admin")
+    } else {
+        format!("No account can answer.{sign_in}")
+    };
+    ErrorBody::new(403, ErrorKind::Permission, message)
+}
+
+pub(crate) fn unknown_key(address: &str) -> ErrorBody {
+    let message = format!(
+        "OpenGateway does not know this computer. Open {address}/admin/computers and paste the line shown there here."
+    );
+    ErrorBody::new(401, ErrorKind::Authentication, message)
+}
