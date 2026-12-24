@@ -557,6 +557,20 @@ fn week_compared() {
                 ..base()
             },
         ),
+        (
+            "probe up to 2 min",
+            Rules {
+                probe_most: 120_000,
+                ..base()
+            },
+        ),
+        (
+            "probe up to 5 min",
+            Rules {
+                probe_most: 300_000,
+                ..base()
+            },
+        ),
         ("no blip wait", Rules { blip: 0, ..base() }),
         (
             "blip 30 s",
