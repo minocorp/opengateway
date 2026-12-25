@@ -2,7 +2,7 @@
 
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0 AS xx
 
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS build
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS build
 COPY --from=xx / /
 RUN apk add --no-cache clang gcc lld musl-dev rustup
 ENV PATH=/root/.cargo/bin:$PATH
