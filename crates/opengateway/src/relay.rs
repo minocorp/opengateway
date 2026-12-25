@@ -665,7 +665,7 @@ impl Relay {
                         }
                         models.front().cloned()
                     });
-                    if is_unknown && !native && next.flatten().is_some_and(|next| next != model) {
+                    if is_unknown && next.flatten().is_some_and(|next| next != model) {
                         same_again = Some(id);
                         continue;
                     }
