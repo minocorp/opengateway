@@ -12,6 +12,7 @@ pub(crate) struct Request {
     pub(crate) system: Vec<String>,
     pub(crate) items: Vec<Item>,
     pub(crate) tools: Vec<Tool>,
+    pub(crate) search: Option<Search>,
     pub(crate) tool_choice: Option<ToolChoice>,
     pub(crate) parallel_tool_calls: Option<bool>,
     pub(crate) max_output_tokens: Option<u32>,
@@ -31,6 +32,8 @@ pub(crate) struct Decoded {
     pub(crate) dropped: Dropped,
     pub(crate) reasoning: bool,
     pub(crate) namespaces: Namespaces,
+    // The tools asked for that only the client's own vendor runs.
+    pub(crate) hosted: Vec<String>,
 }
 
 // Flat tool name to Codex's namespace and the name inside it.
@@ -92,6 +95,14 @@ pub(crate) enum Input {
     },
 }
 
+// The web search that the vendor runs by itself, and what it is limited to.
+#[derive(Debug)]
+pub(crate) struct Search {
+    pub(crate) allowed_domains: Option<Vec<String>>,
+    pub(crate) blocked_domains: Option<Vec<String>>,
+    pub(crate) user_location: Option<Box<RawValue>>,
+}
+
 impl Request {
     // A tool declared again replaces the earlier one in its place.
     pub(crate) fn declare(&mut self, tool: Tool) {
@@ -151,6 +162,26 @@ pub(crate) struct Response {
 pub(crate) enum Output {
     Text(String),
     ToolCall(ToolCall),
+    Searched(Searched),
+}
+
+// What the vendor searched the web for while it answered, and the pages the answer names.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Searched {
+    pub(crate) queries: Vec<String>,
+    pub(crate) pages: Vec<Page>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Page {
+    pub(crate) url: String,
+    pub(crate) title: String,
+}
+
+impl Searched {
+    pub(crate) fn query(&self) -> String {
+        self.queries.join(", ")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +227,7 @@ pub(crate) enum Event {
     Stop {
         index: u32,
     },
+    Searched(Searched),
     Usage(Usage),
     End(StopReason),
     Error(ErrorBody),

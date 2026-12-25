@@ -3,9 +3,9 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use super::encode::usage;
+use super::encode::{search_id, search_result, usage};
 use super::types::{Error, StreamEvent, stop_details, stop_reason, stop_reason_name};
-use crate::ir::{Event, StopReason, Usage, call_id};
+use crate::ir::{Event, Searched, StopReason, Usage, call_id};
 use crate::{
     Api,
     error::{DecodeError, ErrorBody, ErrorKind},
@@ -127,6 +127,8 @@ pub(crate) struct Encoder {
     open: Option<(u32, u32, &'static str)>,
     stop: Option<StopReason>,
     usage: Usage,
+    id: String,
+    searches: usize,
 }
 
 impl Encoder {
@@ -167,6 +169,7 @@ impl Encoder {
                     self.close(out);
                 }
             }
+            Event::Searched(searched) => self.searched(&searched, out),
             Event::Usage(usage) => self.usage = usage,
             Event::End(stop) => self.stop = Some(stop),
             Event::Error(error) => self.fail(&error, out),
@@ -197,7 +200,7 @@ impl Encoder {
         emit(
             out,
             "message_delta",
-            json!({ "delta": delta, "usage": usage(self.usage) }),
+            json!({ "delta": delta, "usage": usage(self.usage, self.searches) }),
         );
         emit(out, "message_stop", json!({}));
     }
@@ -207,6 +210,7 @@ impl Encoder {
             return;
         }
         self.started = true;
+        id.clone_into(&mut self.id);
         let message = json!({
             "id": id,
             "type": "message",
@@ -215,7 +219,7 @@ impl Encoder {
             "content": [],
             "stop_reason": null,
             "stop_sequence": null,
-            "usage": usage(Usage::default()),
+            "usage": usage(Usage::default(), 0),
         });
         emit(out, "message_start", json!({ "message": message }));
     }
@@ -230,6 +234,18 @@ impl Encoder {
             "content_block_start",
             json!({ "index": at, "content_block": block }),
         );
+    }
+
+    fn searched(&mut self, searched: &Searched, out: &mut Vec<Bytes>) {
+        self.searches = searched.queries.len();
+        let id = search_id(&self.id);
+        let call =
+            json!({ "type": "server_tool_use", "id": id, "name": "web_search", "input": {} });
+        self.open(0, "tool", &call, out);
+        let text = json!({ "query": searched.query() }).to_string();
+        self.push(Event::Delta { index: 0, text }, out);
+        self.open(0, "result", &search_result(&id, searched), out);
+        self.close(out);
     }
 
     fn close(&mut self, out: &mut Vec<Bytes>) {

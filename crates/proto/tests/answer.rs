@@ -358,3 +358,64 @@ fn a_refusal_of_claude_reaches_codex_with_its_explanation() {
     let ending = &claude[claude.len() - 2]["delta"];
     assert_eq!(ending["stop_details"]["explanation"], "could enable harm");
 }
+
+#[test]
+fn a_search_of_gpt_reaches_claude_code_as_one_of_anthropic() {
+    let searched = json!({ "type": "web_search_call", "id": "ws_1", "status": "completed",
+        "action": { "type": "search", "queries": ["rust", "rust news"] } });
+    let opened = json!({ "type": "web_search_call", "id": "ws_2", "status": "completed",
+        "action": { "type": "open_page", "url": "https://rust-lang.org" } });
+    let citation = json!({ "type": "url_citation", "start_index": 0, "end_index": 4,
+        "url": "https://rust-lang.org", "title": "Rust" });
+    let message = json!({ "type": "message", "content": [
+        { "type": "output_text", "text": "Rust is out.", "annotations": [citation, citation] },
+    ] });
+    let output = json!([searched, opened, message]);
+    let whole = whole(
+        Api::Messages,
+        Vendor::ChatGpt,
+        &json!({ "id": "resp_1", "model": "gpt-6.1-sol", "status": "completed", "output": output }),
+    );
+    let content = &whole["content"];
+    assert_eq!(content[0]["text"], "Rust is out.");
+    assert_eq!(content[1]["type"], "server_tool_use");
+    assert_eq!(content[1]["input"], json!({ "query": "rust, rust news" }));
+    assert_eq!(content[2]["tool_use_id"], content[1]["id"]);
+    assert_eq!(content[2]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(content[2]["content"][0]["title"], "Rust");
+    assert_eq!(content[2]["content"][0]["url"], "https://rust-lang.org");
+    assert_eq!(whole["usage"]["server_tool_use"]["web_search_requests"], 1);
+
+    let mut upstream = vec![
+        json!({ "type": "response.created", "response": { "id": "resp_1", "model": "gpt-6.1-sol" } }),
+    ];
+    for (index, item) in output.as_array().unwrap().iter().enumerate() {
+        upstream.push(
+            json!({ "type": "response.output_item.done", "output_index": index, "item": item }),
+        );
+    }
+    upstream.push(json!({ "type": "response.completed", "response": {} }));
+    let upstream = frames(&upstream);
+    assert_eq!(
+        collected(Api::Messages, Vendor::ChatGpt, &upstream).unwrap(),
+        whole
+    );
+    let stream = events(&streamed(Api::Messages, Vendor::ChatGpt, &upstream));
+    let blocks: Vec<&Value> = stream
+        .iter()
+        .filter(|event| event["type"] == "content_block_start")
+        .map(|event| &event["content_block"])
+        .collect();
+    assert_eq!(blocks[1]["id"], content[1]["id"]);
+    assert_eq!(*blocks[2], content[2]);
+    let delta = stream
+        .iter()
+        .find(|event| event["delta"]["type"] == "input_json_delta")
+        .unwrap();
+    assert_eq!(
+        delta["delta"]["partial_json"],
+        r#"{"query":"rust, rust news"}"#
+    );
+    let usage = &stream[stream.len() - 2]["usage"];
+    assert_eq!(usage["server_tool_use"]["web_search_requests"], 1);
+}

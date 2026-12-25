@@ -558,3 +558,71 @@ fn further_results_of_a_call_do_not_become_results_of_their_own() {
     assert_eq!(second[1]["text"], "Further output of an earlier call:");
     assert_eq!(second[2]["text"], "news");
 }
+
+fn search() -> Value {
+    json!({ "model": "claude-opus-5-6", "max_tokens": 100,
+        "messages": [{ "role": "user", "content": "Perform a web search for the query: rust" }],
+        "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8,
+            "allowed_domains": ["rust-lang.org"] }],
+        "tool_choice": { "type": "tool", "name": "web_search" } })
+}
+
+#[test]
+fn a_search_is_run_by_a_responses_vendor() {
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &search());
+    assert_eq!(
+        body["tools"],
+        json!([{ "type": "web_search", "filters": { "allowed_domains": ["rust-lang.org"] } }])
+    );
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(notes, ["dropped max_tokens, tools.max_uses"]);
+}
+
+#[test]
+fn a_question_that_only_a_hosted_tool_can_answer_is_not_answered_without_it() {
+    let refused = |client: Api, vendor: Vendor, body: &Value| {
+        let result = translate(client, vendor, body.to_string().as_bytes());
+        assert!(
+            matches!(result, Err(DecodeError::Unsupported(_))),
+            "{body}: {result:?}"
+        );
+    };
+    refused(Api::Messages, Vendor::Kimi, &search());
+    let mut fetch = claude(&hello());
+    fetch["tools"] = json!([{ "type": "web_fetch_20260318", "name": "web_fetch" }]);
+    refused(Api::Messages, Vendor::ChatGpt, &fetch);
+    let mut codex = codex(&json!("hi"));
+    codex["tools"] = json!([{ "type": "web_search" }]);
+    refused(Api::Responses, Vendor::Messages, &codex);
+
+    let mut body = search();
+    let own = json!({ "name": "a", "input_schema": { "type": "object" } });
+    body["tools"].as_array_mut().unwrap().push(own);
+    let (body, notes) = sent(Api::Messages, Vendor::Kimi, &body);
+    assert_eq!(body["tools"][0]["name"], "a");
+    assert_eq!(notes, ["dropped tools.max_uses, tools.web_search"]);
+}
+
+#[test]
+fn an_earlier_search_of_claude_stays_in_the_conversation() {
+    let body = claude(&json!([
+        { "role": "assistant", "content": [
+            { "type": "server_tool_use", "id": "s", "name": "web_search", "input": { "query": "rust" } },
+            { "type": "web_search_tool_result", "tool_use_id": "s", "content": [
+                { "type": "web_search_result", "title": "Rust", "url": "https://rust-lang.org",
+                  "encrypted_content": "x" },
+            ] },
+        ] },
+        { "role": "user", "content": "go on" },
+    ]));
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+    assert_eq!(
+        body["input"][0]["content"][0]["text"],
+        "(searched the web: rust)"
+    );
+    assert_eq!(
+        body["input"][1]["content"][0]["text"],
+        "(found: Rust https://rust-lang.org)"
+    );
+    assert_eq!(notes, ["dropped content.encrypted_content, max_tokens"]);
+}

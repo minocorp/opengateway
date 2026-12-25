@@ -72,10 +72,11 @@ pub struct Back {
 pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, DecodeError> {
     let text = std::str::from_utf8(body).map_err(|error| DecodeError::Json(error.to_string()))?;
     let Decoded {
-        request,
+        mut request,
         mut dropped,
         reasoning,
         namespaces,
+        mut hosted,
     } = match client {
         Api::Messages => messages::decode_request(text),
         Api::Responses => responses::decode_request(text),
@@ -84,6 +85,22 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
     if reasoning {
         notes.push(Note::ReasoningDropped);
     }
+    match to.vendor {
+        Vendor::Messages | Vendor::OtherMessages | Vendor::Kimi => {
+            hosted.extend(request.search.take().map(|_| "web_search".to_owned()));
+        }
+        Vendor::Responses | Vendor::ChatGpt => {}
+    }
+    // Without the only tools that can answer it, a model answers with something it made up.
+    if request.tools.is_empty()
+        && request.search.is_none()
+        && let Some(kind) = hosted.first()
+    {
+        return Err(DecodeError::unsupported(format!(
+            "a question that only `{kind}` can answer"
+        )));
+    }
+    dropped.extend(hosted.iter().map(|kind| format!("tools.{kind}")));
     let mut custom = BTreeSet::new();
     let body = match to.vendor {
         Vendor::Messages | Vendor::OtherMessages | Vendor::Kimi => {
@@ -279,10 +296,13 @@ impl Collector {
                     match self.blocks.iter_mut().find(|(at, _)| *at == index) {
                         Some((_, Output::Text(whole))) => whole.push_str(&text),
                         Some((_, Output::ToolCall(call))) => call.arguments.push_str(&text),
-                        None => {}
+                        Some((_, Output::Searched(_))) | None => {}
                     }
                 }
                 Event::Stop { .. } => {}
+                Event::Searched(searched) => {
+                    self.blocks.push((u32::MAX, Output::Searched(searched)));
+                }
                 Event::Usage(usage) => self.usage = usage,
                 Event::End(stop) => self.stop = Some(stop),
                 Event::Error(error) => self.failed = Some(error.message),

@@ -1,10 +1,12 @@
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use super::decode::{error_body, stop, tool_call};
-use super::encode::{call_item, freeform_input, item_id, message_item, response_object, text_part};
+use super::decode::{cite, error_body, query, stop, tool_call};
+use super::encode::{
+    call_item, freeform_input, item_id, message_item, response_object, search_item, text_part,
+};
 use super::types::{AnswerItem, Error, StreamEvent};
-use crate::ir::{Event, StopReason, ToolCall, Usage};
+use crate::ir::{Event, Searched, StopReason, ToolCall, Usage};
 use crate::translate::Back;
 use crate::{
     Api,
@@ -27,6 +29,7 @@ pub(crate) struct Decoder {
     called: bool,
     refused: bool,
     finished: bool,
+    searched: Searched,
 }
 
 impl Decoder {
@@ -97,6 +100,9 @@ impl Decoder {
                 for index in 0..self.blocks.len() {
                     self.close(index, &mut out);
                 }
+                if !self.searched.queries.is_empty() {
+                    out.push(Event::Searched(std::mem::take(&mut self.searched)));
+                }
                 if let Some(usage) = response.usage {
                     out.push(Event::Usage(Usage::from(usage)));
                 }
@@ -135,6 +141,7 @@ impl Decoder {
             "message" => {
                 for (content, part) in (0..).zip(item.content.unwrap_or_default()) {
                     self.refused |= part.refusal.is_some();
+                    cite(&mut self.searched, part.annotations);
                     if let Some(text) = part.text.or(part.refusal) {
                         let index = self.open_text((output, content), out);
                         self.complete(index, text, out);
@@ -148,6 +155,7 @@ impl Decoder {
                 self.fill(index, whole, out);
                 self.close(index, out);
             }
+            "web_search_call" => self.searched.queries.extend(item.action.and_then(query)),
             "reasoning" => {}
             other => return Err(DecodeError::unsupported(format!("answer item `{other}`"))),
         }
@@ -299,6 +307,7 @@ impl Encoder {
             }
             Event::Delta { index, text } => self.delta(index, &text, out),
             Event::Stop { index } => self.close(index, out),
+            Event::Searched(searched) => self.searched(&searched, out),
             Event::Usage(usage) => self.usage = Some(usage),
             Event::End(stop) => self.stop = Some(stop),
             Event::Error(error) => self.fail(&error, out),
@@ -490,6 +499,15 @@ impl Encoder {
             "response.output_item.done",
             json!({ "output_index": output, "item": item }),
         );
+        self.output.push(item);
+    }
+
+    fn searched(&mut self, searched: &Searched, out: &mut Vec<Bytes>) {
+        let (output, id) = self.next("ws");
+        let item = search_item(&id, searched);
+        for name in ["response.output_item.added", "response.output_item.done"] {
+            self.emit(out, name, json!({ "output_index": output, "item": item }));
+        }
         self.output.push(item);
     }
 

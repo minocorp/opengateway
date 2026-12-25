@@ -1,12 +1,12 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::types::{Answer, AnswerItem, Error};
+use super::types::{Action, Annotation, Answer, AnswerItem, Error};
 use crate::error::{DecodeError, ErrorBody, ErrorKind};
 use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
-    Decoded, Format, Input, Item, Media, Output, Part, Response, StopReason, Tool, ToolCall,
-    ToolChoice, ToolResult, call_id,
+    Decoded, Format, Input, Item, Media, Output, Page, Part, Response, Searched, StopReason, Tool,
+    ToolCall, ToolChoice, ToolResult, call_id,
 };
 
 pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
@@ -109,7 +109,7 @@ fn tool(raw: &RawValue, space: Option<&str>, out: &mut Decoded) -> Result<(), De
         // https://platform.openai.com/docs/guides/tools
         kind @ ("web_search" | "web_search_preview" | "file_search" | "code_interpreter"
         | "image_generation" | "mcp") => {
-            out.dropped.insert(format!("tools.{kind}"));
+            out.hosted.push(kind.to_owned());
             return Ok(());
         }
         other => return Err(DecodeError::unsupported(format!("tool type `{other}`"))),
@@ -320,11 +320,13 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
     let mut output = Vec::new();
     let mut refused = false;
     let mut called = false;
+    let mut searched = Searched::default();
     for item in answer.output {
         match item.kind.as_str() {
             "message" => {
                 for part in item.content.unwrap_or_default() {
                     refused |= part.refusal.is_some();
+                    cite(&mut searched, part.annotations);
                     output.extend(part.text.or(part.refusal).map(Output::Text));
                 }
             }
@@ -332,9 +334,13 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
                 called = true;
                 output.push(Output::ToolCall(tool_call(item)));
             }
+            "web_search_call" => searched.queries.extend(item.action.and_then(query)),
             "reasoning" => {}
             other => return Err(DecodeError::unsupported(format!("answer item `{other}`"))),
         }
+    }
+    if !searched.queries.is_empty() {
+        output.push(Output::Searched(searched));
     }
     let incomplete = (answer.status.as_deref() == Some("incomplete")).then(|| {
         answer
@@ -349,6 +355,29 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
         stop: stop(incomplete, refused, called),
         usage: answer.usage.map_or_default(Into::into),
     })
+}
+
+// Opening a page or looking through it belongs to the search before it.
+// https://developers.openai.com/api/docs/guides/tools-web-search
+pub(super) fn query(action: Action) -> Option<String> {
+    let queries = action.queries.filter(|queries| !queries.is_empty());
+    (action.kind == "search").then(|| {
+        queries.map_or_else(
+            || action.query.unwrap_or_default(),
+            |queries| queries.join(", "),
+        )
+    })
+}
+
+pub(super) fn cite(searched: &mut Searched, annotations: Option<Vec<Annotation>>) {
+    for annotation in annotations.unwrap_or_default() {
+        if let Some(url) = annotation.url
+            && searched.pages.iter().all(|page| page.url != url)
+        {
+            let title = annotation.title.unwrap_or_else(|| url.clone());
+            searched.pages.push(Page { url, title });
+        }
+    }
 }
 
 pub(super) fn tool_call(item: AnswerItem) -> ToolCall {

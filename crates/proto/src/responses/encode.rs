@@ -5,9 +5,9 @@ use bytes::Bytes;
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 
-use super::types::{Format, Item, Part, Reasoning, Request, Text, Tool};
+use super::types::{Filters, Format, Item, Part, Reasoning, Request, Text, Tool};
 use crate::fields::Dropped;
-use crate::ir::{self, Input, Media, Output, Response, StopReason, ToolCall, Usage};
+use crate::ir::{self, Input, Media, Output, Response, Searched, StopReason, ToolCall, Usage};
 use crate::translate::{Back, Note, Vendor};
 
 pub(crate) fn request(
@@ -47,11 +47,18 @@ pub(crate) fn request(
     if instructions.is_empty() && chatgpt {
         "You are a helpful coding assistant.".clone_into(&mut instructions);
     }
-    let tools = request
+    let mut tools = request
         .tools
         .iter()
         .map(tool)
         .collect::<serde_json::Result<Vec<_>>>()?;
+    tools.extend(request.search.as_ref().map(|search| Tool::WebSearch {
+        filters: Filters {
+            allowed_domains: search.allowed_domains.as_deref(),
+            blocked_domains: search.blocked_domains.as_deref(),
+        },
+        user_location: search.user_location.as_deref(),
+    }));
     let tool_choice = request
         .tool_choice
         .as_ref()
@@ -120,6 +127,9 @@ fn tool_choice(choice: &ir::ToolChoice, tools: &[ir::Tool]) -> Option<Value> {
         ir::ToolChoice::Auto => json!("auto"),
         ir::ToolChoice::None => json!("none"),
         ir::ToolChoice::Required => json!("required"),
+        // The search has no name to be called by, but where it is alone it is the one required.
+        // https://developers.openai.com/api/reference/resources/responses/methods/create
+        ir::ToolChoice::Named(_) if tools.is_empty() => json!("required"),
         ir::ToolChoice::Named(name) => {
             let tool = tools.iter().find(|tool| tool.name == *name)?;
             let kind = match tool.input {
@@ -250,6 +260,15 @@ pub(super) fn call_item(id: &str, call: &ToolCall, status: &str, back: &Back) ->
     item
 }
 
+pub(super) fn search_item(id: &str, searched: &Searched) -> Value {
+    let pages = searched.pages.iter();
+    let sources: Vec<Value> = pages
+        .map(|page| json!({ "type": "url", "url": page.url }))
+        .collect();
+    let action = json!({ "type": "search", "query": searched.query(), "sources": sources });
+    json!({ "type": "web_search_call", "id": id, "status": "completed", "action": action })
+}
+
 pub(super) fn response_object(
     id: &str,
     model: &str,
@@ -305,6 +324,9 @@ pub(crate) fn response(response: &Response, back: &Back) -> Bytes {
         .map(|(index, item)| match item {
             Output::Text(text) => {
                 message_item(&item_id("msg", &response.id, index), text, "completed")
+            }
+            Output::Searched(searched) => {
+                search_item(&item_id("ws", &response.id, index), searched)
             }
             Output::ToolCall(call) => {
                 let mut call = call.clone();

@@ -2,14 +2,14 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use serde_json::value::RawValue;
-use serde_json::{json, value::to_raw_value};
+use serde_json::{Value, json, value::to_raw_value};
 
 use super::types::{
     Block, Body, CacheControl, Format, Message, OutputConfig, Request, Source, Tool, ToolChoice,
     stop_details, stop_reason_name,
 };
 use crate::fields::Dropped;
-use crate::ir::{self, Input, Item, Media, Output, Part, Response, ToolResult};
+use crate::ir::{self, Input, Item, Media, Output, Part, Response, Searched, ToolResult, call_id};
 use crate::translate::{Note, Vendor};
 
 const NOT_KEPT: &str = "The reasoning before this step was not kept.";
@@ -327,36 +327,65 @@ struct Answer<'a> {
     kind: &'static str,
     role: &'static str,
     model: &'a str,
-    content: Vec<Block<'a>>,
+    content: Vec<Box<RawValue>>,
     stop_reason: &'static str,
     stop_sequence: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stop_details: Option<serde_json::Value>,
-    usage: serde_json::Value,
+    stop_details: Option<Value>,
+    usage: Value,
 }
 
-pub(super) fn usage(usage: ir::Usage) -> serde_json::Value {
-    json!({
+pub(super) fn usage(usage: ir::Usage, searches: usize) -> Value {
+    let mut value = json!({
         "input_tokens": usage.input_uncached,
         "cache_creation_input_tokens": usage.cache_write,
         "cache_read_input_tokens": usage.cache_read,
         "output_tokens": usage.output,
-    })
+    });
+    if let Some(map) = value.as_object_mut()
+        && searches > 0
+    {
+        let hosted = json!({ "web_search_requests": searches });
+        map.insert("server_tool_use".to_owned(), hosted);
+    }
+    value
+}
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool
+pub(super) fn search_id(answer: &str) -> String {
+    call_id(format!("srvtoolu_{answer}"))
+}
+
+pub(super) fn search_result(id: &str, searched: &Searched) -> Value {
+    let pages: Vec<Value> = searched
+        .pages
+        .iter()
+        .map(|page| {
+            json!({ "type": "web_search_result", "title": page.title, "url": page.url,
+                "encrypted_content": "", "page_age": null })
+        })
+        .collect();
+    json!({ "type": "web_search_tool_result", "tool_use_id": id, "content": pages })
 }
 
 pub(crate) fn response(response: &Response) -> serde_json::Result<Bytes> {
     let mut content = Vec::new();
+    let mut searches = 0;
     for item in &response.output {
         match item {
-            Output::Text(value) => content.push(Body::Text { text: value }.into()),
-            Output::ToolCall(call) => content.push(
-                Body::ToolUse {
-                    id: &call.id,
-                    name: &call.name,
-                    input: input(&call.arguments, call.custom)?,
-                }
-                .into(),
-            ),
+            Output::Text(value) => content.push(to_raw_value(&Body::Text { text: value })?),
+            Output::ToolCall(call) => content.push(to_raw_value(&Body::ToolUse {
+                id: &call.id,
+                name: &call.name,
+                input: input(&call.arguments, call.custom)?,
+            })?),
+            Output::Searched(searched) => {
+                searches = searched.queries.len();
+                let id = search_id(&response.id);
+                content.push(to_raw_value(&json!({ "type": "server_tool_use", "id": id,
+                    "name": "web_search", "input": { "query": searched.query() } }))?);
+                content.push(to_raw_value(&search_result(&id, searched))?);
+            }
         }
     }
     serde_json::to_vec(&Answer {
@@ -368,7 +397,7 @@ pub(crate) fn response(response: &Response) -> serde_json::Result<Bytes> {
         stop_reason: stop_reason_name(&response.stop),
         stop_sequence: None,
         stop_details: stop_details(&response.stop),
-        usage: usage(response.usage),
+        usage: usage(response.usage, searches),
     })
     .map(Bytes::from)
 }
