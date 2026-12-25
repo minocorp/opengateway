@@ -464,3 +464,33 @@ fn a_paid_key_is_not_knocked_at() {
     let used_up = outs(&[(P, limit(1_000_000))]);
     assert_eq!(decide(&claude(), &accounts, &used_up, 900_000), send(6));
 }
+
+#[test]
+fn a_plan_has_what_its_vendor_makes_and_another_plan_what_it_lists() {
+    let mut other = account(4, Kind::OtherPlan);
+    other.models = vec!["glm-5".to_owned()];
+    let accounts = [
+        account(A, Kind::ClaudePlan),
+        account(C, Kind::ChatGptPlan),
+        other,
+    ];
+    let whose = |model| {
+        let having = accounts.iter().filter(|a| has_model(a, model, &accounts));
+        having.map(|a| a.id).collect::<Vec<_>>()
+    };
+    assert_eq!(whose("claude-x"), [A]);
+    assert_eq!(whose("gpt-x"), [C]);
+    assert_eq!(whose("o9"), [C]);
+    assert_eq!(whose("glm-5"), [4]);
+}
+
+#[test]
+fn among_paid_keys_the_one_of_the_models_vendor_comes_first() {
+    let accounts = [
+        account(A, Kind::ClaudePlan),
+        account(4, Kind::OpenAiKey),
+        account(P, Kind::AnthropicKey),
+    ];
+    let used_up = outs(&[(A, limit(10_000_000))]);
+    assert_eq!(decide(&claude(), &accounts, &used_up, 1), send(P));
+}
