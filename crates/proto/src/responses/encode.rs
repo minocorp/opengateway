@@ -260,12 +260,15 @@ pub(super) fn response_object(
         "model": model,
         "output": output,
         "usage": usage.map(|usage| {
-            let input = usage.input_uncached + usage.cache_read + usage.cache_write;
+            let input = usage
+                .input_uncached
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write);
             json!({
                 "input_tokens": input,
                 "input_tokens_details": { "cached_tokens": usage.cache_read },
                 "output_tokens": usage.output,
-                "total_tokens": input + usage.output,
+                "total_tokens": input.saturating_add(usage.output),
             })
         }),
     })
