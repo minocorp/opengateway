@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use bytes::BytesMut;
 use futures_util::{Stream, StreamExt as _};
 use proto::{Api, sse};
 use serde_json::Value;
@@ -31,8 +30,7 @@ impl From<Trouble> for Cut {
 // The vendor's events, each with its bytes as they came.
 pub(super) struct Frames {
     chunks: Chunks,
-    buffer: BytesMut,
-    searched: usize,
+    events: sse::Events,
     silence: Duration,
     stopping: Stopping,
 }
@@ -41,40 +39,26 @@ impl Frames {
     pub(super) fn new(response: reqwest::Response, silence: Duration, stopping: Stopping) -> Self {
         Self {
             chunks: Box::pin(response.bytes_stream()),
-            buffer: BytesMut::new(),
-            searched: 0,
+            events: sse::Events::default(),
             silence,
             stopping,
         }
     }
 
-    fn split(&mut self) -> Option<Bytes> {
-        let from = self.searched.saturating_sub(3);
-        let unsearched = self.buffer.get(from..).unwrap_or_default();
-        let after = |mark: &[u8]| {
-            let at = unsearched.windows(mark.len()).position(|w| w == mark)?;
-            Some(at + mark.len())
-        };
-        let end = [after(b"\n\n"), after(b"\r\n\r\n")]
-            .into_iter()
-            .flatten()
-            .min();
-        self.searched = if end.is_some() { 0 } else { self.buffer.len() };
-        end.map(|end| self.buffer.split_to(from + end).freeze())
-    }
-
     // Some vendors end without the blank line that closes an event.
     fn last_words(&mut self) -> Option<Bytes> {
-        let mut rest = self.buffer.split();
+        let mut rest = self.events.rest();
         rest.extend_from_slice(b"\n\n");
         let is_whole =
             |frame: sse::Frame| serde_json::from_str::<serde::de::IgnoredAny>(&frame.data).is_ok();
-        parse(&rest).is_some_and(is_whole).then(|| rest.freeze())
+        sse::parse(&rest)
+            .is_some_and(is_whole)
+            .then(|| rest.freeze())
     }
 
     pub(super) async fn next(&mut self) -> Result<Option<Bytes>, Cut> {
         loop {
-            if let Some(frame) = self.split() {
+            if let Some(frame) = self.events.take() {
                 return Ok(Some(frame));
             }
             let chunk = tokio::select! {
@@ -85,7 +69,7 @@ impl Frames {
                 Err(_) => return Err(Trouble::Silent.into()),
                 Ok(None) => return Ok(self.last_words()),
                 Ok(Some(Err(_))) => return Err(Trouble::Outage.into()),
-                Ok(Some(Ok(chunk))) => self.buffer.extend_from_slice(&chunk),
+                Ok(Some(Ok(chunk))) => self.events.push(&chunk),
             }
         }
     }
@@ -103,10 +87,6 @@ pub(super) enum Meaning {
 struct Head<'a> {
     #[serde(rename = "type", borrow)]
     kind: Option<Cow<'a, str>>,
-}
-
-pub(super) fn parse(raw: &[u8]) -> Option<sse::Frame> {
-    sse::Parser::default().push(raw).pop()
 }
 
 pub(super) fn meaning(kind: Kind, frame: &sse::Frame) -> Meaning {

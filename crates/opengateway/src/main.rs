@@ -9,6 +9,8 @@ use std::fmt::Display;
 use std::io::Write as _;
 use std::process::ExitCode;
 
+use axum::http::header::{AsHeaderName, HeaderMap};
+
 fn now() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
@@ -16,6 +18,10 @@ fn now() -> i64 {
 // The server's own log. Nothing is left to do if stderr is gone too.
 fn note(line: impl Display) {
     drop(writeln!(std::io::stderr(), "{line}"));
+}
+
+fn header(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
+    headers.get(name)?.to_str().ok()
 }
 
 fn main() -> ExitCode {

@@ -12,6 +12,9 @@ use crate::decide::{AccountId, Why};
 pub(crate) use text::{Part, Text};
 use time::Clock;
 
+pub(crate) const CLAUDE_CODE: &str = "Claude Code";
+pub(crate) const CODEX: &str = "Codex";
+
 // What the pages and the terminal say is made of these records and nothing else.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
@@ -27,26 +30,16 @@ pub(crate) struct Facts {
     pub(crate) paid: Vec<PaidUse>,
 }
 
-impl View {
-    pub(crate) fn label(&self, id: AccountId) -> Option<String> {
-        self.accounts
-            .iter()
-            .find(|seen| seen.account.id == id)
-            .map(|seen| seen.account.label())
-    }
-}
-
-// "A", "A and B", "A, B and C"
-pub(crate) fn list(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
-}
-
 fn is_out_only_by(seen: &Seen, test: fn(Why) -> bool) -> bool {
     !seen.account.paused && !seen.outs.is_empty() && seen.outs.iter().all(|out| test(out.why))
+}
+
+fn after_a_move(day: Day) -> String {
+    if day.moved > 0 {
+        format!(", {} of them after a move", day.moved)
+    } else {
+        String::new()
+    }
 }
 
 // What an agent prints when nobody can answer.
@@ -73,10 +66,16 @@ pub(crate) fn nothing_left(
         .filter(|seen| is_out_only_by(seen, |why| matches!(why, Why::SignIn | Why::Refused)))
         .map(|seen| seen.account.label())
         .collect();
-    let sign_in = match signed_out.as_slice() {
-        [] => String::new(),
-        [one] => format!(" {one} needs a new sign-in: {address}/admin"),
-        several => format!(" {} need a new sign-in: {address}/admin", list(several)),
+    let needs = if signed_out.len() == 1 {
+        "needs"
+    } else {
+        "need"
+    };
+    let sign_in = if signed_out.is_empty() {
+        String::new()
+    } else {
+        let who = Text::default().accounts(&signed_out);
+        format!(" {who} {needs} a new sign-in: {address}/admin")
     };
     let clock = Clock::new(view.now, zone);
     if let Some((until, id)) = back {

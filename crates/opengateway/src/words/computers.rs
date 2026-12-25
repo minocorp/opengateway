@@ -1,15 +1,17 @@
 use super::time::plural;
+use super::{CLAUDE_CODE, CODEX};
 use crate::book::{Computer, Doing, Role, Working};
+
+fn of<'a>(computer: &Computer, working: &'a [Working]) -> impl Iterator<Item = &'a Working> {
+    working
+        .iter()
+        .filter(move |w| w.computer == computer.name && w.is_working())
+}
 
 // What the list of computers says beside a name.
 pub(crate) fn doing(computer: &Computer, working: &[Working]) -> String {
-    let mine = || {
-        working
-            .iter()
-            .filter(|w| w.computer == computer.name && w.doing != Doing::Stopped)
-    };
-    let agents = mine().count();
-    let waiting = mine().any(|w| matches!(w.doing, Doing::Waiting { .. }));
+    let agents = of(computer, working).count();
+    let waiting = of(computer, working).any(|w| w.doing == Doing::Waiting);
     match computer.role {
         Role::Page => "May look at this page".to_owned(),
         Role::Computer | Role::Program if agents > 0 => {
@@ -25,10 +27,7 @@ pub(crate) fn before_shutting_out(computer: &Computer, working: &[Working]) -> S
     if computer.role == Role::Page {
         return "It cannot see this page after that.".to_owned();
     }
-    let agents = working
-        .iter()
-        .filter(|w| w.computer == computer.name && w.doing != Doing::Stopped)
-        .count();
+    let agents = of(computer, working).count();
     let stops = match agents {
         0 => "It cannot ask anything after that.".to_owned(),
         1 => "Its agent stops at once.".to_owned(),
@@ -76,7 +75,7 @@ pub(crate) fn joined(joined: &Joined) -> String {
             joined.wanted
         ));
     }
-    let both = [("Claude Code", &joined.claude), ("Codex", &joined.codex)];
+    let both = [(CLAUDE_CODE, &joined.claude), (CODEX, &joined.codex)];
     let tried: Vec<String> = both
         .iter()
         .filter_map(|(program, tried)| Some(through(program, tried.as_ref()?)))

@@ -56,7 +56,11 @@ pub(crate) fn request(
         schema: &format.schema,
     });
     let empty = to_raw_value(&json!({ "type": "object", "properties": {} }))?;
-    let custom = custom_schema()?;
+    let custom = to_raw_value(&json!({
+        "type": "object",
+        "properties": { "input": { "type": "string" } },
+        "required": ["input"],
+    }))?;
     let mut tools = Vec::with_capacity(request.tools.len());
     for tool in &request.tools {
         let (description, input_schema) = match &tool.input {
@@ -143,14 +147,6 @@ pub(crate) fn request(
         system,
         messages,
     })
-}
-
-fn custom_schema() -> serde_json::Result<Box<RawValue>> {
-    to_raw_value(&json!({
-        "type": "object",
-        "properties": { "input": { "type": "string" } },
-        "required": ["input"],
-    }))
 }
 
 // The grammar of a freeform tool is all that says how its text has to look.

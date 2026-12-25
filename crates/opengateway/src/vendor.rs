@@ -18,6 +18,7 @@ const OAUTH_BETA: &str = "oauth-2025-04-20";
 const NEWEST_OPUS: &str = "claude-opus-5-6";
 const FIVE_HOURS: u32 = 300;
 const A_WEEK: u32 = 10_080;
+pub(crate) const WORDS_KEPT: usize = 300;
 
 pub(crate) fn speaks(kind: Kind) -> Api {
     match kind {
@@ -43,10 +44,7 @@ pub(crate) fn dialect(kind: Kind, model: &str) -> translate::Vendor {
 
 // Reasoning comes back sealed, and only the account that wrote it can open it.
 pub(crate) fn seals(kind: Kind) -> bool {
-    match kind {
-        Kind::ChatGptPlan | Kind::OpenAiKey => true,
-        Kind::ClaudePlan | Kind::AnthropicKey | Kind::OtherPlan | Kind::OtherKey => false,
-    }
+    speaks(kind) == Api::Responses
 }
 
 // Claude sends pings while it thinks, so its silence means something sooner.
@@ -143,23 +141,23 @@ fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
-pub(crate) fn authorize(account: &Account, headers: &mut HeaderMap) {
+fn authorize(account: &Account, headers: &mut HeaderMap) {
     headers.remove(header::AUTHORIZATION);
     headers.remove("x-api-key");
     let token = account.sign_in.token.expose();
+    if account.kind == Kind::AnthropicKey {
+        set(headers, "x-api-key", token);
+    } else {
+        set(headers, "authorization", &format!("Bearer {token}"));
+    }
     match account.kind {
-        Kind::AnthropicKey => set(headers, "x-api-key", token),
-        Kind::OpenAiKey | Kind::OtherPlan | Kind::OtherKey => {
-            set(headers, "authorization", &format!("Bearer {token}"));
-        }
+        Kind::AnthropicKey | Kind::OpenAiKey | Kind::OtherPlan | Kind::OtherKey => {}
         Kind::ChatGptPlan => {
-            set(headers, "authorization", &format!("Bearer {token}"));
             if let Some(id) = &account.sign_in.identity {
                 set(headers, "chatgpt-account-id", id);
             }
         }
         Kind::ClaudePlan => {
-            set(headers, "authorization", &format!("Bearer {token}"));
             let betas = text(headers, "anthropic-beta").to_owned();
             if !betas.split(',').any(|beta| beta.trim() == OAUTH_BETA) {
                 let betas = [betas.as_str(), OAUTH_BETA]
@@ -220,9 +218,8 @@ pub(crate) fn own_headers(account: &Account, conversation: Option<&str>) -> Head
     let mut headers = HeaderMap::new();
     set(&mut headers, "content-type", "application/json");
     set(&mut headers, "user-agent", USER_AGENT);
-    match speaks(account.kind) {
-        Api::Messages => set(&mut headers, "anthropic-version", ANTHROPIC_VERSION),
-        Api::Responses => {}
+    if speaks(account.kind) == Api::Messages {
+        set(&mut headers, "anthropic-version", ANTHROPIC_VERSION);
     }
     let is_opencode = account
         .other
@@ -283,10 +280,7 @@ pub(crate) enum Verdict {
 }
 
 fn text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
+    crate::header(headers, name).unwrap_or_default()
 }
 
 fn seconds(headers: &HeaderMap, name: &str) -> Option<i64> {
@@ -324,6 +318,19 @@ fn is_about_sealed_parts(code: &str, message: &str) -> bool {
     code == "invalid_encrypted_content"
         || (message.contains("thinking")
             && (message.contains("signature") || message.contains("organization")))
+}
+
+pub(crate) fn said_in(body: &Value) -> Option<&str> {
+    [
+        "/response/error/message",
+        "/error/message",
+        "/detail",
+        "/message",
+        "/base_resp/status_msg",
+    ]
+    .iter()
+    .map(|pointer| field(body, pointer))
+    .find(|words| !words.is_empty())
 }
 
 pub(crate) const TOO_LONG: &str = "prompt is too long";

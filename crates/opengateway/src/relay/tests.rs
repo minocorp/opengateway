@@ -29,9 +29,9 @@ struct Seen {
 
 impl Seen {
     fn token(&self) -> &str {
-        header_text(&self.headers, "authorization")
+        header(&self.headers, "authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
-            .or_else(|| header_text(&self.headers, "x-api-key"))
+            .or_else(|| header(&self.headers, "x-api-key"))
             .unwrap_or_default()
     }
 
@@ -333,7 +333,7 @@ async fn another_vendor_goes_on_and_says_who_it_is() {
     assert!(text.contains("from C") && text.contains("gpt-x"), "{text}");
     let seen = lab.last_seen();
     assert_eq!(seen.json()["model"], "gpt-x");
-    let agent = header_text(&seen.headers, "user-agent").unwrap();
+    let agent = header(&seen.headers, "user-agent").unwrap();
     assert!(agent.starts_with("opengateway/"), "{agent}");
 }
 

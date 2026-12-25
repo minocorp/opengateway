@@ -3,7 +3,6 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::fields::Dropped;
 use crate::ir::{Decoded, Event, Input, Namespaces, Output, Response, ToolCall, Usage};
 use crate::{
     Api,
@@ -106,7 +105,9 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
             &mut notes,
         ),
     }?;
-    note_dropped(dropped, &mut notes);
+    if !dropped.is_empty() {
+        notes.push(Note::Dropped(dropped.into_iter().collect()));
+    }
     Ok(Translated {
         body: Bytes::from(body),
         notes,
@@ -118,12 +119,6 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
             custom,
         },
     })
-}
-
-fn note_dropped(dropped: Dropped, notes: &mut Vec<Note>) {
-    if !dropped.is_empty() {
-        notes.push(Note::Dropped(dropped.into_iter().collect()));
-    }
 }
 
 // A whole answer of the vendor, in the client's form.
@@ -299,7 +294,7 @@ impl Collector {
     pub fn finish(self) -> Result<Bytes, DecodeError> {
         let stop = self.stop.filter(|_| self.failed.is_none()).ok_or_else(|| {
             let why = self.failed.unwrap_or_else(|| "no ending".to_owned());
-            DecodeError::Unsupported(format!("an answer that broke off: {why}"))
+            DecodeError::unsupported(format!("an answer that broke off: {why}"))
         })?;
         encode(
             &self.back,

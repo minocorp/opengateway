@@ -1,7 +1,7 @@
 use axum::http::HeaderMap;
 use serde_json::Value;
 
-use super::{field, seconds};
+use super::{A_WEEK, FIVE_HOURS, field, seconds};
 use crate::decide::Trouble;
 
 #[derive(Debug, Clone, Copy)]
@@ -53,15 +53,12 @@ pub(crate) const OFFERED: [Offered; 4] = [
     },
 ];
 
-const FIVE_HOURS: Option<u32> = Some(300);
-const A_WEEK: Option<u32> = Some(10_080);
-
 fn window(text: &str) -> Option<u32> {
     let text = text.to_ascii_lowercase();
     if text.contains("5 hour") || text.contains("5-hour") {
-        FIVE_HOURS
+        Some(FIVE_HOURS)
     } else if text.contains("week") {
-        A_WEEK
+        Some(A_WEEK)
     } else {
         None
     }
@@ -117,7 +114,7 @@ pub(super) fn trouble(status: u16, headers: &HeaderMap, body: &Value, now: i64) 
         1304 | 1308 | 1310 | 1316..=1321 => Some(limit(window(message), false)),
         // The five hours of MiniMax count for some of its models only.
         // https://platform.minimax.io/docs/api-reference/errorcode
-        2056 => Some(limit(FIVE_HOURS, true)),
+        2056 => Some(limit(Some(FIVE_HOURS), true)),
         2067 => Some(limit(None, false)),
         // The first of Z.ai, the others of MiniMax.
         1008 | 1113 | 2053 => Some(Trouble::NoMoney),

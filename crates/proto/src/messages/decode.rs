@@ -22,7 +22,7 @@ pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
     if let Some(raw) = top.take::<&RawValue>("system")? {
         for part in parts(raw, &mut out.dropped)? {
             let Part::Text(text) = part else {
-                return Err(unsupported("media in the system prompt"));
+                return Err(DecodeError::unsupported("media in the system prompt"));
             };
             // Claude Code's billing line is for Anthropic alone, and changes under a warm cache.
             // https://code.claude.com/docs/en/env-vars (CLAUDE_CODE_ATTRIBUTION_HEADER)
@@ -52,10 +52,6 @@ pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
     Ok(out)
 }
 
-fn unsupported(what: impl Into<String>) -> DecodeError {
-    DecodeError::Unsupported(what.into())
-}
-
 fn output_config(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
     let mut config = Fields::new(raw.get(), "output_config.")?;
     if let Some(effort) = config.take("effort")? {
@@ -65,7 +61,7 @@ fn output_config(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
         let mut format = Fields::new(raw.get(), "output_config.format.")?;
         let kind = format.kind()?;
         if kind != "json_schema" {
-            return Err(unsupported(format!("output format `{kind}`")));
+            return Err(DecodeError::unsupported(format!("output format `{kind}`")));
         }
         out.request.format = Some(Format {
             name: None,
@@ -103,7 +99,7 @@ fn messages(raws: &[&RawValue], out: &mut Decoded) -> Result<(), DecodeError> {
             "user" => user(content, out)?,
             "assistant" => assistant(content, out)?,
             "system" => system(content, out)?,
-            other => return Err(unsupported(format!("role `{other}`"))),
+            other => return Err(DecodeError::unsupported(format!("role `{other}`"))),
         }
     }
     Ok(())
@@ -186,7 +182,11 @@ fn assistant(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
                     out.reasoning = true;
                     return Ok(());
                 }
-                other => return Err(unsupported(format!("assistant block `{other}`"))),
+                other => {
+                    return Err(DecodeError::unsupported(format!(
+                        "assistant block `{other}`"
+                    )));
+                }
             }
             block.finish(&mut out.dropped);
             Ok(())
@@ -205,7 +205,7 @@ fn system(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
             let text = match kind {
                 "text" => block.need("text")?,
                 "tool_addition" | "tool_removal" => tool_change(kind, &mut block, out)?,
-                other => return Err(unsupported(format!("system block `{other}`"))),
+                other => return Err(DecodeError::unsupported(format!("system block `{other}`"))),
             };
             out.request.items.push(Item::System(text));
             block.finish(&mut out.dropped);
@@ -233,7 +233,7 @@ fn tool_change(
             tool(definition, out)?;
             Fields::new(definition.get(), "")?.need("name")?
         }
-        other => return Err(unsupported(format!("tool change `{other}`"))),
+        other => return Err(DecodeError::unsupported(format!("tool change `{other}`"))),
     };
     Ok(if kind == "tool_addition" {
         available(&name)
@@ -297,7 +297,9 @@ fn part(kind: &str, mut block: Fields<'_>, dropped: &mut Dropped) -> Result<Part
                         None => data,
                     }));
                 }
-                (other, ..) => return Err(unsupported(format!("{kind} source `{other}`"))),
+                (other, ..) => {
+                    return Err(DecodeError::unsupported(format!("{kind} source `{other}`")));
+                }
             };
             if kind == "image" {
                 Part::Image(media)
@@ -308,7 +310,7 @@ fn part(kind: &str, mut block: Fields<'_>, dropped: &mut Dropped) -> Result<Part
                 }
             }
         }
-        other => return Err(unsupported(format!("content block `{other}`"))),
+        other => return Err(DecodeError::unsupported(format!("content block `{other}`"))),
     };
     block.finish(dropped);
     Ok(part)
@@ -326,7 +328,7 @@ fn tool(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
             out.dropped.insert(format!("tools.{kind}"));
             return Ok(());
         }
-        return Err(unsupported(format!("tool type `{kind}`")));
+        return Err(DecodeError::unsupported(format!("tool type `{kind}`")));
     }
     let declared = Tool {
         name: tool.need("name")?,
@@ -373,12 +375,12 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
                 custom: false,
             })),
             "thinking" | "redacted_thinking" => {}
-            other => return Err(unsupported(format!("answer block `{other}`"))),
+            other => return Err(DecodeError::unsupported(format!("answer block `{other}`"))),
         }
     }
     let stop = answer
         .stop_reason
-        .ok_or_else(|| unsupported("an answer without a stop reason"))?;
+        .ok_or_else(|| DecodeError::unsupported("an answer without a stop reason"))?;
     Ok(Response {
         id: answer.id,
         model: answer.model,

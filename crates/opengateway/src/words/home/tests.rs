@@ -270,13 +270,7 @@ fn agents_wait_for_the_first_account_back() {
         use_up(&mut facts, id, NOW + (i64::from(id == 2) + 1) * 2 * MINUTE);
     }
     keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
-    facts.view.working = vec![agent(
-        "Claude Code",
-        1,
-        Doing::Waiting {
-            until: NOW + 2 * MINUTE,
-        },
-    )];
+    facts.view.working = vec![agent("Claude Code", 1, Doing::Waiting)];
     assert_says(
         &facts,
         "Your agents are waiting.",

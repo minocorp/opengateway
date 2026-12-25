@@ -98,7 +98,7 @@ fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
     let is_open = shown.open == Some(row.id);
     let here = html("/admin?open={}", &[&row.id]);
     let seen = facts.view.accounts.iter().find(|s| s.account.id == row.id);
-    let vendor = seen.map_or_default(home::vendor_of);
+    let vendor = seen.map_or_default(|s| s.account.company());
     if is_open && shown.doing == "remove" {
         let ends = if row.kind.is_paid() {
             html("This does not end the key at {}.", &[&vendor])

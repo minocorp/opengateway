@@ -1,5 +1,5 @@
 use super::Facts;
-use super::home::{Home, State, Tone, is_working, limit_name};
+use super::home::{Home, State, Tone, limit_name};
 use super::time::plural;
 use crate::book::{Doing, PaidUse, Seen, Working};
 use crate::decide::{AccountId, Kind, Why};
@@ -103,8 +103,8 @@ impl Home<'_> {
                 .filter(|w| w.account == Some(account.id) && test(w))
                 .count()
         };
-        let working = agents(is_working);
-        let waiting = agents(|w| matches!(w.doing, Doing::Waiting { .. }));
+        let working = agents(Working::is_working);
+        let waiting = agents(|w| w.doing == Doing::Waiting);
         let is_paid = account.kind.is_paid();
         let mut row = Row {
             id: account.id,
