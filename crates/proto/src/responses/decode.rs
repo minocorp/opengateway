@@ -384,7 +384,7 @@ pub(super) fn error_body(error: Option<Error>) -> ErrorBody {
         Some("context_length_exceeded") => {
             return ErrorBody::new(
                 400,
-                ErrorKind::InvalidRequest,
+                ErrorKind::TooLong,
                 format!("prompt is too long: {message}"),
             );
         }

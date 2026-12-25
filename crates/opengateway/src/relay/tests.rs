@@ -542,6 +542,20 @@ async fn a_stand_in_that_finds_the_question_too_long_lets_claude_code_shorten_it
 }
 
 #[tokio::test]
+async fn a_stand_in_that_finds_the_question_too_long_lets_codex_shorten_it() {
+    let lab = Lab::new("codex-stand-in-long", &[("P", Kind::AnthropicKey)]).await;
+    let list = json!({ "data": [{ "id": "claude-opus-5-6" }] });
+    let long = json!({ "type": "error", "error": { "type": "invalid_request_error",
+        "message": "prompt is too long: 1000001 tokens > 1000000 maximum" } });
+    lab.script("P", vec![refuses(200, &list), refuses(400, &long)]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let (status, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert_eq!(status, 400);
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["error"]["code"], "context_length_exceeded");
+}
+
+#[tokio::test]
 async fn a_model_list_that_fails_once_does_not_rule_the_account_out() {
     let lab = Lab::new("list", &[("A", Kind::ClaudePlan), ("C", Kind::ChatGptPlan)]).await;
     lab.script("A", vec![is_used_up()]);

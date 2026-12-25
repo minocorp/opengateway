@@ -138,6 +138,7 @@ pub(crate) fn refusal(api: Api, error: &ErrorBody) -> Response<Body> {
     let (name, value) = match error.kind {
         ErrorKind::Overloaded => ("retry-after", "5"),
         ErrorKind::InvalidRequest
+        | ErrorKind::TooLong
         | ErrorKind::Authentication
         | ErrorKind::Permission
         | ErrorKind::RateLimit
@@ -525,7 +526,7 @@ impl Relay {
                             vendor::TOO_LONG,
                             ask.tokens
                         );
-                        return ask.fail(&ErrorBody::new(400, ErrorKind::InvalidRequest, message));
+                        return ask.fail(&ErrorBody::new(400, ErrorKind::TooLong, message));
                     }
                     Choice::Refuse(back) => {
                         // A question that is too long can be shortened now, by the agent itself.

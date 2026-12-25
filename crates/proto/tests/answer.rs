@@ -302,3 +302,22 @@ fn errors_take_the_clients_form() {
         .join("\n")
     );
 }
+
+#[test]
+fn a_question_that_is_too_long_can_be_shortened_by_each_client() {
+    let error = ErrorBody::new(400, ErrorKind::TooLong, "prompt is too long");
+    let whole = |api| serde_json::from_slice::<Value>(&error.json(api)).unwrap();
+    assert_eq!(
+        whole(Api::Messages)["error"],
+        json!({ "type": "invalid_request_error", "message": "prompt is too long" })
+    );
+    assert_eq!(
+        whole(Api::Responses)["error"]["code"],
+        "context_length_exceeded"
+    );
+    let stream = String::from_utf8(error.sse(Api::Responses).to_vec()).unwrap();
+    assert_eq!(
+        events(&stream)[0]["response"]["error"]["code"],
+        "context_length_exceeded"
+    );
+}
