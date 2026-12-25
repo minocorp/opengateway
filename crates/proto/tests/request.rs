@@ -400,12 +400,16 @@ fn structured_output_crosses_both_ways() {
 fn an_earlier_search_stays_in_the_conversation() {
     let body = codex(&json!([
         { "type": "web_search_call", "status": "completed", "action": { "type": "search", "query": "rust" } },
+        { "type": "web_search_call", "action": { "type": "search", "queries": ["a", "b"] } },
+        { "type": "web_search_call", "action": { "type": "open_page", "url": "https://rust-lang.org" } },
+        { "type": "web_search_call" },
     ]));
     let (body, _) = sent(Api::Responses, Vendor::Messages, &body);
-    assert_eq!(
-        body["messages"][0]["content"][0]["text"],
-        "(searched the web: rust)"
-    );
+    let said = |at: usize| &body["messages"][0]["content"][at]["text"];
+    assert_eq!(said(0), "(searched the web: rust)");
+    assert_eq!(said(1), "(searched the web: a, b)");
+    assert_eq!(said(2), "(searched the web: https://rust-lang.org)");
+    assert_eq!(said(3), "(searched the web)");
 }
 
 #[test]

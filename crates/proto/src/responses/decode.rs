@@ -274,16 +274,11 @@ fn item(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
         }
         // A search OpenAI ran; its findings are in the answer that follows it.
         "web_search_call" => {
-            #[derive(Default, Deserialize)]
-            struct Action {
-                query: Option<String>,
-                url: Option<String>,
-            }
-            let action: Action = item.take("action")?.unwrap_or_default();
-            let what = action.query.or(action.url).unwrap_or_default();
-            out.request
-                .items
-                .push(Item::Assistant(format!("(searched the web: {what})")));
+            let what = item.take::<Action>("action")?.and_then(words);
+            out.request.items.push(Item::Assistant(match what {
+                Some(what) => format!("(searched the web: {what})"),
+                None => "(searched the web)".to_owned(),
+            }));
         }
         other => return Err(DecodeError::unsupported(format!("input item `{other}`"))),
     }
@@ -411,16 +406,18 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
     })
 }
 
+fn words(action: Action) -> Option<String> {
+    let queries = action.queries.filter(|queries| !queries.is_empty());
+    queries
+        .map(|queries| queries.join(", "))
+        .or(action.query)
+        .or(action.url)
+}
+
 // Opening a page or looking through it belongs to the search before it.
 // https://developers.openai.com/api/docs/guides/tools-web-search
 pub(super) fn query(action: Action) -> Option<String> {
-    let queries = action.queries.filter(|queries| !queries.is_empty());
-    (action.kind == "search").then(|| {
-        queries.map_or_else(
-            || action.query.unwrap_or_default(),
-            |queries| queries.join(", "),
-        )
-    })
+    (action.kind == "search").then(|| words(action).unwrap_or_default())
 }
 
 pub(super) fn cite(searched: &mut Searched, annotations: Option<Vec<Annotation>>) {

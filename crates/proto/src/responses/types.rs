@@ -165,6 +165,7 @@ pub(super) struct Action {
     pub(super) kind: String,
     pub(super) query: Option<String>,
     pub(super) queries: Option<Vec<String>>,
+    pub(super) url: Option<String>,
 }
 
 #[derive(Deserialize)]
