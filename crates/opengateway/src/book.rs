@@ -83,9 +83,10 @@ pub(crate) struct Book {
     _lock: File,
 }
 
-// A refused sign-in stays true after its time is up, until an answer or a new sign-in.
+// A refused sign-in and an empty key stay true after their time is up, until an answer or a new
+// sign-in.
 fn still_stands(out: &Out, now: i64) -> bool {
-    out.holds(now) || matches!(out.why, Why::SignIn | Why::Refused)
+    out.holds(now) || matches!(out.why, Why::SignIn | Why::Refused | Why::NoMoney)
 }
 
 // Everything the pages and the agents' messages are made from.
@@ -627,7 +628,7 @@ impl Book {
         let mut state = locked(&self.state);
         state
             .outs
-            .retain(|out| out.account != id || !matches!(out.why, Why::SignIn | Why::Refused));
+            .retain(|out| out.account != id || out.time_is_named);
         self.save_outs(&state);
         let label = state.label(id);
         drop(state);
@@ -663,6 +664,18 @@ impl Book {
         if let Some(account) = self.edit(id, |account| account.paused = paused) {
             accounts::save_account(&locked(&self.db), &account)?;
             self.settle()?;
+            if !paused {
+                // The owner wants it tried again. What the vendor named an end for stands, and
+                // what is refused stays on the page until it answers.
+                let now = crate::now();
+                let mut state = locked(&self.state);
+                for out in &mut state.outs {
+                    if out.account == id && !out.time_is_named {
+                        out.until = out.until.min(now);
+                    }
+                }
+                self.save_outs(&state);
+            }
             let account = account.label();
             self.happened(if paused {
                 Event::Paused { account }

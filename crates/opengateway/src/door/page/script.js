@@ -21,10 +21,20 @@ document.addEventListener('click', async event => {
   setTimeout(() => (button.textContent = 'Copy'), 2000)
 })
 
+document.addEventListener('submit', event => {
+  const button = event.target.querySelector('[data-busy]')
+  if (!button) return
+  if (button.textContent === button.dataset.busy) return event.preventDefault()
+  button.textContent = button.dataset.busy
+})
+// A page that the browser kept shows a button that was pressed and news that are old.
+addEventListener('pageshow', event => event.persisted && location.reload())
+
 function vendor() {
   const select = document.getElementById('vendor')
   if (!select) return
   const own = select.value === 'address'
+  document.getElementById('called').textContent = own ? '' : select.selectedOptions[0].text
   for (const field of main.querySelectorAll('[data-own], [data-offered]')) {
     field.hidden = field.hasAttribute('data-own') !== own
     for (const input of field.querySelectorAll('input, select')) input.disabled = field.hidden
@@ -58,9 +68,9 @@ function renew(old, next) {
   const children = [...next.childNodes]
   children.forEach((child, at) => {
     let present = old.childNodes[at]
-    if (child.id && present?.id !== child.id) {
-      const moved = [...old.children].find(one => one.id === child.id)
-      present = old.insertBefore(moved ?? child.cloneNode(true), present ?? null)
+    if ((child.id || present?.id) && present?.id !== child.id) {
+      const moved = child.id && [...old.children].find(one => one.id === child.id)
+      present = old.insertBefore(moved || child.cloneNode(true), present ?? null)
     }
     if (present) renew(present, child)
     else old.append(child)
@@ -78,27 +88,37 @@ function lose() {
   notice.id = 'lost'
   notice.className = 'act'
   notice.setAttribute('role', 'alert')
-  notice.innerHTML = '<h1></h1><div class="lead"><p>Your agents may still be working.</p></div>' +
-    '<p class="action"><a class="btn" href="">Try again</a></p>'
+  notice.innerHTML =
+    '<h1></h1><div class="lead"><p>Your agents may still be working. This page keeps trying.</p></div>'
   notice.firstChild.textContent = `No contact with your server since ${since}.`
+  document.title = 'No contact · OpenGateway'
   for (const child of (main.querySelector('.home') ?? main).children) child.hidden = true
   ;(main.querySelector('.home') ?? main).prepend(notice)
 }
 async function tick() {
   if (document.visibilityState !== 'visible') return
   try {
-    const answer = await fetch(location.href, { cache: 'no-store', signal: AbortSignal.timeout(5000) })
-    if (answer.status === 401 || (answer.redirected && answer.url !== location.href)) {
-      return location.replace(answer.url)
-    }
+    const answer = await fetch(location.href, {
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000)
+    })
+    // The page itself has to follow: to the plan that was added, or to the sign-in of a proxy.
+    if (answer.type === 'opaqueredirect' || answer.status === 401) return location.reload()
     if (!answer.ok) throw answer.status
     const text = await answer.text()
+    if (text === shown && !isLost) return void (seen = Date.now())
+    const next = new DOMParser().parseFromString(text, 'text/html')
+    // Something between here and the server answered in its place.
+    if (!next.querySelector('main')) return location.reload()
     seen = Date.now()
-    if (text === shown && !isLost) return
     shown = text
     isLost = false
     document.getElementById('lost')?.remove()
-    renew(main, new DOMParser().parseFromString(text, 'text/html').querySelector('main'))
+    const focused = document.activeElement
+    document.title = next.title
+    renew(main, next.querySelector('main'))
+    if (focused.isConnected) focused.focus({ preventScroll: true })
   } catch {
     if (!isLost && Date.now() - seen >= 10000) lose()
   }

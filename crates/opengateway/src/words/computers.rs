@@ -12,10 +12,11 @@ pub(crate) fn is_waiting(computer: &Computer, working: &[Working]) -> bool {
     of(computer, working).any(|w| w.doing == Doing::Waiting)
 }
 
-// What the list of computers says beside a name.
-pub(crate) fn doing(computer: &Computer, working: &[Working]) -> String {
+// What the list of computers says beside a name. The reader is the browser that shows it.
+pub(crate) fn doing(computer: &Computer, working: &[Working], reader: i64) -> String {
     let agents = of(computer, working).count();
     match computer.role {
+        Role::Page if computer.id == reader => "This browser".to_owned(),
         Role::Page => "May look at this page".to_owned(),
         Role::Computer | Role::Program if agents > 0 => {
             let what = if is_waiting(computer, working) {
@@ -30,7 +31,11 @@ pub(crate) fn doing(computer: &Computer, working: &[Working]) -> String {
     }
 }
 
-pub(crate) fn before_shutting_out(computer: &Computer, working: &[Working]) -> String {
+pub(crate) fn before_shutting_out(computer: &Computer, working: &[Working], reader: i64) -> String {
+    if computer.id == reader {
+        return "You are using it now. To come back you need a new link from the server."
+            .to_owned();
+    }
     if computer.role == Role::Page {
         return "It cannot see this page after that.".to_owned();
     }

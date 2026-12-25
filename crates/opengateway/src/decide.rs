@@ -98,11 +98,16 @@ impl Out {
     }
 
     fn is_due_for_a_knock(&self, now: i64) -> bool {
-        let distance = KNOCK_AFTER
-            .saturating_mul(1 << self.knocks.min(16))
-            .min(KNOCK_MOST);
+        let distance = match self.why {
+            Why::Limit => KNOCK_AFTER
+                .saturating_mul(1 << self.knocks.min(16))
+                .min(KNOCK_MOST),
+            // Whoever has just added money types "continue" at once.
+            Why::NoMoney => KNOCK_AFTER,
+            Why::Outage | Why::Silent | Why::SignIn | Why::Refused => return false,
+        };
         // Before the last knock is a clock that was set back.
-        self.why == Why::Limit && !(0..distance).contains(&(now - self.knocked_at))
+        !(0..distance).contains(&(now - self.knocked_at))
     }
 }
 
@@ -223,9 +228,10 @@ pub(crate) fn decide(
     let free_rank = free.map_or(u8::MAX, |((_, _, rank, ..), _)| *rank);
     let knock = candidates.iter().find(|((_, _, rank, ..), a)| {
         *rank < free_rank
-            && !a.kind.is_paid()
             && holding(a.id).next().is_some()
-            && holding(a.id).all(|out| out.is_due_for_a_knock(now))
+            && holding(a.id).all(|out| {
+                out.is_due_for_a_knock(now) && (!a.kind.is_paid() || out.why == Why::NoMoney)
+            })
     });
     if let Some((_, account)) = knock {
         return Choice::Send {
@@ -296,7 +302,7 @@ pub(crate) struct Call<'a> {
 }
 
 // Nothing is returned when the failure says nothing new: sixteen questions that fail at the same
-// moment are one failure, and an outage while knocking does not lift the limit.
+// moment are one failure, and an outage while knocking does not lift what is known.
 pub(crate) fn record(
     outs: &mut Vec<Out>,
     call: &Call<'_>,
@@ -307,12 +313,16 @@ pub(crate) fn record(
     // What was written down before the clock was set back says nothing about now.
     outs.retain(|out| out.since <= now);
     let is_known = outs
-        .iter()
-        .filter(|out| out.covers(call.account, call.model))
+        .iter_mut()
+        .filter(|out| out.covers(call.account, call.model) && out.holds(now))
         .any(|out| {
-            out.holds(now)
-                && (call.sent_at < out.since
-                    || (out.why == Why::Limit && matches!(why, Why::Outage | Why::Silent)))
+            let is_a_failed_knock = matches!(out.why, Why::Limit | Why::NoMoney)
+                && matches!(why, Why::Outage | Why::Silent);
+            if is_a_failed_knock {
+                // It may have taken minutes, and the same question must not knock again.
+                out.knocked_at = now;
+            }
+            is_a_failed_knock || call.sent_at < out.since
         });
     if is_known {
         return None;
@@ -368,11 +378,11 @@ pub(crate) fn knocked(outs: &mut [Out], account: AccountId, now: i64) {
     }
 }
 
-// The first words of an answer already prove that a limit is over.
+// The first words of an answer already prove that a limit is over or that there is money again.
 pub(crate) fn is_back(outs: &mut Vec<Out>, call: &Call<'_>) -> bool {
     let known = outs.len();
     outs.retain(|out| {
-        !(out.why == Why::Limit
+        !(matches!(out.why, Why::Limit | Why::NoMoney)
             && out.covers(call.account, call.model)
             && out.since <= call.sent_at)
     });

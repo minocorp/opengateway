@@ -375,3 +375,39 @@ fn the_first_words_of_an_answer_end_a_limit_but_no_outage() {
     assert!(is_back(&mut outs(&[(A, limit)]), &call));
     assert!(!is_back(&mut outs(&[(A, Trouble::Outage)]), &call));
 }
+
+#[test]
+fn an_empty_key_is_tried_again_where_it_would_be_asked() {
+    let mut all = vec![account(A, Kind::ClaudePlan), account(P, Kind::AnthropicKey)];
+    let limit = Trouble::Limit {
+        until: Some(HOUR),
+        window_minutes: Some(300),
+        this_model: false,
+    };
+    let mut known = outs(&[(A, limit), (P, Trouble::NoMoney)]);
+    knocked(&mut known, A, 40 * SECOND);
+    let back = Choice::Refuse(Some((HOUR, A)));
+    assert_eq!(decide(&claude(), &all, &known, 44 * SECOND), back);
+    assert_eq!(decide(&claude(), &all, &known, 45 * SECOND), knock(P));
+    fail(&mut known, P, Trouble::Outage, 45 * SECOND, 46 * SECOND);
+    assert!(known.iter().any(|out| out.why == Why::NoMoney));
+    assert_eq!(decide(&claude(), &all, &known, 90 * SECOND), back);
+    assert_eq!(decide(&claude(), &all, &known, 91 * SECOND), knock(P));
+    all.push(account(C, Kind::ChatGptPlan));
+    assert_eq!(decide(&claude(), &all, &known, 80 * SECOND), send(C));
+}
+
+#[test]
+fn a_paid_key_with_a_limit_is_left_alone_until_its_time() {
+    let limit = Trouble::Limit {
+        until: Some(HOUR),
+        window_minutes: None,
+        this_model: false,
+    };
+    let known = outs(&[(P, limit)]);
+    let all = [account(P, Kind::AnthropicKey)];
+    assert_eq!(
+        decide(&claude(), &all, &known, 10 * MINUTE),
+        Choice::Refuse(Some((HOUR, P)))
+    );
+}
