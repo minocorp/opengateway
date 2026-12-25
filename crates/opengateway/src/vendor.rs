@@ -254,11 +254,11 @@ pub(crate) fn own_headers(account: &Account, conversation: Option<&str>) -> Head
     headers
 }
 
-// What describes one account or one connection does not belong to the agent.
 // Codex keeps for a whole turn what named the server at its start, and sends it on after a move.
 // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
 const TURN_STATE: &str = "x-codex-turn-state";
 
+// What describes one account or one connection does not belong to the agent.
 pub(crate) fn answer_headers(account: AccountId, from: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in from {
@@ -295,8 +295,10 @@ pub(crate) enum Verdict {
     SignInRefused,
     // The account cannot read reasoning that another one sealed.
     Sealed,
-    // Not part of this plan. Another of the same vendor may have it.
-    NotIncluded,
+    // The account has no such model. Another of the same vendor may have it.
+    NoSuchModel,
+    // More context than this plan has. Nothing is wrong with the account.
+    TooMuch,
     Invalid,
 }
 
@@ -369,13 +371,9 @@ pub(crate) fn is_about_length(body: &[u8]) -> bool {
         || field(error, "/message").starts_with(TOO_LONG)
 }
 
-// The first two are ChatGPT's, the third is Anthropic's for more context than a plan has.
 // https://github.com/openai/codex/issues/56164
-// https://github.com/anthropics/claude-code/issues/61869
-fn is_not_included(code: &str, message: &str) -> bool {
-    code == "model_not_found"
-        || message.contains("model is not supported")
-        || message.contains("required for long context")
+fn is_without_model(code: &str, message: &str) -> bool {
+    code == "model_not_found" || message.contains("model is not supported")
 }
 
 pub(crate) fn refusal(
@@ -397,8 +395,12 @@ pub(crate) fn refusal(
     if is_about_sealed_parts(code, message) {
         return Verdict::Sealed;
     }
-    if status == 404 || is_not_included(code, message) {
-        return Verdict::NotIncluded;
+    if status == 404 || is_without_model(code, message) {
+        return Verdict::NoSuchModel;
+    }
+    // https://github.com/anthropics/claude-code/issues/61869
+    if message.contains("required for long context") {
+        return Verdict::TooMuch;
     }
     if let Some(limit) = limit(kind, status, headers, body, now) {
         return Verdict::Out(limit);
@@ -476,8 +478,8 @@ pub(crate) fn stream_refusal(kind: Kind, data: &Value, now: i64) -> Verdict {
     if is_about_sealed_parts(code, message) {
         return Verdict::Sealed;
     }
-    if code == "not_found_error" || is_not_included(code, message) {
-        return Verdict::NotIncluded;
+    if code == "not_found_error" || is_without_model(code, message) {
+        return Verdict::NoSuchModel;
     }
     if is_about_money(code, message) {
         return Verdict::Out(Trouble::NoMoney);

@@ -63,6 +63,8 @@ struct State {
     accounts: Vec<Arc<Account>>,
     shares: HashMap<AccountId, Shares>,
     shares_saved_at: HashMap<AccountId, i64>,
+    // When a plan that billed extra was last asked whether it still does.
+    extra_asked_at: HashMap<AccountId, i64>,
     outs: Vec<Out>,
     computers: Vec<Computer>,
     conversations: HashMap<String, Conversation>,
@@ -166,8 +168,10 @@ impl State {
                             .and_then(|w| w.ends_at)
                     }),
                     // Only an answer shows that a window was refilled early.
-                    extra_until: shares
-                        .and_then(|s| Some(s.extra_until?.min(s.seen_at + EXTRA_BELIEVED))),
+                    extra_until: shares.and_then(|s| {
+                        let asked_at = self.extra_asked_at.get(&a.id).copied().unwrap_or(0);
+                        Some(s.extra_until?.min(s.seen_at.max(asked_at) + EXTRA_BELIEVED))
+                    }),
                     paused: a.paused,
                 }
             })
@@ -234,6 +238,7 @@ impl Book {
             state: Mutex::new(State {
                 accounts: loaded.accounts.into_iter().map(Arc::new).collect(),
                 shares: learned.shares,
+                extra_asked_at: HashMap::new(),
                 shares_saved_at: HashMap::new(),
                 outs: learned.outs,
                 computers: loaded.computers,
@@ -303,6 +308,16 @@ impl Book {
         {
             knocked(&mut state.outs, account, now);
         }
+        // One question asks, and the others stay where they are until it is answered.
+        if let Choice::Send { account, .. } = choice
+            && state
+                .shares
+                .get(&account)
+                .and_then(|s| s.extra_until)
+                .is_some_and(|until| until > now)
+        {
+            state.extra_asked_at.insert(account, now);
+        }
         choice
     }
 
@@ -312,6 +327,13 @@ impl Book {
             .iter()
             .find(|a| a.id == account)
             .is_some_and(|a| decide::has_model(a, model, &accounts))
+    }
+
+    pub(crate) fn has_another_with(&self, model: &str, but: &[AccountId]) -> bool {
+        let accounts = locked(&self.state).for_the_rule();
+        accounts
+            .iter()
+            .any(|a| !a.paused && !but.contains(&a.id) && decide::has_model(a, model, &accounts))
     }
 
     pub(crate) fn without_model(&self, model: &str) -> Vec<AccountId> {

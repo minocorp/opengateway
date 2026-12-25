@@ -515,7 +515,7 @@ impl Relay {
         let whole_history = || sealed::len(ask.api, &ask.body);
         let mut cannot_read = Vec::new();
         let mut last_words: Option<Said> = None;
-        let mut not_included: Option<(Arc<Account>, Option<Said>)> = None;
+        let mut no_such_model: Option<(Arc<Account>, Option<Said>)> = None;
         let mut unsealed = Vec::new();
         let mut sign_in_refused = Vec::new();
         let mut was_silent = false;
@@ -555,10 +555,14 @@ impl Relay {
                         return ask.fail(&ErrorBody::new(400, ErrorKind::InvalidRequest, message));
                     }
                     Choice::Refuse(back) => {
-                        if back.is_none()
-                            && let Some((account, said)) = not_included
-                        {
-                            return self.invalid(ask, &account, said);
+                        let mut also = String::new();
+                        if let Some((account, said)) = no_such_model {
+                            if back.is_none() {
+                                return self.invalid(ask, &account, said);
+                            }
+                            also = said.map_or_default(|said| {
+                                format!(" {} says: {}", account.label(), said.words)
+                            });
                         }
                         // A question that is too long can be shortened now, by the agent itself.
                         if let Some(said) = last_words
@@ -568,7 +572,9 @@ impl Relay {
                         }
                         let view = self.book.view();
                         let zone = ask.zone.as_deref();
-                        let error = words::nothing_left(&view, back, zone, &ask.address);
+                        let mut error =
+                            words::nothing_left(&view, &ask.asker.model, back, zone, &ask.address);
+                        error.message.push_str(&also);
                         // An agent that is told of an outage tries again by itself.
                         if !view.accounts.is_empty() && error.kind != ErrorKind::Overloaded {
                             self.book.stopped(&ask.asked(), back);
@@ -683,6 +689,13 @@ impl Relay {
                 sent_at: failed.sent_at,
             };
             let trouble = match failed.verdict {
+                // Of the model that stepped in, not of the one the agent asked for.
+                Verdict::Out(Trouble::Limit {
+                    this_model: true, ..
+                }) if model != ask.asker.model && self.has_another_stand_in(id, &model) => {
+                    same_again = Some(id);
+                    continue;
+                }
                 Verdict::Out(trouble) => trouble,
                 Verdict::SignInRefused if sign_in_refused.contains(&id) => Trouble::SignIn,
                 Verdict::SignInRefused => {
@@ -712,7 +725,7 @@ impl Relay {
                     return self.invalid(ask, &account, failed.said);
                 }
                 // The list is old: this account has lost the model that stepped in.
-                Verdict::NotIncluded if model != ask.asker.model => {
+                Verdict::NoSuchModel if model != ask.asker.model => {
                     if self.has_another_stand_in(id, &model) {
                         same_again = Some(id);
                     } else {
@@ -721,11 +734,20 @@ impl Relay {
                     }
                     continue;
                 }
-                // Whoever else has the model may answer. A stand-in would hide a wrong name.
-                Verdict::NotIncluded => {
+                Verdict::NoSuchModel => {
                     cannot_read.push(id);
-                    cannot_read.extend(self.book.without_model(&model));
-                    not_included.get_or_insert((account, failed.said));
+                    // Where nobody of the vendor knows the model its name is wrong, and a stand-in
+                    // would hide that.
+                    if !account.kind.is_other() && !self.book.has_another_with(&model, &cannot_read)
+                    {
+                        cannot_read.extend(self.book.without_model(&model));
+                    }
+                    no_such_model.get_or_insert((account, failed.said));
+                    continue;
+                }
+                Verdict::TooMuch => {
+                    cannot_read.push(id);
+                    last_words = failed.said.or(last_words);
                     continue;
                 }
                 // About what OpenGateway made of the question, not about the agent's own bytes.

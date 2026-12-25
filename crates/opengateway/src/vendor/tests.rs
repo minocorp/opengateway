@@ -262,19 +262,19 @@ fn what_a_plan_does_not_include_is_no_trouble_of_the_account() {
         { "code": "model_not_found", "message": "no such model" } } });
     assert_eq!(
         verdict(Kind::ChatGptPlan, 400, &of_a_model),
-        Verdict::NotIncluded
+        Verdict::NoSuchModel
     );
     assert_eq!(
         verdict(Kind::ClaudePlan, 429, &of_the_length),
-        Verdict::NotIncluded
+        Verdict::TooMuch
     );
     assert_eq!(
         verdict(Kind::OpenAiKey, 400, &unknown),
-        Verdict::NotIncluded
+        Verdict::NoSuchModel
     );
     assert_eq!(
         stream_refusal(Kind::ChatGptPlan, &is_in_a_stream, NOW),
-        Verdict::NotIncluded
+        Verdict::NoSuchModel
     );
 }
 

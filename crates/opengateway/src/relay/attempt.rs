@@ -105,7 +105,7 @@ impl Pending {
             Verdict::Out(trouble) => Some(trouble),
             Verdict::SignInRefused => Some(Trouble::SignIn),
             // About the question, which is no trouble for anybody else.
-            Verdict::Sealed | Verdict::Invalid | Verdict::NotIncluded => None,
+            Verdict::Sealed | Verdict::Invalid | Verdict::NoSuchModel | Verdict::TooMuch => None,
         };
         if let Some(trouble) = trouble {
             self.book.failed(&self.call(), trouble, None);
