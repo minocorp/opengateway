@@ -1,3 +1,11 @@
+mod join;
+mod page;
+mod session;
+mod terminal;
+#[cfg(test)]
+mod tests;
+
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,20 +15,145 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::response::{IntoResponse as _, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use proto::Api;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-use crate::book::Book;
+use crate::book::{Book, PaidUse, Role};
 use crate::relay::{Arrived, Phase, Relay, Stopping, refusal};
 use crate::vendor::Vendors;
-use crate::words;
+use crate::words::time::Clock;
+use crate::words::{self, Facts};
 
 const LARGEST_QUESTION: usize = 64 << 20;
 // Docker kills ten seconds after it asked.
 const ANSWERS_MAY_FINISH: Duration = Duration::from_secs(8);
+const RECENT: usize = 200;
+
+pub(crate) struct Door {
+    relay: Arc<Relay>,
+    codes: session::Codes,
+    sign_ins: page::add::SignIns,
+    // How others reach this server, if the owner said so.
+    public: Option<String>,
+    listen: String,
+}
+
+fn join_line(origin: &str, code: &str) -> String {
+    format!("curl -fsS {origin}/join/{code} | sh")
+}
+
+impl Door {
+    fn new(relay: Arc<Relay>, public: Option<String>, listen: &str) -> Self {
+        Self {
+            relay,
+            codes: session::Codes::default(),
+            sign_ins: page::add::SignIns::default(),
+            public: public.map(|address| address.trim_end_matches('/').to_owned()),
+            listen: listen.to_owned(),
+        }
+    }
+
+    fn book(&self) -> &Book {
+        &self.relay.book
+    }
+
+    // For somebody who is not on a page of this server right now.
+    fn address(&self) -> Option<String> {
+        let listen = || {
+            let at: SocketAddr = self.listen.parse().ok()?;
+            (!at.ip().is_unspecified()).then(|| format!("http://{at}"))
+        };
+        self.public
+            .clone()
+            .or_else(|| self.book().view().address)
+            .or_else(listen)
+    }
+
+    // For a page, whose own address is the best there is.
+    fn address_for(&self, headers: &HeaderMap) -> String {
+        self.public
+            .clone()
+            .or_else(|| session::reached_at(headers))
+            .unwrap_or_default()
+    }
+
+    // Only after a cookie or a key: a link with a stranger's address would hand the page over.
+    fn is_reached(&self, headers: &HeaderMap) -> anyhow::Result<()> {
+        match session::reached_at(headers) {
+            Some(address) if !session::is_loopback(&address) => self.book().is_reached_at(&address),
+            _ => Ok(()),
+        }
+    }
+
+    fn page_address(&self) -> String {
+        self.address().map_or_else(
+            || "/admin, behind this server's address".to_owned(),
+            |address| format!("{address}/admin"),
+        )
+    }
+
+    async fn facts(&self, zone: Option<String>) -> anyhow::Result<Facts> {
+        let relay = Arc::clone(&self.relay);
+        tokio::task::spawn_blocking(move || facts(&relay.book, zone.as_deref()))
+            .await
+            .context("the history could not be read")?
+    }
+}
+
+fn facts(book: &Book, zone: Option<&str>) -> anyhow::Result<Facts> {
+    let view = book.view();
+    let clock = Clock::new(view.now, zone);
+    let reader = book.history.read()?;
+    let (today, yesterday) = (clock.midnight(0), clock.midnight(1));
+    let paid: Vec<PaidUse> = view
+        .accounts
+        .iter()
+        .filter(|seen| seen.account.kind.is_paid())
+        .filter_map(|seen| reader.paid_use(&seen.account.label(), today).transpose())
+        .collect::<Result<_, _>>()?;
+    Ok(Facts {
+        today: reader.day(today, i64::MAX)?,
+        yesterday: reader.day(yesterday, today)?,
+        recent: reader.answers(i64::MAX, RECENT, |_| true)?,
+        happened: reader.happened()?,
+        paid,
+        clock,
+        view,
+    })
+}
+
+// Something on this server failed, not something the owner did.
+struct Broken(anyhow::Error);
+
+impl<E: Into<anyhow::Error>> From<E> for Broken {
+    fn from(error: E) -> Self {
+        Self(error.into())
+    }
+}
+
+impl IntoResponse for Broken {
+    fn into_response(self) -> Response {
+        crate::note(format_args!("{:#}", self.0));
+        let message = "OpenGateway could not do that. Its log says why.";
+        (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+    }
+}
+
+fn router(door: Arc<Door>) -> Router {
+    Router::new()
+        .route("/v1/messages", post(ask))
+        .route("/v1/messages/count_tokens", post(ask))
+        .route("/v1/responses", post(ask))
+        .layer(DefaultBodyLimit::max(LARGEST_QUESTION))
+        .route("/healthz", get(StatusCode::OK))
+        .route("/api/hello", get(StatusCode::OK))
+        .merge(page::routes())
+        .merge(join::routes())
+        .with_state(door)
+}
 
 fn home() -> anyhow::Result<PathBuf> {
     if let Some(home) = std::env::var_os("OPENGATEWAY_HOME") {
@@ -35,30 +168,36 @@ pub(crate) fn command(words: &[String]) -> anyhow::Result<String> {
     match words.as_slice() {
         ["serve"] => serve("127.0.0.1:8787"),
         ["serve", "--listen", listen] => serve(listen),
-        _ => anyhow::bail!("not built yet"),
+        [] | ["log", ..] => terminal::ask(&home()?, &words),
+        [unknown, ..] => {
+            let address = home().and_then(|home| terminal::ask(&home, &["address"]));
+            let at = address.map(|at| format!(": {at}")).unwrap_or_default();
+            anyhow::bail!(
+                "There is no command \"{unknown}\". Plans are added on the page{at}\n\
+                 For a link that opens it, run: opengateway"
+            )
+        }
     }
 }
 
 #[tokio::main]
 async fn serve(listen: &str) -> anyhow::Result<String> {
-    let book = Arc::new(Book::open(&home()?)?);
+    let home = home()?;
+    let book = Arc::new(Book::open(&home)?);
     let (phase, phases) = watch::channel(Phase::Running);
     let relay = Arc::new(Relay::new(
         Arc::clone(&book),
         Vendors::new()?,
         Stopping(phases),
     ));
-    let router = Router::new()
-        .route("/healthz", get(StatusCode::OK))
-        .route("/api/hello", get(StatusCode::OK))
-        .route("/v1/messages", post(ask))
-        .route("/v1/messages/count_tokens", post(ask))
-        .route("/v1/responses", post(ask))
-        .layer(DefaultBodyLimit::max(LARGEST_QUESTION))
-        .with_state(Arc::clone(&relay));
+    let public = std::env::var("OPENGATEWAY_ADDRESS")
+        .ok()
+        .filter(|address| !address.is_empty());
+    let door = Arc::new(Door::new(Arc::clone(&relay), public, listen));
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
+    let commands = terminal::listen(Arc::clone(&door), &home)?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stopped = async move {
@@ -72,9 +211,13 @@ async fn serve(listen: &str) -> anyhow::Result<String> {
             phase.send_replace(Phase::Over);
         });
     };
-    axum::serve(listener, router)
+    crate::note(format_args!(
+        "Listening on {listen}. For a link to the page, run: opengateway"
+    ));
+    axum::serve(listener, router(door))
         .with_graceful_shutdown(stopped)
         .await?;
+    commands.abort();
     relay.finish_renewals().await;
     book.close();
     Ok(String::new())
@@ -85,16 +228,8 @@ fn key(headers: &HeaderMap) -> Option<&str> {
     text("x-api-key").or_else(|| text("authorization")?.strip_prefix("Bearer "))
 }
 
-// How the caller reached this server, also through a proxy that ends HTTPS.
-fn address(headers: &HeaderMap) -> String {
-    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
-    let host = text("host").unwrap_or("localhost:8787");
-    let scheme = text("x-forwarded-proto").unwrap_or("http");
-    format!("{scheme}://{host}")
-}
-
 async fn ask(
-    State(relay): State<Arc<Relay>>,
+    State(door): State<Arc<Door>>,
     uri: Uri,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
@@ -105,10 +240,17 @@ async fn ask(
     } else {
         Api::Responses
     };
-    let address = address(&headers);
-    let Some(computer) = key(&headers).and_then(|key| relay.book.whose_key(key)) else {
+    let address = door.address_for(&headers);
+    // What a browser was given only opens the page.
+    let computer = key(&headers)
+        .and_then(|key| door.book().whose_key(key))
+        .filter(|computer| computer.role != Role::Page);
+    let Some(computer) = computer else {
         return refusal(api, &words::unknown_key(&address)).into_response();
     };
+    if let Err(error) = door.is_reached(&headers) {
+        crate::note(format_args!("cannot keep the address: {error:#}"));
+    }
     let arrived = Arrived {
         api,
         computer,
@@ -117,6 +259,7 @@ async fn ask(
         headers,
         body,
     };
+    let relay = Arc::clone(&door.relay);
     if uri.path().ends_with("/count_tokens") {
         relay.count(arrived).await
     } else {

@@ -1,10 +1,30 @@
+pub(crate) mod computers;
+pub(crate) mod history;
+pub(crate) mod home;
+mod text;
 pub(crate) mod time;
 
 use proto::error::{ErrorBody, ErrorKind};
 
-use crate::book::{Seen, View};
+use crate::book::{Answer, Day, Happened, PaidUse, Seen, View};
 use crate::decide::{AccountId, Why};
+pub(crate) use text::{Part, Text};
 use time::Clock;
+
+// What the pages and the terminal say is made of these records and nothing else.
+#[derive(Debug, Clone)]
+pub(crate) struct Facts {
+    pub(crate) view: View,
+    pub(crate) clock: Clock,
+    pub(crate) today: Day,
+    pub(crate) yesterday: Day,
+    // The newest answers, the newest first.
+    pub(crate) recent: Vec<Answer>,
+    // Everything that happened, the newest first.
+    pub(crate) happened: Vec<Happened>,
+    // The use of each paid key that was ever used.
+    pub(crate) paid: Vec<PaidUse>,
+}
 
 impl View {
     pub(crate) fn label(&self, id: AccountId) -> Option<String> {

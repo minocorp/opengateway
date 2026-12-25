@@ -108,7 +108,7 @@ fn secrets_never_show_in_debug_output() {
 fn a_second_computer_of_the_same_name_gets_a_number() {
     let folder = Folder::new("names");
     let book = Book::open(&folder.0).unwrap();
-    let mut add = |key| {
+    let add = |key| {
         book.add_computer("macbook", Role::Computer, key, None)
             .unwrap()
     };

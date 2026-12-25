@@ -36,11 +36,16 @@ impl From<reqwest::Error> for Unfit {
 }
 
 fn unfit(status: StatusCode, body: &Value) -> Unfit {
-    let words = ["/error/message", "/detail", "/message", "/base_resp/status_msg"]
-        .iter()
-        .map(|pointer| field(body, pointer))
-        .find(|words| !words.is_empty())
-        .unwrap_or_else(|| status.canonical_reason().unwrap_or_default());
+    let words = [
+        "/error/message",
+        "/detail",
+        "/message",
+        "/base_resp/status_msg",
+    ]
+    .iter()
+    .map(|pointer| field(body, pointer))
+    .find(|words| !words.is_empty())
+    .unwrap_or_else(|| status.canonical_reason().unwrap_or_default());
     let is_passing = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
     Unfit {
         problem: if is_passing {
