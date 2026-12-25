@@ -266,7 +266,7 @@ fn week(seed: u64, scale: Scale) -> Score {
                         observe(&mut world, &mut unhealthy_at, now);
                         continue;
                     }
-                    Choice::Refuse(_) => break 'tries,
+                    Choice::Refuse(_) | Choice::TooLong(_) => break 'tries,
                     Choice::Send { account, knock } => {
                         if knock {
                             knocked(&mut outs, account, now);
