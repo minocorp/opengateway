@@ -6,8 +6,10 @@ main() {
   image=${OPENGATEWAY_IMAGE:-ghcr.io/minocorp/opengateway}
   command -v docker >/dev/null 2>&1 || stop "Docker is needed: https://docs.docker.com/get-docker/"
   docker info >/dev/null 2>&1 || stop "Docker does not answer. Start it, or run this line with sudo sh."
-  # A local build that no registry has will do.
-  docker pull "$image" || docker image inspect "$image" >/dev/null 2>&1 || stop "Cannot get $image."
+  # An image named by OPENGATEWAY_IMAGE may be a build of your own that no registry has.
+  docker pull "$image" ||
+    { [ -n "${OPENGATEWAY_IMAGE:-}" ] && docker image inspect "$image" >/dev/null 2>&1; } ||
+    stop "Cannot get $image. Nothing was changed."
 
   # A machine that lost its power during an update still has the old one under this name.
   docker container inspect opengateway >/dev/null 2>&1 ||
@@ -29,12 +31,12 @@ main() {
       ;;
   esac
 
-  # Whatever ends this script before the new one answers, the old one runs again.
+  # Whatever ends this script before the new one answers, all is as it was before.
   old=
+  trap give_back EXIT
+  trap 'exit 1' HUP INT TERM
   if docker container inspect opengateway >/dev/null 2>&1; then
     old=opengateway-old
-    trap give_back EXIT
-    trap 'exit 1' HUP INT TERM
     docker rm -f "$old" >/dev/null 2>&1 || true
     docker stop opengateway >/dev/null
     docker rename opengateway "$old"
@@ -66,12 +68,16 @@ main() {
       ;;
     *)
       printf '\n%s\n' "The link opens inside this machine's network." \
-        "To come from elsewhere, install Tailscale here, run \`docker rm -f opengateway\` and this line again (your plans stay), or put an HTTPS proxy in front of port 8787."
+        "To come from elsewhere, install Tailscale here, run \`docker rm -f opengateway\` and this line again (your plans stay; each computer needs its line once more), or put an HTTPS proxy in front of port 8787."
       ;;
   esac
 }
 
 give_back() {
+  if [ -z "$old" ]; then
+    docker rm -f opengateway >/dev/null 2>&1 || true
+    return
+  fi
   if docker container inspect "$old" >/dev/null 2>&1; then
     docker rm -f opengateway >/dev/null 2>&1 || true
     docker rename "$old" opengateway
