@@ -166,8 +166,12 @@ fn everything_runs_and_says_who_took_over() {
 #[test]
 fn heirs_stand_in_the_order_of_those_they_took_over_from() {
     let mut facts = facts();
+    facts
+        .view
+        .accounts
+        .push(account(5, "D", Kind::ChatGptPlan));
     use_up(&mut facts, 1, NOW + HOUR);
-    use_up(&mut facts, 4, NOW + HOUR);
+    use_up(&mut facts, 5, NOW + HOUR);
     moved(&mut facts, "ChatGPT D", Why::Limit, "ChatGPT C");
     moved(&mut facts, "Claude A", Why::Limit, "Claude B");
     assert_eq!(
