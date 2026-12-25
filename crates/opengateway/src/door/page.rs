@@ -147,16 +147,40 @@ async fn open() -> Response {
     page(StatusCode::OK, "Open", Renews::Never, &body)
 }
 
-fn browser_of(headers: &HeaderMap) -> &'static str {
+// "Safari on iPhone", so that the owner knows which one to shut out. Every browser also names those
+// it descends from, so the order counts.
+fn browser_of(headers: &HeaderMap) -> String {
     let agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    if agent.contains("Mobi") {
-        "phone"
-    } else {
-        "browser"
-    }
+    let named = |names: &[(&str, &'static str)]| {
+        names
+            .iter()
+            .find(|(token, _)| agent.contains(token))
+            .map(|(_, name)| *name)
+    };
+    let browser = named(&[
+        ("Edg", "Edge"),
+        ("Firefox", "Firefox"),
+        ("FxiOS", "Firefox"),
+        ("Chrome", "Chrome"),
+        ("CriOS", "Chrome"),
+        ("Safari", "Safari"),
+    ]);
+    let device = named(&[
+        ("iPhone", "iPhone"),
+        ("iPad", "iPad"),
+        ("Android", "Android"),
+        ("Macintosh", "Mac"),
+        ("Windows", "Windows"),
+        ("Linux", "Linux"),
+    ]);
+    let browser = browser.unwrap_or("Browser");
+    device.map_or_else(
+        || browser.to_owned(),
+        |device| format!("{browser} on {device}"),
+    )
 }
 
 fn zone_of(headers: &HeaderMap) -> Option<&str> {
@@ -187,7 +211,7 @@ async fn enter(
     let key = new_key()?;
     let zone = zone_of(&headers);
     door.book()
-        .add_computer(browser_of(&headers), Role::Page, &key, zone)?;
+        .add_computer(&browser_of(&headers), Role::Page, &key, zone)?;
     door.is_reached(&headers)?;
     let cookie = keeps_cookie(&headers, &key);
     Ok(([(header::SET_COOKIE, cookie)], Redirect::to("/admin")).into_response())
@@ -237,5 +261,28 @@ impl Owner {
             headers: parts.headers.clone(),
             zone: zone.or(computer.zone),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn a_browser_is_called_by_its_name_and_its_device() {
+        let named = |agent: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::USER_AGENT, HeaderValue::from_static(agent));
+            browser_of(&headers)
+        };
+        let iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 \
+                      (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1";
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, \
+                   like Gecko) Chrome/146.0.0.0 Safari/537.36";
+        assert_eq!(named(iphone), "Safari on iPhone");
+        assert_eq!(named(mac), "Chrome on Mac");
+        assert_eq!(named("curl/8.7.1"), "Browser");
     }
 }

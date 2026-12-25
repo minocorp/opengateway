@@ -105,10 +105,6 @@ pub(super) fn fixed(markup: &'static str) -> Html {
 }
 
 impl Html {
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(super) fn into_string(self) -> String {
         self.0
     }

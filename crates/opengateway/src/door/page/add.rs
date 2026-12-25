@@ -74,16 +74,16 @@ impl Way {
             Self::ChatGpt => "ChatGPT plan",
             Self::Anthropic => "Anthropic key",
             Self::OpenAi => "OpenAI key",
-            Self::Other => "Another plan",
+            Self::Other => "Another vendor’s plan",
         }
     }
 
-    fn says(self) -> Option<&'static str> {
+    fn says(self) -> &'static str {
         match self {
-            Self::Claude => Some("works for Claude Code only"),
-            Self::ChatGpt => Some("works for Claude Code, Codex and every other program"),
-            Self::Other => Some("OpenCode Go, Kimi, MiniMax, Z.ai and others"),
-            Self::Anthropic | Self::OpenAi => None,
+            Self::Claude => "works for Claude Code only",
+            Self::ChatGpt => "works for Claude Code, Codex and every other program",
+            Self::Other => "a coding plan of OpenCode Go, Kimi, MiniMax, Z.ai or another",
+            Self::Anthropic | Self::OpenAi => "works for every program",
         }
     }
 
@@ -114,10 +114,9 @@ pub(super) fn choice_list() -> Html {
         let rows: Html = ways
             .iter()
             .map(|way| {
-                let says = way.says().map(|says| html("<span>{}</span>", &[&says]));
                 html(
-                    "<li><a href=\"/admin/add/{}\"><b>{}</b>{}</a></li>",
-                    &[&way.path(), &way.title(), &says],
+                    "<li><a href=\"/admin/add/{}\"><b>{}</b><span>{}</span></a></li>",
+                    &[&way.path(), &way.title(), &way.says()],
                 )
             })
             .collect();
@@ -664,7 +663,7 @@ pub(super) async fn added(
         html("That was {} again. It has the new sign-in now.", &[&label])
     } else {
         html(
-            "{} is added. It takes part from the next question.",
+            "{} is added. It takes part from the next request.",
             &[&label],
         )
     };

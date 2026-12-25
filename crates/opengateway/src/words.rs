@@ -36,7 +36,7 @@ fn is_out_only_by(seen: &Seen, test: fn(Why) -> bool) -> bool {
 
 fn after_a_move(day: Day) -> String {
     if day.moved > 0 {
-        format!(", {} of them after a move", day.moved)
+        format!(", {} of them after a change of account", day.moved)
     } else {
         String::new()
     }
@@ -112,7 +112,7 @@ pub(crate) fn nothing_left(
 
 pub(crate) fn unknown_key(address: &str) -> ErrorBody {
     let message = format!(
-        "OpenGateway does not know this computer. Open {address}/admin/computers and paste the line shown there here."
+        "OpenGateway does not know this computer. Open {address}/admin/computers and paste its line into a terminal on this computer."
     );
     ErrorBody::new(401, ErrorKind::Authentication, message)
 }

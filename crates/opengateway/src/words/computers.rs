@@ -89,7 +89,7 @@ pub(crate) fn joined(joined: &Joined) -> String {
         lines.extend(tried);
     }
     if joined.kept_old {
-        lines.push("Your old settings are kept beside the new ones (.before-opengateway).".into());
+        lines.push("Your old settings are kept beside the new ones, in files that end in .before-opengateway.".into());
     }
     lines.push("Restart agents that are already open.".into());
     lines.join("\n") + "\n"

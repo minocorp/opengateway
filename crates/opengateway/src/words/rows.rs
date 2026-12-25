@@ -38,7 +38,7 @@ fn window_name(minutes: u32) -> String {
 }
 
 // A window that has ended says nothing about the one that runs now.
-fn meters(facts: &Facts, seen: &Seen) -> Vec<Meter> {
+fn meters(facts: &Facts, seen: &Seen, longer_than: u32) -> Vec<Meter> {
     let now = facts.view.now;
     let Some(shares) = &seen.shares else {
         return Vec::new();
@@ -46,7 +46,7 @@ fn meters(facts: &Facts, seen: &Seen) -> Vec<Meter> {
     let mut windows: Vec<_> = shares
         .windows
         .iter()
-        .filter(|w| w.ends_at.is_none_or(|end| end > now))
+        .filter(|w| w.window_minutes > longer_than && w.ends_at.is_none_or(|end| end > now))
         .collect();
     windows.sort_by_key(|w| w.window_minutes);
     windows
@@ -87,7 +87,7 @@ fn paid_note(paid: Option<&PaidUse>) -> String {
         .asked_by
         .first()
         .map_or_default(|(program, model)| format!(", for {program} asking for {}", family(model)));
-    format!("{} today{for_whom}", plural(count, "question"))
+    format!("{} today{for_whom}", plural(count, "request"))
 }
 
 impl Home<'_> {
@@ -164,9 +164,20 @@ impl Home<'_> {
             }
             State::Free => row.status = "Ready".into(),
         }
-        if matches!(state, State::Free) {
-            row.meters = meters(self.facts, seen);
-        }
+        row.meters = match state {
+            State::Free => meters(self.facts, seen, 0),
+            // What will be left of the longer one when this one is over.
+            State::UsedUp {
+                window: Some(window),
+                ..
+            } => meters(self.facts, seen, window),
+            State::UsedUp { window: None, .. }
+            | State::Paused
+            | State::SignedOut { .. }
+            | State::Refused { .. }
+            | State::NoMoney
+            | State::Silent { .. } => Vec::new(),
+        };
         for out in &seen.outs {
             if let Some(model) = &out.model
                 && out.why == Why::Limit
@@ -196,17 +207,6 @@ impl Home<'_> {
         if let Some(other) = &account.other {
             row.about
                 .push(format!("Steps in with {}.", other.steps_in_with));
-        }
-        if let State::UsedUp { window, .. } = state {
-            for meter in meters(self.facts, seen) {
-                let of_this_limit = window.is_some_and(|w| window_name(w) == meter.name);
-                if !of_this_limit && meter.left > 0 {
-                    row.about.push(format!(
-                        "Of the other limit, {} {}% left.",
-                        meter.name, meter.left
-                    ));
-                }
-            }
         }
         if account.sign_in.refresh.is_none()
             && let Some(ends) = account.sign_in.expires_at

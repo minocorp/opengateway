@@ -9,61 +9,76 @@ main() {
   # A local build that no registry has will do.
   docker pull "$image" || docker image inspect "$image" >/dev/null 2>&1 || stop "Cannot get $image."
 
+  # A machine that lost its power during an update still has the old one under this name.
+  docker container inspect opengateway >/dev/null 2>&1 ||
+    docker rename opengateway-old opengateway >/dev/null 2>&1 || true
+
   address=$(own_address)
-  listen=${address:-127.0.0.1}
-  # Docker does not start a container again whose address came later than itself, as that of
-  # Tailscale may after a start of the machine. OpenGateway waits for its address.
-  case $(docker info --format '{{.OperatingSystem}} {{.SecurityOptions}}') in
-    *Desktop* | *rootless*)
-      # Docker has a network of its own here. Without a public address nobody outside gets in.
-      [ -n "$(public_address)" ] && publish=$listen:8787:8787 || publish=8787:8787
-      network="-p $publish" command=
+  reach=${address:-127.0.0.1}
+  listen=$reach
+  # Without a public address nobody outside gets in, so every private one will do.
+  [ -z "$address" ] || [ -n "$(public_addresses)" ] || listen=0.0.0.0
+  case "$(uname) $(docker info --format '{{.OperatingSystem}} {{.SecurityOptions}}')" in
+    Darwin* | *Desktop* | *rootless*)
+      # Docker has a network of its own here.
+      network="-p $listen:8787:8787" command=
       ;;
-    *) network="--network host" command="serve --listen $listen:8787" ;;
+    *)
+      # Docker does not start a container again whose address came later than itself, as that of
+      # Tailscale may after a start of the machine. OpenGateway waits for its address.
+      network="--network host" command="serve --listen $listen:8787"
+      ;;
   esac
 
-  # The old one is kept until the new one runs.
+  # Whatever ends this script before the new one answers, the old one runs again.
   old=
   if docker container inspect opengateway >/dev/null 2>&1; then
     old=opengateway-old
+    trap give_back EXIT
+    trap 'exit 1' HUP INT TERM
     docker rm -f "$old" >/dev/null 2>&1 || true
     docker stop opengateway >/dev/null
     docker rename opengateway "$old"
   fi
   # shellcheck disable=SC2086 # several arguments are meant to be several words
-  if ! docker run -d --name opengateway --restart unless-stopped -v opengateway:/data $network \
+  docker run -d --name opengateway --restart unless-stopped -v opengateway:/data $network \
     -e "OPENGATEWAY_ADDRESS=${address:+http://$address:8787}" ${OPENGATEWAY_DOCKER_ARGS:-} \
-    "$image" $command >/dev/null; then
-    if [ -n "$old" ]; then
-      docker rm -f opengateway >/dev/null 2>&1 || true
-      docker rename "$old" opengateway
-      docker start opengateway >/dev/null
-      stop "The new one did not start. The old one runs again."
-    fi
-    stop "OpenGateway did not start."
-  fi
+    "$image" $command >/dev/null || stop "OpenGateway did not start."
 
   tries=0
-  until said=$(docker exec opengateway opengateway 2>/dev/null); do
+  until curl -fsS -m 5 "http://$reach:8787/healthz" >/dev/null 2>&1 &&
+    said=$(docker exec opengateway opengateway 2>/dev/null); do
     tries=$((tries + 1))
     if [ "$tries" -ge 30 ]; then
       docker logs --tail 20 opengateway >&2 || true
-      if [ -n "$old" ]; then
-        docker rm -f opengateway >/dev/null
-        docker rename "$old" opengateway
-        docker start opengateway >/dev/null
-        stop "The new one did not come up. The old one runs again."
-      fi
-      stop "OpenGateway did not come up."
+      stop "OpenGateway does not answer at http://$reach:8787."
     fi
     sleep 1
   done
+  trap - EXIT
   [ -z "$old" ] || docker rm "$old" >/dev/null
 
   printf '\n%s\n' "$said"
-  if [ -z "$address" ]; then
-    printf '\n%s\n' "This machine has only a public address, so OpenGateway listens on 127.0.0.1 only. Put an HTTPS proxy in front of port 8787."
+  case $address in
+    100.*) ;;
+    "")
+      printf '\n%s\n' "No private address was found here, so OpenGateway listens on 127.0.0.1 only." \
+        "Install Tailscale on this machine and run this line again, or put an HTTPS proxy in front of port 8787 and open the link at its address."
+      ;;
+    *)
+      printf '\n%s\n' "The link opens inside this machine's network." \
+        "To come from elsewhere, install Tailscale here, run \`docker rm -f opengateway\` and this line again (your plans stay), or put an HTTPS proxy in front of port 8787."
+      ;;
+  esac
+}
+
+give_back() {
+  if docker container inspect "$old" >/dev/null 2>&1; then
+    docker rm -f opengateway >/dev/null 2>&1 || true
+    docker rename "$old" opengateway
   fi
+  docker start opengateway >/dev/null
+  echo "Nothing was updated. The old one runs again." >&2
 }
 
 stop() {
@@ -71,9 +86,15 @@ stop() {
   exit 1
 }
 
-# An address your other computers can reach and the internet cannot: of Tailscale, else of the
-# network this machine is in. Nothing if there is only a public one.
+# An address your other computers can reach and the internet cannot: the one they already know, else
+# of Tailscale, else of the network this machine is in. Nothing if there is only a public one.
 own_address() {
+  known=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' opengateway 2>/dev/null |
+    sed -n 's#^OPENGATEWAY_ADDRESS=http://\(.*\):8787$#\1#p')
+  if [ -n "$known" ] && addresses | grep -qx "$known"; then
+    echo "$known"
+    return
+  fi
   for tailscale in tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
     if command -v "$tailscale" >/dev/null 2>&1; then
       found=$("$tailscale" ip -4 2>/dev/null | head -n 1) || true
@@ -103,9 +124,12 @@ is_public() {
   esac
 }
 
-public_address() {
-  { ip -4 -o addr 2>/dev/null || ifconfig; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p' |
-    while read -r found; do ! is_public "$found" || echo "$found"; done
+addresses() {
+  { ip -4 -o addr 2>/dev/null || ifconfig; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p'
+}
+
+public_addresses() {
+  addresses | while read -r found; do ! is_public "$found" || echo "$found"; done
 }
 
 main

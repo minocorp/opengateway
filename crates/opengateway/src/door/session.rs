@@ -5,7 +5,6 @@ use axum::http::{HeaderMap, header};
 const LASTS: i64 = 10 * 60_000;
 // A code that is shown again has to leave time to use it.
 const SHOWN_AGAIN_WHILE: i64 = LASTS / 2;
-const WRONG_GUESSES: usize = 100;
 // No 0 O, 1 I L, 8 B, S 5 or U V.
 const LETTERS: &[u8] = b"ACDEFGHJKMNPQRTVWXY2345679";
 const KEY_LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -62,52 +61,33 @@ struct Code {
     until: i64,
 }
 
-#[derive(Debug, Default)]
-struct Known {
-    codes: Vec<Code>,
-    wrong: Vec<i64>,
+fn position(codes: &mut Vec<Code>, text: &str, opens: Opens, now: i64) -> Option<usize> {
+    codes.retain(|code| code.until > now);
+    // All of them are compared, whichever matches.
+    codes.iter().enumerate().fold(None, |found, (at, code)| {
+        if is_same(&code.text, text) && code.opens == opens {
+            Some(at)
+        } else {
+            found
+        }
+    })
 }
 
-impl Known {
-    fn find(&mut self, text: &str, opens: Opens, now: i64) -> Option<usize> {
-        self.codes.retain(|code| code.until > now);
-        self.wrong.retain(|at| now - at < LASTS);
-        if self.wrong.len() >= WRONG_GUESSES {
-            return None;
-        }
-        // All of them are compared, whichever matches.
-        let found = self
-            .codes
-            .iter()
-            .enumerate()
-            .fold(None, |found, (at, code)| {
-                if is_same(&code.text, text) && code.opens == opens {
-                    Some(at)
-                } else {
-                    found
-                }
-            });
-        if found.is_none() {
-            self.wrong.push(now);
-        }
-        found
-    }
-}
-
-// Codes that work once, for ten minutes. They are not kept over a restart.
+// Codes that work once, for ten minutes. They are not kept over a restart. Nobody guesses one of
+// 25^12 in that time, so wrong ones are not counted: a stranger could lock the owner out with them.
 #[derive(Debug, Default)]
-pub(crate) struct Codes(Mutex<Known>);
+pub(crate) struct Codes(Mutex<Vec<Code>>);
 
 impl Codes {
-    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+    fn known(&self) -> std::sync::MutexGuard<'_, Vec<Code>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn fresh(&self, opens: Opens, now: i64) -> Result<String, getrandom::Error> {
         let text = random(LETTERS, CODE_LENGTH)?;
         let mut known = self.known();
-        known.codes.retain(|code| code.until > now);
-        known.codes.push(Code {
+        known.retain(|code| code.until > now);
+        known.push(Code {
             text: text.clone(),
             opens,
             until: now + LASTS,
@@ -119,7 +99,6 @@ impl Codes {
     pub(crate) fn shown(&self, opens: Opens, now: i64) -> Result<String, getrandom::Error> {
         let open = self
             .known()
-            .codes
             .iter()
             .rev()
             .find(|code| code.opens == opens && code.until - now > SHOWN_AGAIN_WHILE)
@@ -128,14 +107,14 @@ impl Codes {
     }
 
     pub(crate) fn is_open(&self, text: &str, opens: Opens, now: i64) -> bool {
-        self.known().find(text, opens, now).is_some()
+        position(&mut self.known(), text, opens, now).is_some()
     }
 
     pub(crate) fn take(&self, text: &str, opens: Opens, now: i64) -> bool {
         let mut known = self.known();
-        let found = known.find(text, opens, now);
+        let found = position(&mut known, text, opens, now);
         if let Some(at) = found {
-            known.codes.swap_remove(at);
+            known.swap_remove(at);
         }
         found.is_some()
     }
@@ -238,16 +217,6 @@ mod tests {
         let first = codes.shown(Opens::Computer, 0).unwrap();
         assert_eq!(codes.shown(Opens::Computer, 1_000).unwrap(), first);
         assert_ne!(codes.shown(Opens::Computer, LASTS / 2).unwrap(), first);
-    }
-
-    #[test]
-    fn guessing_ends_after_a_hundred() {
-        let codes = Codes::default();
-        let code = codes.fresh(Opens::Page, 0).unwrap();
-        for _ in 0..WRONG_GUESSES {
-            assert!(!codes.take("AAAAAAAAAAAA", Opens::Page, 1));
-        }
-        assert!(!codes.take(&code, Opens::Page, 1));
     }
 
     #[test]

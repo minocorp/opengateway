@@ -545,7 +545,15 @@ impl History {
 
     pub(crate) fn read(&self) -> rusqlite::Result<Reader> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let db = Connection::open_with_flags(&self.path, flags)?;
+        let db = match Connection::open_with_flags(&self.path, flags) {
+            // It may be deleted at any time and is there again after the next write.
+            Err(_) if !self.path.exists() => {
+                let empty = Connection::open_in_memory()?;
+                empty.execute_batch(SCHEMA)?;
+                empty
+            }
+            opened => opened?,
+        };
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         Ok(Reader(db))
     }

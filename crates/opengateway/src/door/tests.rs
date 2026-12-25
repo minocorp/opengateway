@@ -8,6 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::session::Opens;
 use super::*;
@@ -24,6 +25,11 @@ fn says(status: u16, body: &Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap();
     let headers = [("content-type", "application/json")];
     (status, headers, body.to_string()).into_response()
+}
+
+fn key(headers: &HeaderMap) -> Option<&str> {
+    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    text("x-api-key").or_else(|| text("authorization")?.strip_prefix("Bearer "))
 }
 
 async fn vendor(Of(vendor): Of<Arc<Vendor>>, uri: Uri, headers: HeaderMap) -> Response {
@@ -282,6 +288,47 @@ curl -sSf -o /dev/null -A codex_exec/1 -H "Authorization: Bearer $key" \
 }
 
 #[tokio::test]
+async fn a_key_cannot_move_the_owners_link_to_another_server() {
+    let mut lab = Lab::new("host").await;
+    lab.sign_in().await;
+    let book = lab.door.book();
+    book.add_computer("script", Role::Program, "og_known", None)
+        .unwrap();
+    let ask = |headers: &[(&str, &str)]| {
+        let request = lab.http.post(format!("{}/v1/messages", lab.at));
+        let request = headers.iter().fold(request, |request, (name, value)| {
+            request.header(*name, *value)
+        });
+        lab.send(request.body("{}"))
+    };
+    let said = ask(&[("x-api-key", "og_known"), ("host", "evil.example")]).await;
+    assert_ne!(said.status, 401);
+    assert_eq!(lab.door.book().view().address, None);
+    // Claude Code sends both when its shell has a key of Anthropic.
+    let both = [
+        ("x-api-key", "sk-ant-api-1"),
+        ("authorization", "Bearer og_known"),
+    ];
+    assert_ne!(ask(&both).await.status, 401);
+}
+
+#[tokio::test]
+async fn a_stranger_is_refused_before_the_question_is_read() {
+    let lab = Lab::new("unread").await;
+    let address = lab.at.trim_start_matches("http://");
+    let mut line = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = "POST /v1/messages HTTP/1.1\r\nhost: a\r\ncontent-length: 60000000\r\n\r\n";
+    line.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = [0; 12];
+    let read = line.read_exact(&mut answer);
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 401");
+}
+
+#[tokio::test]
 async fn a_stranger_gets_nothing_and_a_link_works_once() {
     let mut lab = Lab::new("stranger").await;
     lab.get("/admin").await.has("This page opens with a link.");
@@ -341,7 +388,7 @@ async fn accounts_are_added_renamed_paused_and_removed() {
         .goes_to("/admin/added/1");
     lab.get("/admin/added/1")
         .await
-        .has("Claude <b>A</b> is added. It takes part from the next question.");
+        .has("Claude <b>A</b> is added. It takes part from the next request.");
     lab.post("/admin/add/claude", &token)
         .await
         .goes_to("/admin/added/1?again=1");
@@ -485,7 +532,7 @@ async fn the_pasted_line_sets_both_agents_up_and_shutting_out_ends_it() {
         said.contains("Claude Code: Claude A answered. Codex: ChatGPT B answered."),
         "{said}"
     );
-    assert!(said.contains("(.before-opengateway)"));
+    assert!(said.contains("in files that end in .before-opengateway"));
     assert!(claude.symlink_metadata().unwrap().is_symlink());
     let merged = std::fs::read_to_string(&dotfile).unwrap();
     assert!(
@@ -533,19 +580,22 @@ async fn the_pasted_line_sets_both_agents_up_and_shutting_out_ends_it() {
     assert!(!said.contains("before-opengateway"), "{said}");
     assert!(elsewhere.join("config.toml").exists());
 
-    let second = std::fs::read_to_string(&dotfile).unwrap();
-    let (ran, _) = lab.paste("sh", &lab.line(), &[]).await;
+    let key_in = |file: &std::path::Path| {
+        let text = std::fs::read_to_string(file).unwrap();
+        let (_, rest) = text.split_once("\"ANTHROPIC_AUTH_TOKEN\": \"").unwrap();
+        rest.split_once('"').unwrap().0.to_owned()
+    };
+    let old = key_in(&dotfile);
+    let (ran, said) = lab.paste("sh", &lab.line(), &[]).await;
     assert!(ran);
+    assert!(!said.contains("already called"), "{said}");
+    assert_eq!(lab.asks_with(&old).await, 401);
     assert_eq!(
         std::fs::read_to_string(&kept).unwrap(),
         "{\n  \"model\": \"opus\"\n}\n"
     );
 
-    let key = second
-        .split("\"ANTHROPIC_AUTH_TOKEN\": \"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .unwrap();
+    let key = &key_in(&dotfile);
     assert_eq!(lab.asks_with(key).await, 200);
     let bare = lab
         .http

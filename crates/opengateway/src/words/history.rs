@@ -7,6 +7,8 @@ use crate::decide::Why;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Weight {
     Told,
+    // What the owner did.
+    Routine,
     // Somebody's question got no answer.
     Failed,
 }
@@ -45,12 +47,13 @@ fn went_on(agents: &[Agent], text: Text) -> Text {
         .say(".")
 }
 
-fn went_out(account: &str, reason: Reason, model: Option<&str>) -> Text {
+fn went_out(account: &str, reason: Reason, model: Option<&str>, until: Option<String>) -> Text {
     let of = model.map_or_default(|m| format!(" for {m}"));
+    let until = until.map_or_default(|until| format!(" (until {until})"));
     let name = || Text::default().account(account);
     match reason.why {
         Why::Limit => name().say(format!(
-            " reached its {}{of}.",
+            " reached its {}{of}{until}.",
             limit_name(reason.window_minutes)
         )),
         Why::NoMoney => name().say(" has no money left."),
@@ -144,6 +147,23 @@ fn failed(facts: &Facts, happened: &Happened, failure: &Failure) -> Entry {
     }
 }
 
+fn is_routine(event: &Event) -> bool {
+    match event {
+        Event::WentOut { .. } | Event::Stopped { .. } | Event::Failed(_) | Event::BrokeOff(_) => {
+            false
+        }
+        Event::AccountAdded { .. }
+        | Event::AccountRemoved { .. }
+        | Event::SignedInAgain { .. }
+        | Event::Paused { .. }
+        | Event::Resumed { .. }
+        | Event::Joined { .. }
+        | Event::MayLook { .. }
+        | Event::KeyMade { .. }
+        | Event::ShutOut { .. } => true,
+    }
+}
+
 fn entry(facts: &Facts, happened: &Happened) -> Entry {
     let mut said = None;
     let mut weight = Weight::Told;
@@ -154,8 +174,8 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
                 account,
                 reason,
                 model,
+                until,
                 words,
-                ..
             } => {
                 said = words
                     .as_ref()
@@ -163,7 +183,12 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
                     .map(|w| (format!("{}\u{2019}s words", who_is(account)), w.clone()));
                 went_on(
                     &happened.agents,
-                    went_out(account, *reason, model.as_deref()),
+                    went_out(
+                        account,
+                        *reason,
+                        model.as_deref(),
+                        until.map(|until| facts.clock.when(until)),
+                    ),
                 )
             }
             Event::Stopped { until } => {
@@ -183,10 +208,13 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
             Event::Paused { account } => owner(account, " was paused."),
             Event::Resumed { account } => owner(account, " was resumed."),
             Event::Joined { computer } => format!("{computer} joined.").into(),
-            Event::MayLook { computer } => format!("{computer} may look at this page.").into(),
+            Event::MayLook { computer } => format!("{computer} signed in to this page.").into(),
             Event::KeyMade { computer } => format!("A key was made for {computer}.").into(),
             Event::ShutOut { computer } => format!("{computer} was shut out.").into(),
         };
+    if is_routine(&happened.event) {
+        weight = Weight::Routine;
+    }
     Entry {
         at: happened.at,
         weight,
@@ -197,25 +225,56 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
     }
 }
 
-// The newest first.
-pub(crate) fn entries(facts: &Facts) -> impl Iterator<Item = Entry> {
-    facts.happened.iter().map(|happened| entry(facts, happened))
+// Accounts added one after the other are one piece of news, and so is an agent that repeats itself.
+fn is_more_of(newer: &Happened, older: &Happened) -> bool {
+    let is_added = |of: &Happened| matches!(of.event, Event::AccountAdded { .. });
+    (is_added(newer) && is_added(older))
+        || (matches!(newer.event, Event::Failed(_)) && newer.event == older.event)
 }
 
-// "Today 312 questions, all answered, 5 of them after a move. Yesterday one failed."
+fn together(facts: &Facts, group: &[Happened]) -> Option<Entry> {
+    let newest = group.first()?;
+    let mut entry = entry(facts, newest);
+    let mut added: Vec<&str> = group
+        .iter()
+        .filter_map(|happened| {
+            if let Event::AccountAdded { account } = &happened.event {
+                Some(account.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    added.reverse();
+    if added.len() > 1 {
+        entry.text = Text::default().accounts(&added).say(" were added.");
+    } else if group.len() > 1 {
+        entry.text = entry
+            .text
+            .say(format!(" It was asked {} times.", group.len()));
+    }
+    Some(entry)
+}
+
+// The newest first.
+pub(crate) fn entries(facts: &Facts) -> impl Iterator<Item = Entry> {
+    facts
+        .happened
+        .chunk_by(is_more_of)
+        .filter_map(|group| together(facts, group))
+}
+
+// "Today 312 requests, all answered, 5 of them after a change of account. Yesterday one failed."
 pub(crate) fn summary(facts: &Facts) -> Option<String> {
     let (today, yesterday) = (facts.today, facts.yesterday);
     let mut sentences = Vec::new();
     if today.questions > 0 || today.failed > 0 {
-        let questions = plural(usize::try_from(today.questions).unwrap_or(0), "question");
+        let requests = plural(usize::try_from(today.questions).unwrap_or(0), "request");
         let moved = after_a_move(today);
         sentences.push(if today.failed == 0 {
-            format!("Today {questions}, all answered{moved}.")
+            format!("Today {requests}, all answered{moved}.")
         } else {
-            format!(
-                "Today {questions} answered{moved}, {} failed.",
-                today.failed
-            )
+            format!("Today {requests} answered{moved}, {} failed.", today.failed)
         });
     }
     if yesterday.questions > 0 || yesterday.failed > 0 {

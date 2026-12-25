@@ -5,6 +5,7 @@ main() {
   umask 077
   gate='{origin}'
   code='{code}'
+  so_far="Nothing was changed."
   command -v curl >/dev/null 2>&1 || stop "curl is needed and was not found."
   [ -n "${HOME:-}" ] || stop "HOME is not set."
   claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
@@ -26,19 +27,30 @@ main() {
     *zoneinfo/*) zone=${zone##*zoneinfo/} ;;
     *) zone=$(cat /etc/timezone 2>/dev/null || true) ;;
   esac
-  key=$(fetch "$work/key" --data-urlencode "name=$name" --data-urlencode "zone=${TZ:-$zone}" "$gate/join/$code")
+  { grep -ho 'og_[A-Za-z0-9]*' "$claude" "$codex" 2>/dev/null || true; } | head -n 1 | tr -d '\n' >"$work/old"
+  key=$(fetch "$work/key" --data-urlencode "name=$name" --data-urlencode "zone=${TZ:-$zone}" \
+    --data-urlencode "old@$work/old" "$gate/join/$code")
 
   merge claude "$claude" "$key" "$work/claude"
   merge codex "$codex" "$key" "$work/codex"
 
   kept=0
-  for file in "$claude" "$codex"; do
+  for program in claude codex; do
+    [ $program = claude ] && file=$claude || file=$codex
     [ -f "$file" ] || continue
+    # A new key alone is not worth a copy.
+    [ "$(without_key "$file")" != "$(without_key "$work/$program")" ] || continue
     kept=1
-    [ -e "$file.before-opengateway" ] || cp -p "$file" "$file.before-opengateway" ||
-      stop "Cannot keep a copy of $file. Your settings were not changed."
-    chmod 600 "$file.before-opengateway"
+    copy=$file.before-opengateway
+    number=1
+    while [ -e "$copy" ]; do
+      number=$((number + 1))
+      copy=$file.$number.before-opengateway
+    done
+    { cp -p "$file" "$file.new.$$" && chmod 600 "$file.new.$$" && mv "$file.new.$$" "$copy"; } ||
+      stop "Cannot keep a copy of $file. $so_far"
   done
+  so_far="Your settings are changed already. Run the line again."
   put "$work/claude" "$claude"
   put "$work/codex" "$codex"
 
@@ -53,7 +65,9 @@ main() {
     echo "Asking through Codex ..."
     codex_said=$(ask codex exec --skip-git-repo-check "Reply with the word ok.")
   fi
-  fetch "$work/done" --get -H "Authorization: Bearer $key" \
+  so_far="The settings are written."
+  authorize "$key"
+  fetch "$work/done" --get -H "@$work/authorization" \
     --data-urlencode "wanted=$name" -d "claude=$claude_said" -d "codex=$codex_said" -d "kept=$kept" \
     "$gate/join/done"
   for said in "$work"/*.said; do
@@ -93,16 +107,26 @@ fetch() {
   into=$1
   shift
   status=$(curl -sS --max-time 60 -o "$into" -w '%{http_code}' "$@") ||
-    stop "Cannot reach $gate. Nothing was changed."
+    stop "Cannot reach $gate. $so_far"
   [ "$status" = 200 ] || stop "$(cat "$into")"
   cat "$into"
+}
+
+# A key in an argument would be seen by everybody on this computer.
+authorize() {
+  printf 'Authorization: Bearer %s\n' "$1" >"$work/authorization"
+}
+
+without_key() {
+  sed 's/og_[A-Za-z0-9]*//g' "$1"
 }
 
 merge() {
   present=$2
   [ -f "$present" ] || present=/dev/null
   [ -r "$present" ] || stop "Cannot read $2. Nothing was changed."
-  fetch "$4" -H "Authorization: Bearer $3" -H 'Content-Type: text/plain' \
+  authorize "$3"
+  fetch "$4" -H "@$work/authorization" -H 'Content-Type: text/plain' \
     --data-binary "@$present" "$gate/join/$1" >/dev/null
 }
 

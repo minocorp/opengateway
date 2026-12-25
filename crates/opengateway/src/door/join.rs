@@ -71,6 +71,19 @@ struct Joining {
     name: String,
     #[serde(default)]
     zone: String,
+    // The key its settings had until now.
+    #[serde(default)]
+    old: String,
+}
+
+// Whether a computer that is called "laptop 2" here calls itself "laptop".
+fn is_called(computer: &Computer, name: &str) -> bool {
+    computer.name.strip_prefix(name).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix(' ')
+                .is_some_and(|number| number.parse::<usize>().is_ok())
+    })
 }
 
 async fn join(
@@ -86,8 +99,19 @@ async fn join(
     let zone = TimeZone::get(&joining.zone)
         .is_ok()
         .then_some(joining.zone.as_str());
-    door.book()
-        .add_computer(&name_of(&joining.name), Role::Computer, &key, zone)?;
+    let name = name_of(&joining.name);
+    // Settings that were copied from another computer hold the key of that one.
+    let known = door
+        .book()
+        .whose_key(&joining.old)
+        .filter(|known| known.role == Role::Computer && is_called(known, &name));
+    match known {
+        Some(known) => door.book().join_again(&known, &key, zone)?,
+        None => drop(
+            door.book()
+                .add_computer(&name, Role::Computer, &key, zone)?,
+        ),
+    }
     door.is_reached(&headers)?;
     Ok(plain(StatusCode::OK, key))
 }

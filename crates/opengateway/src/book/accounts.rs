@@ -272,6 +272,19 @@ pub(super) fn add_computer(
     Ok(db.last_insert_rowid())
 }
 
+pub(super) fn replace_key(
+    db: &Connection,
+    id: i64,
+    key_hash: [u8; 32],
+    zone: Option<&str>,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE computer SET key_hash = ?2, zone = ?3 WHERE id = ?1",
+        params![id, key_hash, zone],
+    )
+    .map(drop)
+}
+
 pub(super) fn save_zone(db: &Connection, id: i64, zone: &str) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE computer SET zone = ?2 WHERE id = ?1",

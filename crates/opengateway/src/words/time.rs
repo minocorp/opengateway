@@ -3,6 +3,11 @@ use jiff::{Timestamp, ZonedDateTime};
 
 const MINUTE: i64 = 60_000;
 
+// What a server calls its time: hardly anybody lives by it.
+pub(crate) fn is_utc(zone: &str) -> bool {
+    matches!(zone, "UTC" | "UCT" | "Zulu" | "Universal") || zone.starts_with("Etc/")
+}
+
 // Times as one reader sees them. Without a zone they are UTC and say so.
 #[derive(Debug, Clone)]
 pub(crate) struct Clock {
@@ -18,7 +23,9 @@ pub(crate) fn plural(n: usize, word: &str) -> String {
 
 impl Clock {
     pub(crate) fn new(now: i64, zone: Option<&str>) -> Self {
-        let known = zone.and_then(|name| TimeZone::get(name).ok());
+        let known = zone
+            .filter(|name| !is_utc(name))
+            .and_then(|name| TimeZone::get(name).ok());
         Self {
             now,
             is_known: known.is_some(),
@@ -71,9 +78,10 @@ impl Clock {
         }
     }
 
-    // "8 January"
+    // "8 January", and "25 December 2027" where the year is not plain
     pub(crate) fn date(&self, at: i64) -> String {
-        self.format(at, "%-d %B")
+        let is_far = self.days_from_now(at).abs() > 300;
+        self.format(at, if is_far { "%-d %B %Y" } else { "%-d %B" })
     }
 
     // "Today", "Yesterday", "Wednesday 23 December"
@@ -121,9 +129,11 @@ mod tests {
         assert_eq!(seoul.when(NOW + 2 * HOUR), "03:34");
         assert_eq!(seoul.when(NOW + 72 * HOUR), "Monday 01:34");
         assert_eq!(seoul.when(NOW + 14 * 24 * HOUR), "8 January 01:34");
+        assert_eq!(seoul.date(NOW + 365 * 24 * HOUR), "25 December 2027");
         assert_eq!(seoul.short(NOW + 5 * 24 * HOUR), "Wed");
         assert_eq!(seoul.day(NOW - 2 * HOUR), "Yesterday");
         assert_eq!(seoul.midnight(0), NOW - 94 * MINUTE);
+        assert_eq!(Clock::new(NOW, Some("Etc/UTC")).when(NOW), "16:34 UTC");
         let unknown = Clock::new(NOW, Some("Nowhere/Land"));
         assert_eq!(unknown.when(NOW), "16:34 UTC");
     }

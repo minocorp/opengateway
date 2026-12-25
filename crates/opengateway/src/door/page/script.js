@@ -75,6 +75,7 @@ function lose() {
   isLost = true
   const since = new Date(seen).toTimeString().slice(0, 5)
   const notice = document.createElement('header')
+  notice.id = 'lost'
   notice.className = 'act'
   notice.setAttribute('role', 'alert')
   notice.innerHTML = '<h1></h1><div class="lead"><p>Your agents may still be working.</p></div>' +
@@ -96,6 +97,7 @@ async function tick() {
     if (text === shown && !isLost) return
     shown = text
     isLost = false
+    document.getElementById('lost')?.remove()
     renew(main, new DOMParser().parseFromString(text, 'text/html').querySelector('main'))
   } catch {
     if (!isLost && Date.now() - seen >= 10000) lose()

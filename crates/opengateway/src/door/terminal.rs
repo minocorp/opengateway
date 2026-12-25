@@ -16,6 +16,7 @@ use super::{Door, join_line};
 use crate::words::history::{self, Entry};
 use crate::words::home::{self, Action};
 use crate::words::rows::{self, Row};
+use crate::words::time::is_utc;
 use crate::words::{Facts, computers};
 
 const SOCKET: &str = "socket";
@@ -70,8 +71,9 @@ pub(super) fn listen(door: Arc<Door>, home: &Path) -> anyhow::Result<JoinHandle<
 
 async fn answer(door: &Arc<Door>, words: &[String]) -> anyhow::Result<String> {
     let view = door.book().view();
-    let zone = view.computers.iter().rev().find_map(|c| c.zone.clone());
-    match words.split_first() {
+    let mut zones = view.computers.iter().rev().filter_map(|c| c.zone.clone());
+    let zone = zones.find(|zone| !is_utc(zone));
+    let mut said = match words.split_first() {
         None => {
             let facts = door.facts(zone).await?;
             summary(door, &facts)
@@ -81,13 +83,14 @@ async fn answer(door: &Arc<Door>, words: &[String]) -> anyhow::Result<String> {
             log(door, &facts, &rest.join(" "))
         }
         Some(_) => Ok(door.page_address()),
-    }
+    }?;
+    // The words of a vendor or a program could give orders to the terminal.
+    said.retain(|c| c == '\n' || !c.is_control());
+    Ok(said)
 }
 
 fn detail(row: &Row) -> String {
-    if row.meters.is_empty() {
-        return row.note.clone();
-    }
+    let note = Some(row.note.clone()).filter(|note| !note.is_empty());
     let meters = row.meters.iter().map(|meter| {
         let note = if meter.note.is_empty() {
             String::new()
@@ -96,7 +99,10 @@ fn detail(row: &Row) -> String {
         };
         format!("{} {}% left{note}", meter.name, meter.left)
     });
-    meters.collect::<Vec<_>>().join("; ")
+    note.into_iter()
+        .chain(meters)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn table(out: &mut String, rows: &[Row]) -> std::fmt::Result {
