@@ -2,8 +2,8 @@ mod accounts;
 mod history;
 
 use std::collections::HashMap;
-use std::fs::{self, File, TryLockError};
-use std::os::unix::fs::PermissionsExt as _;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -163,7 +163,17 @@ impl Book {
         fs::create_dir_all(home).with_context(|| format!("cannot make {}", home.display()))?;
         fs::set_permissions(home, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("cannot protect {}", home.display()))?;
-        let lock = File::create(home.join("lock"))?;
+        // SQLite gives the files beside a database the permissions of the database.
+        for name in ["accounts.db", "history.db", "lock"] {
+            let path = home.join(name);
+            OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        let lock = File::open(home.join("lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -176,9 +186,6 @@ impl Book {
         let loaded = accounts::load(&db).context("cannot read accounts.db")?;
         let path = home.join("history.db");
         let (writer, learned) = history::open(&path, now).context("cannot open history.db")?;
-        for name in ["accounts.db", "history.db", "lock"] {
-            fs::set_permissions(home.join(name), fs::Permissions::from_mode(0o600))?;
-        }
         Ok(Self {
             state: Mutex::new(State {
                 accounts: loaded.accounts.into_iter().map(Arc::new).collect(),
