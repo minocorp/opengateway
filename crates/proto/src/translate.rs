@@ -4,7 +4,7 @@ use std::fmt;
 use bytes::Bytes;
 
 use crate::ir::{
-    Decoded, Event, Input, Namespaces, Output, Response, TOOL_SEARCH, ToolCall, Usage,
+    Decoded, Event, Input, Namespaces, Output, Response, TOOL_SEARCH, ToolCall, ToolChoice, Usage,
 };
 use crate::{
     Api,
@@ -111,6 +111,12 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
         )));
     }
     dropped.extend(hosted.iter().map(|kind| format!("tools.{kind}")));
+    if let Some(ToolChoice::Named(name)) = &request.tool_choice
+        && !request.tools.is_empty()
+        && request.tools.iter().all(|tool| tool.name != *name)
+    {
+        dropped.insert("tool_choice".to_owned());
+    }
     let mut custom = BTreeSet::new();
     let body = match to.vendor {
         Vendor::Messages | Vendor::OtherMessages | Vendor::Kimi => {

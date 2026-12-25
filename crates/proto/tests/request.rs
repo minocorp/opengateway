@@ -607,7 +607,21 @@ fn a_question_that_only_a_hosted_tool_can_answer_is_not_answered_without_it() {
     body["tools"].as_array_mut().unwrap().push(own);
     let (body, notes) = sent(Api::Messages, Vendor::Kimi, &body);
     assert_eq!(body["tools"][0]["name"], "a");
-    assert_eq!(notes, ["dropped tools.max_uses, tools.web_search"]);
+    assert_eq!(
+        notes,
+        ["dropped tool_choice, tools.max_uses, tools.web_search"]
+    );
+}
+
+#[test]
+fn a_search_chosen_beside_other_tools_is_offered_and_the_choice_named() {
+    let mut body = search();
+    let own = json!({ "name": "a", "input_schema": { "type": "object" } });
+    body["tools"].as_array_mut().unwrap().push(own);
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+    assert_eq!(body["tools"][1]["type"], "web_search");
+    assert_eq!(body.get("tool_choice"), None);
+    assert_eq!(notes, ["dropped max_tokens, tool_choice, tools.max_uses"]);
 }
 
 #[test]
