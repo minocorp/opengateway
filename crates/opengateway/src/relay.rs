@@ -2,8 +2,8 @@ mod alive;
 mod attempt;
 mod frames;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -13,16 +13,19 @@ use proto::{Api, sealed};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use crate::book::{Account, Asked, Book, Computer, Doing, Event, Failure, Left, Reason, Role};
-use crate::decide::{AccountId, Call, Choice, Question, Trouble};
+use crate::book::{
+    Account, Asked, Book, Computer, Doing, Event, Failure, Left, Reason, Role, SignIn,
+};
+use crate::decide::{AccountId, Call, Choice, Kind, Question, Trouble, Why};
 use crate::vendor::sign_in::{self, Problem};
 use crate::vendor::{self, Vendors, Verdict};
 use crate::words;
-use attempt::{Failed, Outcome, Sending, attempt};
+use attempt::{Outcome, Said, Sending, attempt};
 
 const PATIENCE: i64 = 240_000;
 // Without a stream there can be no sign of life, and proxies cut a silent connection after 100 s.
 const PATIENCE_WITHOUT_STREAM: i64 = 90_000;
+const SAVED_AGAIN_EVERY: Duration = Duration::from_secs(5);
 const SILENT_AT_MOST: Duration = Duration::from_secs(50);
 // The second silent account in a row is more likely a hard question than a second hanging account.
 const SILENCE_AFTER_SILENCE: Duration = Duration::from_secs(240);
@@ -52,6 +55,11 @@ impl Stopping {
     async fn is_over(&mut self) {
         self.reaches(|phase| *phase == Phase::Over).await;
     }
+
+    pub(crate) async fn is_over_for(&mut self, longer: Duration) {
+        self.is_over().await;
+        tokio::time::sleep(longer).await;
+    }
 }
 
 #[derive(Debug)]
@@ -60,7 +68,7 @@ pub(crate) struct Relay {
     pub(crate) vendors: Vendors,
     stopping: Stopping,
     renewals: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
-    stand_ins: Mutex<HashMap<AccountId, String>>,
+    stand_ins: Mutex<HashMap<AccountId, VecDeque<String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -163,12 +171,14 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
+const CODEX: &str = "Codex";
+
 fn program(headers: &HeaderMap, computer: &Computer) -> String {
     let agent = header_text(headers, "user-agent").unwrap_or_default();
     if agent.starts_with("claude-cli") {
         "Claude Code".to_owned()
     } else if agent.starts_with("codex") || agent.starts_with("Codex") {
-        "Codex".to_owned()
+        CODEX.to_owned()
     } else {
         computer.name.clone()
     }
@@ -183,6 +193,11 @@ fn read(arrived: Arrived) -> Result<Ask, ErrorBody> {
         headers,
         body,
     } = arrived;
+    let encoding = header_text(&headers, "content-encoding").unwrap_or("identity");
+    if encoding != "identity" {
+        let message = format!("OpenGateway cannot read a question compressed with {encoding}.");
+        return Err(ErrorBody::new(415, ErrorKind::InvalidRequest, message));
+    }
     let peeked = proto::peek(api, &body)
         .map_err(|error| ErrorBody::new(400, ErrorKind::InvalidRequest, error.to_string()))?;
     let of = |name| header_text(&headers, name).map(str::to_owned);
@@ -290,8 +305,8 @@ impl Relay {
             account,
             knock: false,
         } = self.choose(&ask, &[], 0, false)
-            && vendor::speaks_natively(&self.book, account, &ask.asker.model, api)
             && let Some(account) = self.book.account(account)
+            && self.is_native(&ask, &account)
         {
             let url = self.vendors.url(&account);
             let counted = self
@@ -341,23 +356,44 @@ impl Relay {
         self.book.choose(&question, may_knock)
     }
 
-    async fn stand_in(&self, account: &Account) -> Option<String> {
-        let known = || {
-            self.stand_ins
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        if let Some(model) = known().get(&account.id) {
-            return Some(model.clone());
+    // Whether the agent's own bytes can go to this account: its vendor's model, in its vendor's API.
+    // The ChatGPT backend is made for Codex. It refuses what others leave out, so their questions
+    // are written anew.
+    fn is_native(&self, ask: &Ask, account: &Account) -> bool {
+        !account.kind.is_other()
+            && vendor::speaks(account.kind) == ask.api
+            && self.book.has_model(account.id, &ask.asker.model)
+            && (account.kind != Kind::ChatGptPlan || (ask.stream && ask.asker.program == CODEX))
+    }
+
+    fn stand_ins(&self) -> MutexGuard<'_, HashMap<AccountId, VecDeque<String>>> {
+        self.stand_ins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn stand_in(&self, account: &Account) -> Result<String, Trouble> {
+        let known = self
+            .stand_ins()
+            .get(&account.id)
+            .and_then(|m| m.front().cloned());
+        if let Some(model) = known {
+            return Ok(model);
         }
-        let model = self.vendors.stand_in(account).await?;
-        known().insert(account.id, model.clone());
-        Some(model)
+        let listed = self.vendors.stand_ins(account).await.unwrap_or_default();
+        let first = listed.first().cloned().ok_or(Trouble::Outage)?;
+        self.stand_ins().insert(account.id, listed.into());
+        Ok(first)
     }
 
     // One renewal for everybody. It is a task of its own, so that a client that hangs up cannot
     // lose a sign-in the vendor has already replaced.
-    async fn renew(self: &Arc<Self>, stale: &Account) -> Result<Arc<Account>, Trouble> {
+    async fn renew(
+        self: &Arc<Self>,
+        stale: &Account,
+        model: &str,
+    ) -> Result<Arc<Account>, Trouble> {
+        let began = crate::now();
         let turn = {
             let mut renewals = self.renewals.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(renewals.entry(stale.id).or_default())
@@ -367,31 +403,70 @@ impl Relay {
         if account.sign_in != stale.sign_in {
             return Ok(account);
         }
+        // Whoever waited does not repeat what has just failed.
+        match self.book.went_out_since(stale.id, began) {
+            Some(Why::SignIn) => return Err(Trouble::SignIn),
+            Some(Why::Limit | Why::NoMoney | Why::Outage | Why::Silent | Why::Refused) => {
+                return Err(Trouble::Outage);
+            }
+            None => {}
+        }
         let relay = Arc::clone(self);
+        let model = model.to_owned();
         let renewal = tokio::spawn(async move {
             let _turn = turn;
-            let fresh = relay
-                .vendors
-                .renew(&account.sign_in, crate::now())
-                .await
-                .map_err(|problem| match problem {
-                    Problem::Refused | Problem::CodesSwitchedOff | Problem::Expired => {
-                        Trouble::SignIn
-                    }
-                    Problem::Unreachable => Trouble::Outage,
-                })?;
-            let lost = |error: anyhow::Error| {
-                crate::note(format_args!("cannot save a renewed sign-in: {error:#}"));
-                Trouble::Outage
+            let renewed = relay.vendors.renew(&account.sign_in, crate::now()).await;
+            let trouble = match renewed {
+                Ok(fresh) => return relay.keep(account.id, fresh).await.ok_or(Trouble::SignIn),
+                Err(Problem::Refused | Problem::CodesSwitchedOff | Problem::Expired) => {
+                    Trouble::SignIn
+                }
+                Err(Problem::Unreachable) => Trouble::Outage,
             };
-            relay.book.write_down(account.id, &fresh).map_err(lost)?;
-            let book = Arc::clone(&relay.book);
-            tokio::task::spawn_blocking(move || book.renew(account.id, fresh))
-                .await
-                .unwrap_or_else(|error| Err(error.into()))
-                .map_err(lost)
+            let call = Call {
+                account: account.id,
+                model: &model,
+                sent_at: began,
+            };
+            relay.book.failed(&call, trouble, None);
+            Err(trouble)
         });
         renewal.await.unwrap_or(Err(Trouble::Outage))
+    }
+
+    async fn keep(self: Arc<Self>, id: AccountId, fresh: SignIn) -> Option<Arc<Account>> {
+        // Written down before anything else, because the vendor has forgotten the old one.
+        let written = self.book.write_down(id, &fresh);
+        let book = Arc::clone(&self.book);
+        let settled = match written {
+            Ok(()) => tokio::task::spawn_blocking(move || book.settle())
+                .await
+                .unwrap_or_else(|error| Err(error.into())),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = settled {
+            crate::note(format_args!("cannot save a renewed sign-in yet: {error:#}"));
+            tokio::spawn(Arc::clone(&self).save_later(id));
+        }
+        self.book.hold(id, fresh).ok()
+    }
+
+    // A full disk must not cost a sign-in that works.
+    async fn save_later(self: Arc<Self>, id: AccountId) {
+        loop {
+            tokio::time::sleep(SAVED_AGAIN_EVERY).await;
+            let Some(account) = self.book.account(id) else {
+                return;
+            };
+            let book = Arc::clone(&self.book);
+            let saved = tokio::task::spawn_blocking(move || {
+                book.write_down(id, &account.sign_in)?;
+                book.settle()
+            });
+            if matches!(saved.await, Ok(Ok(()))) {
+                return;
+            }
+        }
     }
 
     // Before the process ends, a renewal that is on its way has to reach the disk.
@@ -420,7 +495,7 @@ impl Relay {
         };
         let whole_history = sealed::len(ask.api, &ask.body);
         let mut cannot_read = Vec::new();
-        let mut last_words = None;
+        let mut last_words: Option<Said> = None;
         let mut unsealed = Vec::new();
         let mut sign_in_refused = Vec::new();
         let mut was_silent = false;
@@ -451,9 +526,20 @@ impl Relay {
                         }
                         continue;
                     }
+                    Choice::TooLong(reads) => {
+                        let message = format!(
+                            "{}: {} tokens > {reads} maximum",
+                            vendor::TOO_LONG,
+                            ask.tokens
+                        );
+                        return ask.fail(&ErrorBody::new(400, ErrorKind::InvalidRequest, message));
+                    }
                     Choice::Refuse(back) => {
-                        if let (Some(words), None) = (last_words, back) {
-                            return words;
+                        // A question that is too long can be shortened now, by the agent itself.
+                        if let Some(said) = last_words
+                            && (said.is_about_length || back.is_none())
+                        {
+                            return said.response;
                         }
                         self.book.stopped(&ask.asked(), back);
                         let zone = ask.zone.as_deref();
@@ -467,29 +553,33 @@ impl Relay {
                 continue;
             };
             if sign_in::has_to_be_renewed(&account.sign_in, crate::now()) {
-                match self.renew(&account).await {
+                match self.renew(&account, &ask.asker.model).await {
                     Ok(renewed) => account = renewed,
+                    Err(trouble) => {
+                        left.get_or_insert_with(|| left_by(&account, trouble));
+                        continue;
+                    }
+                }
+            }
+            let model = if self.book.has_model(id, &ask.asker.model) {
+                ask.asker.model.clone()
+            } else {
+                let asked_at = crate::now();
+                match self.stand_in(&account).await {
+                    Ok(model) => model,
                     Err(trouble) => {
                         let call = Call {
                             account: id,
                             model: &ask.asker.model,
-                            sent_at: crate::now(),
+                            sent_at: asked_at,
                         };
                         self.book.failed(&call, trouble, None);
                         left.get_or_insert_with(|| left_by(&account, trouble));
                         continue;
                     }
                 }
-            }
-            let native = vendor::speaks_natively(&self.book, id, &ask.asker.model, ask.api);
-            let model = if self.book.has_model(id, &ask.asker.model) {
-                ask.asker.model.clone()
-            } else if let Some(model) = self.stand_in(&account).await {
-                model
-            } else {
-                cannot_read.push(id);
-                continue;
             };
+            let native = self.is_native(ask, &account);
             let conversation = ask
                 .conversation
                 .as_deref()
@@ -500,6 +590,7 @@ impl Relay {
                 Some(c) if c.account == id && c.sealed_from <= whole_history => c.sealed_from,
                 _ => 0,
             };
+            let is_new_here = conversation.as_ref().is_some_and(|c| c.account != id);
             let moved = match conversation {
                 Some(c) if c.account == id => None,
                 Some(c) => self.book.account(c.account).map(|from| Left {
@@ -511,8 +602,9 @@ impl Relay {
             let sending = Sending {
                 account: &account,
                 translated: !native,
-                model,
+                model: model.clone(),
                 sealed_from,
+                is_new_here,
                 silence: if was_silent {
                     SILENCE_AFTER_SILENCE
                 } else {
@@ -520,13 +612,24 @@ impl Relay {
                 },
                 left: moved,
             };
-            let failed = match attempt(self, ask, sending).await {
+            let outcome = tokio::select! {
+                outcome = attempt(self, ask, sending) => outcome,
+                () = stopping.is_over() => Outcome::Stopping,
+            };
+            let failed = match outcome {
                 Outcome::Answered(response) => return response,
                 Outcome::Stopping => return restarting(ask),
                 Outcome::CannotRead(reason) => {
                     cannot_read.push(id);
-                    last_words.get_or_insert_with(|| {
-                        ask.fail(&ErrorBody::new(400, ErrorKind::InvalidRequest, reason))
+                    last_words.get_or_insert_with(|| Said {
+                        status: 400,
+                        is_about_length: false,
+                        response: ask.fail(&ErrorBody::new(
+                            400,
+                            ErrorKind::InvalidRequest,
+                            reason.as_str(),
+                        )),
+                        words: reason,
                     });
                     continue;
                 }
@@ -534,7 +637,7 @@ impl Relay {
             };
             let call = Call {
                 account: id,
-                model: &failed.model,
+                model: &ask.asker.model,
                 sent_at: failed.sent_at,
             };
             let trouble = match failed.verdict {
@@ -543,40 +646,44 @@ impl Relay {
                 Verdict::SignInRefused => {
                     // Asked once more before the owner is told: with a renewed sign-in where there
                     // is one, else as it is.
-                    sign_in_refused.push(id);
-                    let renewed = if account.sign_in.refresh.is_some() {
-                        self.renew(&account).await.map(drop)
-                    } else {
-                        Ok(())
-                    };
-                    match renewed {
-                        Ok(()) => {
-                            same_again = Some(id);
-                            continue;
-                        }
-                        Err(trouble) => trouble,
+                    if account.sign_in.refresh.is_some()
+                        && let Err(trouble) = self.renew(&account, &ask.asker.model).await
+                    {
+                        left.get_or_insert_with(|| left_by(&account, trouble));
+                        continue;
                     }
+                    sign_in_refused.push(id);
+                    same_again = Some(id);
+                    continue;
                 }
                 Verdict::Sealed if !unsealed.contains(&id) => {
                     unsealed.push(id);
                     same_again = Some(id);
                     continue;
                 }
+                Verdict::Invalid if native => {
+                    return self.invalid(ask, &account, sealed_from, failed.said);
+                }
                 // About what OpenGateway made of the question, not about the agent's own bytes.
-                Verdict::Sealed | Verdict::Invalid if !native => {
+                Verdict::Invalid | Verdict::Sealed => {
+                    let is_unknown = failed.said.as_ref().is_some_and(|said| said.status == 404);
+                    let next = self.stand_ins().get_mut(&id).map(|models| {
+                        if is_unknown && models.front() == Some(&model) {
+                            models.pop_front();
+                        }
+                        models.front().cloned()
+                    });
+                    if is_unknown && !native && next.flatten().is_some_and(|next| next != model) {
+                        same_again = Some(id);
+                        continue;
+                    }
                     cannot_read.push(id);
-                    last_words = failed.response.or(last_words);
+                    last_words = failed.said.or(last_words);
                     continue;
                 }
-                Verdict::Sealed => {
-                    cannot_read.push(id);
-                    last_words = failed.response.or(last_words);
-                    continue;
-                }
-                Verdict::Invalid => return self.invalid(ask, &account, sealed_from, failed),
             };
             was_silent |= trouble == Trouble::Silent;
-            let words = (!failed.words.is_empty()).then_some(failed.words);
+            let words = failed.said.map(|said| said.words).filter(|w| !w.is_empty());
             self.book.failed(&call, trouble, words);
             left.get_or_insert_with(|| left_by(&account, trouble));
         }
@@ -589,9 +696,25 @@ impl Relay {
         ask: &Ask,
         account: &Account,
         sealed_from: usize,
-        failed: Failed,
+        said: Option<Said>,
     ) -> Response<Body> {
-        if let Some(id) = &ask.conversation {
+        let said = said.unwrap_or_else(|| {
+            let words = "The vendor called this question invalid.".to_owned();
+            Said {
+                status: 400,
+                is_about_length: false,
+                response: ask.fail(&ErrorBody::new(
+                    400,
+                    ErrorKind::InvalidRequest,
+                    words.as_str(),
+                )),
+                words,
+            }
+        });
+        // An account is not to blame for the length of a question.
+        if let Some(id) = &ask.conversation
+            && !said.is_about_length
+        {
             self.book.called_invalid(id, account.id, sealed_from);
         }
         self.book.happened(Event::Failed(Failure {
@@ -599,14 +722,11 @@ impl Relay {
             program: ask.asker.program.clone(),
             model: ask.asker.model.clone(),
             account: account.label(),
-            status: failed.status,
-            words: failed.words,
+            status: said.status,
+            words: said.words,
             conversation: ask.asker.agent.clone(),
         }));
-        failed.response.unwrap_or_else(|| {
-            let message = "The vendor called this question invalid.";
-            ask.fail(&ErrorBody::new(400, ErrorKind::InvalidRequest, message))
-        })
+        said.response
     }
 }
 

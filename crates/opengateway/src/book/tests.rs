@@ -100,6 +100,21 @@ fn only_one_process_may_use_a_folder() {
 }
 
 #[test]
+fn a_damaged_or_deleted_history_stops_nothing() {
+    let folder = Folder::new("damaged");
+    fs::create_dir_all(&folder.0).unwrap();
+    let path = folder.0.join("history.db");
+    fs::write(&path, "this is no database, but a text of some length").unwrap();
+    let book = Book::open(&folder.0).unwrap();
+    assert!(folder.0.join("history.db.damaged").exists());
+    fs::remove_file(&path).unwrap();
+    book.answered(&call(1, 0), answer("Claude A", "one", None));
+    book.close();
+    let day = book.history.read().unwrap().day(0, i64::MAX).unwrap();
+    assert_eq!(day.questions, 1);
+}
+
+#[test]
 fn secrets_never_show_in_debug_output() {
     assert!(!format!("{:?}", sign_in("sk-ant-secret")).contains("sk-ant"));
 }

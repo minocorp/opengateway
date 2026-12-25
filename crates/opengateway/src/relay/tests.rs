@@ -9,8 +9,10 @@ use axum::routing::any;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::book::{Secret, SignIn};
+use crate::book::{Other, Secret, SignIn};
 use crate::decide::Kind;
+
+const HANGS: u16 = 0;
 
 struct Reply {
     status: u16,
@@ -62,6 +64,9 @@ async fn vendor(
         .get_mut(seen.token())
         .and_then(VecDeque::pop_front);
     vendor.seen.lock().unwrap().push(seen);
+    if reply.as_ref().is_some_and(|reply| reply.status == HANGS) {
+        std::future::pending::<()>().await;
+    }
     let reply = reply.unwrap_or_else(|| Reply {
         status: 599,
         headers: Vec::new(),
@@ -447,6 +452,156 @@ async fn a_program_with_a_key_of_its_own_never_reaches_a_claude_plan() {
         .await;
     assert!(text.contains("paid"), "{text}");
     assert_eq!(lab.asked(), ["P"]);
+}
+
+const OTHER: &str = "M";
+
+fn limited_model() -> Reply {
+    refuses(
+        429,
+        &json!({ "error": { "code": 2056, "message": "usage limit exceeded" } }),
+    )
+}
+
+#[tokio::test]
+async fn a_limit_of_the_model_that_stepped_in_counts_for_the_question() {
+    let lab = Lab::new("stand-in", &[("A", Kind::ClaudePlan)]).await;
+    let other = Other {
+        vendor: "MiniMax".to_owned(),
+        address: lab.relay.vendors.anthropic.clone(),
+        models: vec!["MiniMax-M4".to_owned()],
+        steps_in_with: "MiniMax-M4".to_owned(),
+        reads: 1_000_000,
+    };
+    let sign_in = SignIn {
+        token: Secret::new(OTHER),
+        refresh: None,
+        expires_at: None,
+        identity: None,
+    };
+    let book = &lab.relay.book;
+    book.add_account("M", Kind::OtherPlan, sign_in, Some(other))
+        .unwrap();
+    lab.script("A", vec![is_used_up()]);
+    lab.script(OTHER, vec![limited_model(), limited_model()]);
+    let (status, _) = lab.claude().await;
+    assert_eq!(status, 429);
+    assert_eq!(lab.asked(), ["A", OTHER]);
+}
+
+#[tokio::test]
+async fn a_question_that_is_too_long_can_be_shortened_and_stays_where_it_was() {
+    let lab = Lab::new(
+        "long",
+        &[("A", Kind::ClaudePlan), ("P", Kind::AnthropicKey)],
+    )
+    .await;
+    let long = json!({ "type": "error", "error": { "type": "invalid_request_error",
+        "message": "prompt is too long: 1000001 tokens > 1000000 maximum" } });
+    lab.script("A", vec![refuses(400, &long), claude_says("shortened")]);
+    lab.claude().await;
+    let (_, text) = lab.claude().await;
+    assert!(text.contains("shortened"), "{text}");
+    assert_eq!(lab.asked(), ["A", "A"]);
+}
+
+#[tokio::test]
+async fn codex_hears_in_its_own_form_that_the_question_is_too_long() {
+    let lab = Lab::new("codex-long", &[("C", Kind::ChatGptPlan)]).await;
+    let failed = json!({ "type": "response.failed", "response": { "id": "r",
+        "error": { "code": "context_length_exceeded", "message": "too long" } } });
+    lab.script("C", vec![events(&[failed])]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let (status, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert_eq!(status, 200);
+    assert!(text.contains("context_length_exceeded"), "{text}");
+}
+
+#[tokio::test]
+async fn a_stand_in_that_finds_the_question_too_long_lets_claude_code_shorten_it() {
+    let lab = Lab::new(
+        "stand-in-long",
+        &[("A", Kind::ClaudePlan), ("C", Kind::ChatGptPlan)],
+    )
+    .await;
+    lab.script("A", vec![is_used_up()]);
+    let list = json!({ "models": [{ "slug": "gpt-x" }] });
+    let long = json!({ "error": { "code": "context_length_exceeded", "message": "exceeds" } });
+    lab.script("C", vec![refuses(200, &list), refuses(400, &long)]);
+    let (status, text) = lab.claude().await;
+    assert_eq!(status, 400);
+    assert!(text.contains("prompt is too long: exceeds"), "{text}");
+}
+
+#[tokio::test]
+async fn a_model_list_that_fails_once_does_not_rule_the_account_out() {
+    let lab = Lab::new("list", &[("A", Kind::ClaudePlan), ("C", Kind::ChatGptPlan)]).await;
+    lab.script("A", vec![is_used_up()]);
+    let list = json!({ "models": [{ "slug": "gpt-x" }] });
+    lab.script(
+        "C",
+        vec![
+            refuses(503, &Value::Null),
+            refuses(200, &list),
+            gpt_says("from C"),
+        ],
+    );
+    let (_, text) = lab.claude().await;
+    assert!(text.contains("from C"), "{text}");
+}
+
+#[tokio::test]
+async fn a_program_that_does_not_stream_is_answered_by_a_chatgpt_plan() {
+    let lab = Lab::new("whole", &[("C", Kind::ChatGptPlan)]).await;
+    lab.script("C", vec![gpt_says("whole")]);
+    let body = json!({ "model": "gpt-x", "input": "hi" });
+    let headers = [("user-agent", "python")];
+    let (status, text) = lab.ask(Api::Responses, &headers, &body).await;
+    assert_eq!(status, 200);
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["output"][0]["content"][0]["text"], "whole");
+    assert_eq!(lab.last_seen().json()["stream"], true);
+}
+
+#[tokio::test]
+async fn a_page_with_status_200_is_no_answer() {
+    let lab = Lab::new("page", &PLANS).await;
+    let page = Reply {
+        status: 200,
+        headers: vec![("content-type", "text/html".to_owned())],
+        body: "<html>Sign in</html>".to_owned(),
+    };
+    lab.script("A", vec![page]);
+    let message = json!({ "id": "m", "type": "message", "role": "assistant", "model": "claude-x",
+        "content": [], "stop_reason": "end_turn", "usage": {} });
+    lab.script("B", vec![refuses(200, &message)]);
+    let mut body = question("claude-x");
+    body["stream"] = json!(false);
+    let answer = lab.ask(Api::Messages, &CLAUDE_CODE, &body).await;
+    assert_eq!(answer, (200, message.to_string()));
+}
+
+#[tokio::test]
+async fn a_compressed_question_is_refused_in_plain_words() {
+    let lab = Lab::new("zstd", &PLANS).await;
+    let headers = [("content-encoding", "zstd")];
+    let (status, text) = lab.ask(Api::Responses, &headers, &json!({})).await;
+    assert_eq!(status, 415);
+    assert!(text.contains("compressed with zstd"), "{text}");
+}
+
+#[tokio::test]
+async fn stopping_reaches_a_question_the_vendor_has_not_answered() {
+    let lab = Lab::new("stopping-early", &[("A", Kind::ClaudePlan)]).await;
+    let mut held = claude_says("late");
+    held.status = HANGS;
+    lab.script("A", vec![held]);
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        lab.phase.send_replace(Phase::Over);
+    };
+    let ((status, _), ()) = tokio::join!(lab.claude(), stop);
+    assert_eq!(status, 503);
 }
 
 #[tokio::test]

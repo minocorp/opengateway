@@ -219,16 +219,47 @@ pub(super) struct Learned {
     pub(super) conversations: HashMap<String, Conversation>,
 }
 
-pub(super) fn open(path: &Path, now: i64) -> anyhow::Result<(Writer, Learned)> {
+fn connect(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "synchronous", "NORMAL")?;
     db.execute_batch(SCHEMA)?;
+    Ok(db)
+}
+
+fn load(path: &Path, now: i64) -> rusqlite::Result<(Connection, Learned)> {
+    let db = connect(path)?;
     let learned = learned(&db, now)?;
+    Ok((db, learned))
+}
+
+// A damaged history is put aside: it must not keep the agents from being answered.
+fn load_or_start_anew(path: &Path, now: i64) -> anyhow::Result<(Connection, Learned)> {
+    let error = match load(path, now) {
+        Ok(loaded) => return Ok(loaded),
+        Err(error) => error,
+    };
+    crate::note(format_args!(
+        "{} cannot be read and is put aside as history.db.damaged: {error}",
+        path.display()
+    ));
+    for end in ["", "-wal", "-shm"] {
+        let of = |name: &str| path.with_file_name(format!("{name}{end}"));
+        match std::fs::rename(of("history.db"), of("history.db.damaged")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            Ok(()) | Err(_) => {}
+        }
+    }
+    Ok(load(path, now)?)
+}
+
+pub(super) fn open(path: &Path, now: i64) -> anyhow::Result<(Writer, Learned)> {
+    let (db, learned) = load_or_start_anew(path, now)?;
+    let path = path.to_owned();
     let (queue, writes) = sync_channel(WAITING_WRITES);
     let thread = std::thread::Builder::new()
         .name("history".to_owned())
-        .spawn(move || keep_writing(db, &writes))?;
+        .spawn(move || keep_writing(db, &path, &writes))?;
     Ok((Writer { queue, thread }, learned))
 }
 
@@ -279,7 +310,7 @@ fn learned(db: &Connection, now: i64) -> rusqlite::Result<Learned> {
     })
 }
 
-fn keep_writing(mut db: Connection, writes: &Receiver<Write>) {
+fn keep_writing(mut db: Connection, path: &Path, writes: &Receiver<Write>) {
     if let Err(error) = tidy(&db, crate::now()) {
         crate::note(format_args!("cannot tidy the history: {error}"));
     }
@@ -288,6 +319,12 @@ fn keep_writing(mut db: Connection, writes: &Receiver<Write>) {
         let mut batch = vec![first];
         batch.extend(writes.try_iter().take(1_000));
         since_tidy += u32::try_from(batch.len()).unwrap_or(u32::MAX);
+        // Somebody deleted it, which is allowed at any time.
+        if !path.exists()
+            && let Ok(new) = connect(path)
+        {
+            db = new;
+        }
         let kept = apply(&mut db, &batch).and_then(|()| {
             if since_tidy < TIDY_EVERY {
                 return Ok(());

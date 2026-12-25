@@ -283,6 +283,39 @@ fn a_conversation_stays_and_moves_on_when_called_invalid() {
 }
 
 #[test]
+fn a_question_called_invalid_does_not_move_to_a_paid_key() {
+    let accounts = [account(A, Kind::ClaudePlan), account(P, Kind::AnthropicKey)];
+    let asked = Question {
+        last: Some(A),
+        called_invalid_by: Some(A),
+        ..claude()
+    };
+    assert_eq!(decide(&asked, &accounts, &[], 0), send(A));
+}
+
+#[test]
+fn a_question_too_long_for_whoever_is_free_can_be_shortened() {
+    let accounts = [account(A, Kind::ClaudePlan), account(C, Kind::ChatGptPlan)];
+    let used_up = outs(&[(A, limit(10_000_000))]);
+    let long = Question {
+        tokens: 600_000,
+        ..claude()
+    };
+    assert_eq!(
+        decide(&long, &accounts, &used_up, 1),
+        Choice::TooLong(400_000)
+    );
+}
+
+#[test]
+fn a_clock_that_is_set_back_ends_what_was_out() {
+    let mut outs = Vec::new();
+    fail(&mut outs, A, Trouble::Outage, HOUR, HOUR);
+    assert_eq!(decide(&claude(), &accounts(), &outs, HOUR), send(B));
+    assert_eq!(decide(&claude(), &accounts(), &outs, 0), send(A));
+}
+
+#[test]
 fn an_account_that_cannot_read_or_is_paused_is_left_out() {
     let mut accounts = accounts();
     accounts[0].paused = true;

@@ -7,8 +7,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use proto::{Api, translate};
 use serde_json::Value;
 
-use crate::book::{Account, Book, Share, Shares};
-use crate::decide::{AccountId, Kind, Trouble};
+use crate::book::{Account, Share, Shares};
+use crate::decide::{Kind, Trouble};
+use sign_in::Problem;
 
 const USER_AGENT: &str = concat!("opengateway/", env!("CARGO_PKG_VERSION"));
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -36,13 +37,6 @@ pub(crate) fn dialect(kind: Kind, model: &str) -> translate::Vendor {
         }
         Kind::OtherPlan | Kind::OtherKey => translate::Vendor::OtherMessages,
     }
-}
-
-// The agent's own bytes go only to the vendor whose model it asked for, in that vendor's API.
-pub(crate) fn speaks_natively(book: &Book, account: AccountId, model: &str, api: Api) -> bool {
-    book.account(account).is_some_and(|account| {
-        !account.kind.is_other() && speaks(account.kind) == api && book.has_model(account.id, model)
-    })
 }
 
 // Reasoning comes back sealed, and only the account that wrote it can open it.
@@ -123,15 +117,15 @@ impl Vendors {
         }
     }
 
-    // The model another vendor's question gets here: Anthropic's newest Opus, the first of
-    // OpenAI's list, or what the owner chose for another plan.
-    pub(crate) async fn stand_in(&self, account: &Account) -> Option<String> {
+    // The models another vendor's question can get here, the best first: Anthropic's newest Opus,
+    // OpenAI's own order, or what the owner chose for another plan.
+    pub(crate) async fn stand_ins(&self, account: &Account) -> Result<Vec<String>, Problem> {
         if let Some(other) = &account.other {
-            return Some(other.steps_in_with.clone());
+            return Ok(vec![other.steps_in_with.clone()]);
         }
-        let listed = self.models(account).await.ok()?;
-        let newest_opus = listed.iter().find(|model| model.contains("opus"));
-        newest_opus.or_else(|| listed.first()).cloned()
+        let mut listed = self.models(account).await?;
+        listed.sort_by_key(|model| !model.contains("opus"));
+        Ok(listed)
     }
 }
 
@@ -171,6 +165,18 @@ pub(crate) fn authorize(account: &Account, headers: &mut HeaderMap) {
     }
 }
 
+const FROM_PROXIES: [&str; 9] = [
+    "x-forwarded-",
+    "x-original-",
+    "x-envoy-",
+    "x-amzn-",
+    "cf-",
+    "fly-",
+    "tailscale-",
+    "true-client-",
+    "x-client-ip",
+];
+
 const OF_THIS_CONNECTION: [&str; 8] = [
     "host",
     "connection",
@@ -186,8 +192,9 @@ const OF_THIS_CONNECTION: [&str; 8] = [
 pub(crate) fn relayed_headers(account: &Account, from: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in from {
-        let is_from_a_proxy = name.as_str().starts_with("x-forwarded-")
-            || name.as_str().starts_with("cf-")
+        let is_from_a_proxy = FROM_PROXIES
+            .iter()
+            .any(|prefix| name.as_str().starts_with(prefix))
             || matches!(
                 name.as_str(),
                 "x-real-ip" | "forwarded" | "via" | "cookie" | "cdn-loop"
@@ -238,12 +245,20 @@ pub(crate) fn answer_headers(from: &HeaderMap) -> HeaderMap {
         let is_private = OF_THIS_CONNECTION.contains(&name_text)
             || matches!(
                 name_text,
-                "set-cookie" | "anthropic-organization-id" | "alt-svc" | "server" | "date"
+                "set-cookie"
+                    | "alt-svc"
+                    | "server"
+                    | "date"
+                    | "anthropic-organization-id"
+                    | "anthropic-workspace-id"
+                    | "openai-organization"
+                    | "openai-project"
             )
             || ["anthropic-ratelimit-", "x-codex-", "x-ratelimit-", "cf-"]
                 .iter()
                 .any(|prefix| name_text.starts_with(prefix));
-        if !is_private {
+        // Codex sends this one back within the turn.
+        if !is_private || name_text == "x-codex-turn-state" {
             headers.append(name, value.clone());
         }
     }
@@ -303,9 +318,19 @@ fn is_about_sealed_parts(code: &str, message: &str) -> bool {
             && (message.contains("signature") || message.contains("organization")))
 }
 
+pub(crate) const TOO_LONG: &str = "prompt is too long";
+
+fn error_of(data: &Value) -> &Value {
+    data.pointer("/response/error")
+        .or_else(|| data.pointer("/error"))
+        .unwrap_or(data)
+}
+
 pub(crate) fn is_about_length(body: &[u8]) -> bool {
     let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    field(&body, "/error/code") == "context_length_exceeded"
+    let error = error_of(&body);
+    field(error, "/code") == "context_length_exceeded"
+        || field(error, "/message").starts_with(TOO_LONG)
 }
 
 pub(crate) fn refusal(
@@ -388,10 +413,7 @@ fn limit(kind: Kind, status: u16, headers: &HeaderMap, body: &Value, now: i64) -
 }
 
 pub(crate) fn stream_refusal(kind: Kind, data: &Value, now: i64) -> Verdict {
-    let error = data
-        .pointer("/response/error")
-        .or_else(|| data.pointer("/error"))
-        .unwrap_or(data);
+    let error = error_of(data);
     let code = match field(error, "/code") {
         "" => field(error, "/type"),
         code => code,
@@ -418,7 +440,16 @@ pub(crate) fn stream_refusal(kind: Kind, data: &Value, now: i64) -> Verdict {
     match code {
         "authentication_error" => Verdict::SignInRefused,
         "permission_error" => Verdict::Out(Trouble::Refused),
-        "context_length_exceeded" | "invalid_request_error" | "invalid_prompt" => Verdict::Invalid,
+        // https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs
+        "context_length_exceeded"
+        | "invalid_request_error"
+        | "invalid_prompt"
+        | "model_not_found"
+        | "not_found_error"
+        | "cyber_policy"
+        | "bio_policy"
+        | "misalignment_policy_violation"
+        | "content_policy_violation" => Verdict::Invalid,
         _ => Verdict::Out(Trouble::Outage),
     }
 }

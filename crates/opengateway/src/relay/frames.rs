@@ -63,6 +63,15 @@ impl Frames {
         end.map(|end| self.buffer.split_to(from + end).freeze())
     }
 
+    // Some vendors end without the blank line that closes an event.
+    fn last_words(&mut self) -> Option<Bytes> {
+        let mut rest = self.buffer.split();
+        rest.extend_from_slice(b"\n\n");
+        let is_whole =
+            |frame: sse::Frame| serde_json::from_str::<serde::de::IgnoredAny>(&frame.data).is_ok();
+        parse(&rest).is_some_and(is_whole).then(|| rest.freeze())
+    }
+
     pub(super) async fn next(&mut self) -> Result<Option<Bytes>, Cut> {
         loop {
             if let Some(frame) = self.split() {
@@ -74,7 +83,7 @@ impl Frames {
             };
             match chunk {
                 Err(_) => return Err(Trouble::Silent.into()),
-                Ok(None) => return Ok(None),
+                Ok(None) => return Ok(self.last_words()),
                 Ok(Some(Err(_))) => return Err(Trouble::Outage.into()),
                 Ok(Some(Ok(chunk))) => self.buffer.extend_from_slice(&chunk),
             }

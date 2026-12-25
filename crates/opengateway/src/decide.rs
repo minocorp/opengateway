@@ -84,8 +84,9 @@ impl Out {
         self.account == account && self.model.as_deref().is_none_or(|m| m == model)
     }
 
+    // Also ends when the clock is set back.
     pub(crate) fn holds(&self, now: i64) -> bool {
-        self.until > now
+        self.since <= now && self.until > now
     }
 
     fn is_worth_waiting_for(&self) -> bool {
@@ -120,6 +121,8 @@ pub(crate) enum Choice {
     Send { account: AccountId, knock: bool },
     Wait(i64),
     Refuse(Option<(i64, AccountId)>),
+    // An account is free and reads this many tokens at most.
+    TooLong(u64),
 }
 
 pub(crate) fn may_serve(kind: Kind, claude_code: bool) -> bool {
@@ -148,6 +151,9 @@ pub(crate) fn has_model(account: &Account, model: &str, accounts: &[Account]) ->
     }
 }
 
+// What a paid key costs is worse than an account that disliked the last question.
+const PAID_WITHOUT_NEED: u8 = 5;
+
 fn rank(account: &Account, accounts: &[Account], question: &Question<'_>, now: i64) -> u8 {
     let has = has_model(account, question.model, accounts);
     if !account.kind.is_paid() {
@@ -164,8 +170,8 @@ fn rank(account: &Account, accounts: &[Account], question: &Question<'_>, now: i
     });
     match (has, a_plan_could) {
         (true, false) => 2,
-        (true, true) => 5,
-        (false, _) => 6,
+        (true, true) => PAID_WITHOUT_NEED,
+        (false, _) => PAID_WITHOUT_NEED + 1,
     }
 }
 
@@ -175,14 +181,16 @@ pub(crate) fn decide(
     outs: &[Out],
     now: i64,
 ) -> Choice {
-    let mut candidates: Vec<_> = accounts
+    let (fitting, too_short): (Vec<_>, Vec<_>) = accounts
         .iter()
         .filter(|a| {
             !a.paused
                 && may_serve(a.kind, question.claude_code)
                 && !question.cannot_read.contains(&a.id)
-                && (question.tokens < a.reads || has_model(a, question.model, accounts))
         })
+        .partition(|a| question.tokens < a.reads || has_model(a, question.model, accounts));
+    let mut candidates: Vec<_> = fitting
+        .into_iter()
         .map(|a| {
             let ends = match a.ends_at {
                 Some(end) if end > now => end,
@@ -190,9 +198,11 @@ pub(crate) fn decide(
                 None if a.kind.is_other() => i64::MAX,
                 Some(_) | None => 0,
             };
+            let rank = rank(a, accounts, question, now);
             let order = (
+                rank >= PAID_WITHOUT_NEED,
                 question.called_invalid_by == Some(a.id),
-                rank(a, accounts, question, now),
+                rank,
                 question.last != Some(a.id),
                 ends,
                 a.id,
@@ -209,8 +219,8 @@ pub(crate) fn decide(
     let free = candidates
         .iter()
         .find(|(_, a)| holding(a.id).next().is_none());
-    let free_rank = free.map_or(u8::MAX, |((_, rank, ..), _)| *rank);
-    let knock = candidates.iter().find(|((_, rank, ..), a)| {
+    let free_rank = free.map_or(u8::MAX, |((_, _, rank, ..), _)| *rank);
+    let knock = candidates.iter().find(|((_, _, rank, ..), a)| {
         *rank < free_rank
             && !a.kind.is_paid()
             && holding(a.id).next().is_some()
@@ -238,6 +248,14 @@ pub(crate) fn decide(
     };
     match first_back(Out::is_worth_waiting_for) {
         Some((until, _)) if until <= question.patience_until => Choice::Wait(until),
+        _ if let Some(reads) = too_short
+            .iter()
+            .filter(|a| holding(a.id).next().is_none())
+            .map(|a| a.reads)
+            .max() =>
+        {
+            Choice::TooLong(reads)
+        }
         _ => Choice::Refuse(first_back(|out| out.time_is_named)),
     }
 }
