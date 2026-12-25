@@ -236,7 +236,23 @@ pub(super) fn freeform_input(arguments: &str) -> String {
         .map_or_else(|_| arguments.to_owned(), |wrapped| wrapped.input)
 }
 
+pub(super) fn call_prefix(call: &ToolCall, back: &Back) -> &'static str {
+    if call.custom {
+        "ctc"
+    } else if back.is_tool_search(call) {
+        "tsc"
+    } else {
+        "fc"
+    }
+}
+
 pub(super) fn call_item(id: &str, call: &ToolCall, status: &str, back: &Back) -> Value {
+    if back.is_tool_search(call) {
+        let text = call.arguments.as_str();
+        let arguments: Value = serde_json::from_str(text).unwrap_or_else(|_| text.into());
+        return json!({ "type": "tool_search_call", "id": id, "call_id": call.id,
+            "status": status, "execution": "client", "arguments": arguments });
+    }
     let (kind, key) = if call.custom {
         ("custom_tool_call", "input")
     } else {
@@ -334,9 +350,8 @@ pub(crate) fn response(response: &Response, back: &Back) -> Bytes {
                     call.custom = true;
                     call.arguments = freeform_input(&call.arguments);
                 }
-                let prefix = if call.custom { "ctc" } else { "fc" };
                 call_item(
-                    &item_id(prefix, &response.id, index),
+                    &item_id(call_prefix(&call, back), &response.id, index),
                     &call,
                     "completed",
                     back,

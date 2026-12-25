@@ -3,7 +3,9 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::ir::{Decoded, Event, Input, Namespaces, Output, Response, ToolCall, Usage};
+use crate::ir::{
+    Decoded, Event, Input, Namespaces, Output, Response, TOOL_SEARCH, ToolCall, Usage,
+};
 use crate::{
     Api,
     error::{DecodeError, ErrorBody},
@@ -67,6 +69,13 @@ pub struct Back {
     model: String,
     pub(crate) namespaces: Namespaces,
     pub(crate) custom: BTreeSet<String>,
+    searches_tools: bool,
+}
+
+impl Back {
+    pub(crate) fn is_tool_search(&self, call: &ToolCall) -> bool {
+        self.searches_tools && call.name == TOOL_SEARCH
+    }
 }
 
 pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, DecodeError> {
@@ -77,6 +86,7 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
         reasoning,
         namespaces,
         mut hosted,
+        searches_tools,
     } = match client {
         Api::Messages => messages::decode_request(text),
         Api::Responses => responses::decode_request(text),
@@ -134,6 +144,7 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
             model: to.model.to_owned(),
             namespaces,
             custom,
+            searches_tools,
         },
     })
 }

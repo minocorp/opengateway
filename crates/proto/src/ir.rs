@@ -34,7 +34,13 @@ pub(crate) struct Decoded {
     pub(crate) namespaces: Namespaces,
     // The tools asked for that only the client's own vendor runs.
     pub(crate) hosted: Vec<String>,
+    pub(crate) searches_tools: bool,
 }
+
+// Codex looks for the tools it did not declare with a tool of a type of its own, which other
+// vendors get as a function.
+// https://developers.openai.com/api/docs/guides/tools-tool-search
+pub(crate) const TOOL_SEARCH: &str = "tool_search";
 
 // Flat tool name to Codex's namespace and the name inside it.
 pub(crate) type Namespaces = BTreeMap<String, (String, String)>;

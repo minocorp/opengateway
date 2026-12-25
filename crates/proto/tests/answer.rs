@@ -419,3 +419,38 @@ fn a_search_of_gpt_reaches_claude_code_as_one_of_anthropic() {
     let usage = &stream[stream.len() - 2]["usage"];
     assert_eq!(usage["server_tool_use"]["web_search_requests"], 1);
 }
+
+#[test]
+fn a_search_for_tools_comes_back_to_codex_as_one() {
+    let body = json!({ "model": "m", "input": "hi", "tools": [
+        { "type": "tool_search", "execution": "client", "parameters": { "type": "object" } },
+    ] });
+    let to = To {
+        vendor: Vendor::Messages,
+        model: "stand-in",
+        conversation: None,
+    };
+    let back = translate::request(Api::Responses, &to, body.to_string().as_bytes())
+        .unwrap()
+        .back;
+    let mut stream = Stream::new(back);
+    let mut out: Vec<Bytes> = Vec::new();
+    let call = json!({ "type": "tool_use", "id": "t", "name": "tool_search", "input": {} });
+    let input = json!({ "type": "input_json_delta", "partial_json": r#"{"query":"add"}"# });
+    for frame in frames(&[
+        json!({ "type": "message_start", "message": { "id": "msg_1", "model": "claude-opus-5-6" } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": call }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": input }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }),
+    ]) {
+        out.extend(stream.push(&frame).unwrap());
+    }
+    out.extend(stream.finish());
+    let codex = events(&String::from_utf8(out.concat()).unwrap());
+    assert_eq!(
+        codex.last().unwrap()["response"]["output"][0],
+        json!({ "type": "tool_search_call", "id": "tsc_msg_1_0", "call_id": "t",
+            "status": "completed", "execution": "client", "arguments": { "query": "add" } })
+    );
+}

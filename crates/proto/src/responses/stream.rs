@@ -3,7 +3,8 @@ use serde_json::{Value, json};
 
 use super::decode::{cite, error_body, query, stop, tool_call};
 use super::encode::{
-    call_item, freeform_input, item_id, message_item, response_object, search_item, text_part,
+    call_item, call_prefix, freeform_input, item_id, message_item, response_object, search_item,
+    text_part,
 };
 use super::types::{AnswerItem, Error, StreamEvent};
 use crate::ir::{Event, Searched, StopReason, ToolCall, Usage};
@@ -244,6 +245,7 @@ enum Content {
     Tool(ToolCall),
     // A freeform call whose text is still inside the vendor's JSON arguments.
     Wrapped(ToolCall),
+    ToolSearch(ToolCall),
 }
 
 #[derive(Debug)]
@@ -409,7 +411,7 @@ impl Encoder {
     fn open_tool(&mut self, index: u32, mut call: ToolCall, out: &mut Vec<Bytes>) {
         let wrapped = self.back.custom.contains(&call.name);
         call.custom |= wrapped;
-        let (output, id) = self.next(if call.custom { "ctc" } else { "fc" });
+        let (output, id) = self.next(call_prefix(&call, &self.back));
         let item = call_item(&id, &call, "in_progress", &self.back);
         self.emit(
             out,
@@ -418,6 +420,8 @@ impl Encoder {
         );
         let content = if wrapped {
             Content::Wrapped(call)
+        } else if self.back.is_tool_search(&call) {
+            Content::ToolSearch(call)
         } else {
             Content::Tool(call)
         };
@@ -451,7 +455,7 @@ impl Encoder {
                     "response.function_call_arguments.delta"
                 }
             }
-            Content::Wrapped(call) => {
+            Content::Wrapped(call) | Content::ToolSearch(call) => {
                 call.arguments.push_str(delta);
                 return;
             }
@@ -484,6 +488,7 @@ impl Encoder {
                 message_item(&id, &text, "completed")
             }
             Content::Tool(call) => self.call_done(output, &id, &call, out),
+            Content::ToolSearch(call) => call_item(&id, &call, "completed", &self.back),
             Content::Wrapped(mut call) => {
                 call.arguments = freeform_input(&call.arguments);
                 self.emit(

@@ -626,3 +626,35 @@ fn an_earlier_search_of_claude_stays_in_the_conversation() {
     );
     assert_eq!(notes, ["dropped content.encrypted_content, max_tokens"]);
 }
+
+#[test]
+fn codex_finds_tools_through_a_function_of_a_messages_vendor() {
+    let found = json!({ "type": "namespace", "name": "mcp__lab", "description": "lab", "tools": [
+        { "type": "function", "name": "add", "defer_loading": true, "parameters": { "type": "object" } },
+    ] });
+    let output = |id: &str, tools: Value| {
+        json!({ "type": "tool_search_output", "call_id": id, "status": "completed",
+            "execution": "client", "tools": tools })
+    };
+    let call = |id: &str| {
+        json!({ "type": "tool_search_call", "call_id": id, "status": "completed",
+            "execution": "client", "arguments": { "query": "add", "limit": 2 } })
+    };
+    let mut body = codex(&json!([
+        call("a"),
+        output("a", json!([found])),
+        call("b"),
+        output("b", json!([]))
+    ]));
+    body["tools"] = json!([{ "type": "tool_search", "execution": "client",
+        "description": "find", "parameters": { "type": "object" } }]);
+    let (body, notes) = sent(Api::Responses, Vendor::Messages, &body);
+    assert_eq!(body["tools"][0]["name"], "tool_search");
+    assert_eq!(body["tools"][1]["name"], "mcp__lab__add");
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"][0]["input"]["query"], "add");
+    let said = |at: usize| &messages[at]["content"][0]["content"][0]["text"];
+    assert_eq!(said(1), "Now available: mcp__lab");
+    assert_eq!(said(3), "No tool was found.");
+    assert_eq!(notes, [] as [String; 0]);
+}
