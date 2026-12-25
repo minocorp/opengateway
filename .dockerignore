@@ -3,3 +3,6 @@
 !Cargo.lock
 !rust-toolchain.toml
 !crates/
+!ui/
+ui/node_modules
+ui/dist

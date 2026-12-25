@@ -1,17 +1,20 @@
 # AGENTS.md
 
-OpenGateway makes one person's own Claude, ChatGPT and other coding plans work as one behind Claude Code and Codex. One Rust process on their own server. `README.md` is for its users.
+OpenGateway is a personal LLM gateway in Rust. It serves the Anthropic Messages, OpenAI Responses and OpenAI Chat Completions APIs, routes each request to one of many upstream accounts, and translates between the APIs when client and upstream differ. User-facing docs are in `README.md`.
 
 ## Layout
 
-- `crates/proto`: the translation between the Anthropic Messages and the OpenAI Responses API. No IO, async, clock or randomness.
-- `crates/opengateway`: the program.
-  - `decide.rs`: the one rule that says who answers, a pure function. `decide/tests/week.rs` replays weeks of trouble.
-  - `relay.rs`: a question from arrival to answer: sends, holds back until the first content, listens for silence, streams.
-  - `vendor.rs` and `vendor/`: the only place that knows vendors: addresses, headers, sign-ins, how a refusal looks.
-  - `book.rs` and `book/`: state in memory, `accounts.db` and `history.db`.
-  - `words.rs` and `words/`: facts to sentences, for the page, the terminal and the agents.
-  - `door.rs` and `door/`: keys, one-time links, the line pasted on a computer, the pages, the commands.
+- `crates/proto`: pure protocol code. No IO, async, clock or randomness.
+  - `ir.rs`: the shared representation every API decodes into and encodes from.
+  - `messages/`, `responses/`, `chat/`: `types.rs` (wire types), `decode.rs`, `encode.rs`, `stream.rs` per API.
+  - `passthrough/`: `peek` (read fields), `splice` (replace only the top-level `model` bytes), `tap` (read usage and errors from responses).
+  - `reject.rs`: rejection reasons; `capability_rejected: <class>` tokens for Claude Code.
+  - `tests/`: integration tests, `tests/fixtures/` (sanitized real captures), `tests/snapshots/` (insta).
+- `crates/opengateway`: the binary.
+  - `serve.rs` (routing, auth, account selection loop), `forward.rs` (upstream send, stream relay and transcoding).
+  - `select.rs` (candidate order), `session.rs` (conversation pinning), `store.rs` (SQLite).
+  - `provider.rs` and `provider/`: everything provider-specific: endpoints, auth, login, refresh, model lists, limit signals.
+  - `ops/`: actions shared by the CLI (`cli.rs`) and the TUI (`tui/`).
 
 ## Commands
 
@@ -22,46 +25,43 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-All four must pass before a commit. Update snapshots with `INSTA_UPDATE=always cargo test -p proto` and read the diff before keeping it.
+All four must pass before a commit. Update snapshots with `INSTA_UPDATE=always cargo test -p proto` and inspect the diff before keeping it.
 
 ## Releases
 
-Bump `version` in `crates/opengateway/Cargo.toml`, commit, then push a `v<version>` tag. `.github/workflows/release.yml` checks that the tag matches, publishes the Linux and macOS programs with checksums and attestations, and pushes the `ghcr.io` image. After editing workflows, run `gh actions-lock` to update `.github/workflows/actions.lock`.
+Bump `version` in `crates/opengateway/Cargo.toml`, commit, then push a `v<version>` tag. `.github/workflows/release.yml` checks that the tag matches, publishes the Linux and macOS binaries with checksums and attestations, and pushes the `ghcr.io` image. After editing workflows, run `gh actions-lock` to update `.github/workflows/actions.lock`.
 
 ## Code style
 
 Follow `docs/style/rust.md`. The rules that matter most:
 
 - No comments except why-comments for external facts, with a source link. No `///` docs.
-- No `unwrap`, `expect`, `panic!` or indexing outside tests. No `println!`.
+- No `unwrap`, `expect`, `panic!` or indexing outside tests. No `println!`; CLI output goes through `cli::out`.
 - `foo.rs` + `foo/` modules, never `mod.rs`. `pub(crate)` in `opengateway`.
-- Dispatch over kinds of accounts and APIs is `enum` + exhaustive `match`; never `_ =>` on project enums.
-- Same input, same bytes: a translated question must be deterministic so that prompt caches keep hitting.
+- Provider and API dispatch is `enum` + exhaustive `match`; never `_ =>` on project enums.
+- Same input, same bytes: translation output must be deterministic so prompt caches keep hitting.
 
-## What must stay true
+## Gateway invariants
 
-- One rule for everybody, without settings. Every trouble is a record with an end; nothing shuts an account out for ever.
-- An agent's own bytes go to the vendor whose model it asked for, unchanged except credentials and, after a move, reasoning that another account sealed. Everything else is translated and sent under OpenGateway's own name.
-- Nothing tells a vendor that a question comes from a program it does not come from. A Claude plan serves only the real Claude Code.
-- An answer names the model that really spoke. Whatever a translation leaves out is named in `x-opengateway-note`; content is never left out silently, the account counts as unable to read the question instead.
-- Nothing reaches the agent before the first real content, so trouble until then stays unseen.
-- A paid key answers only when no plan that may serve the program can.
-- No request to a vendor that no question and no act of the owner caused.
-- A renewed sign-in is on disk before it is used.
-- A sentence on a screen stands there only when a record says so.
-- Vendor facts come from primary sources, linked beside the code when they are not obvious.
+Changes must keep these true:
+
+- Same-API requests to a compatible upstream with no rewrite rules are forwarded byte for byte except credentials, vendor-private headers and the `model` value.
+- Request adaptation (`proto::adapt`) must be pure, deterministic (so prompt caches stay warm), and always emit a `Note` in `x-opengateway-note`. Hard incompatibilities (e.g. image/document/structured output on a target that cannot carry them) are still rejected with a clear error; for Claude Code clients, use the `capability_rejected` classes in `reject.rs` exactly.
+- The only automatic action is moving to the next account when one can't serve: an upstream usage-limit signal (`provider/limit.rs`), or credentials that expired or are still rejected after a refresh. Transient errors, including a failed refresh request, are returned to the client, which retries.
+- OpenGateway sends no background polling or keep-alive requests while idle. It contacts upstreams on its own only when the user asks (`opengateway model refresh`, `opengateway account usage`, TUI/admin refresh) or as a throttled deferred quota read triggered by forwarded traffic to pull-only subscription accounts (or after a usage limit).
+- Provider facts (URLs, headers, error codes) live only under `provider/` and must come from primary sources (vendor docs, official client source). Cite the source in a why-comment when it is not obvious.
 
 ## Testing
 
 - Add or update tests for every behaviour you change.
-- Changes of the translation need fixtures and reviewed snapshots in `crates/proto/tests`.
+- Translation changes need fixture-based tests and reviewed snapshots in `crates/proto/tests`.
 - Tests never touch the network. Use local fake servers on 127.0.0.1.
-- When running real clients by hand, isolate them: a fresh `CLAUDE_CONFIG_DIR` for Claude Code, a fresh `CODEX_HOME` for Codex.
+- When running real clients for manual checks, isolate them: Claude Code reads `~/.claude/settings.json`, whose `env` overrides the shell. Use a fresh `CLAUDE_CONFIG_DIR` or `--settings`, and a fresh `CODEX_HOME` for Codex.
 
 ## Security
 
-- Never log, print or snapshot sign-ins, keys or what was asked and answered. `Secret` hides its value in `Debug`; keep it that way.
-- Secrets come in through the page, never as command-line arguments.
+- Never log, print or snapshot tokens, keys or request bodies. `Secret` hides its values in `Debug`; keep it that way.
+- Secrets are read from prompts or stdin, never from command-line arguments.
 - Sanitize captures before adding them to `tests/fixtures/` (paths, ids, tokens).
 
 ## Commits
