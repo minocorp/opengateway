@@ -403,6 +403,14 @@ impl Book {
             })
     }
 
+    pub(crate) fn went_out_since(&self, account: AccountId, since: i64) -> Option<Why> {
+        locked(&self.state)
+            .outs
+            .iter()
+            .find(|out| out.account == account && out.model.is_none() && out.since >= since)
+            .map(|out| out.why)
+    }
+
     pub(crate) fn answered(&self, call: &Call<'_>, answer: Answer) {
         let mut state = locked(&self.state);
         if !answered(&mut state.outs, call).is_empty() {
@@ -473,7 +481,6 @@ impl Book {
         sign_in: SignIn,
         other: Option<Other>,
     ) -> anyhow::Result<Arc<Account>> {
-        let mut state = locked(&self.state);
         let id = accounts::add_account(&locked(&self.db), name, kind, &sign_in, other.as_ref())?;
         let account = Arc::new(Account {
             id,
@@ -483,8 +490,7 @@ impl Book {
             other,
             paused: false,
         });
-        state.accounts.push(Arc::clone(&account));
-        drop(state);
+        locked(&self.state).accounts.push(Arc::clone(&account));
         self.settle()?;
         self.happened(Event::AccountAdded {
             account: account.label(),
@@ -506,6 +512,10 @@ impl Book {
     pub(crate) fn renew(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<Arc<Account>> {
         self.write_down(id, &sign_in)?;
         self.settle()?;
+        self.hold(id, sign_in)
+    }
+
+    pub(crate) fn hold(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<Arc<Account>> {
         self.edit(id, |account| account.sign_in = sign_in)
             .context("the account was removed meanwhile")
     }
@@ -563,9 +573,9 @@ impl Book {
     }
 
     pub(crate) fn remove_account(&self, id: AccountId) -> anyhow::Result<()> {
+        accounts::remove_account(&locked(&self.db), id)?;
         let mut state = locked(&self.state);
         let label = state.label(id);
-        accounts::remove_account(&locked(&self.db), id)?;
         state.accounts.retain(|a| a.id != id);
         state.outs.retain(|out| out.account != id);
         state.shares.remove(&id);
@@ -585,15 +595,17 @@ impl Book {
         key: &str,
         zone: Option<&str>,
     ) -> anyhow::Result<Computer> {
-        let mut state = locked(&self.state);
+        // Held until the name is taken. The state is never locked while something is written,
+        // because every question needs it.
+        let db = locked(&self.db);
         let mut name = wanted.to_owned();
         let mut number = 1_usize;
-        while state.computers.iter().any(|c| c.name == name) {
+        while locked(&self.state).computers.iter().any(|c| c.name == name) {
             number += 1;
             name = format!("{wanted} {number}");
         }
         let key_hash = hashed(key);
-        let id = accounts::add_computer(&locked(&self.db), &name, role, key_hash, zone)?;
+        let id = accounts::add_computer(&db, &name, role, key_hash, zone)?;
         let computer = Computer {
             id,
             name: name.clone(),
@@ -601,8 +613,8 @@ impl Book {
             key_hash,
             zone: zone.map(str::to_owned),
         };
-        state.computers.push(computer.clone());
-        drop(state);
+        locked(&self.state).computers.push(computer.clone());
+        drop(db);
         self.settle()?;
         self.happened(match role {
             Role::Computer => Event::Joined { computer: name },
@@ -613,19 +625,21 @@ impl Book {
     }
 
     pub(crate) fn is_in_zone(&self, id: i64, zone: &str) -> anyhow::Result<()> {
-        let mut state = locked(&self.state);
-        if let Some(computer) = state.computers.iter_mut().find(|c| c.id == id)
-            && computer.zone.as_deref() != Some(zone)
-        {
+        let is_new = |c: &Computer| c.id == id && c.zone.as_deref() != Some(zone);
+        if locked(&self.state).computers.iter().any(is_new) {
             accounts::save_zone(&locked(&self.db), id, zone)?;
-            computer.zone = Some(zone.to_owned());
+            for computer in &mut locked(&self.state).computers {
+                if computer.id == id {
+                    computer.zone = Some(zone.to_owned());
+                }
+            }
         }
         Ok(())
     }
 
     pub(crate) fn shut_out(&self, id: i64) -> anyhow::Result<Option<Computer>> {
-        let mut state = locked(&self.state);
         accounts::remove_computer(&locked(&self.db), id)?;
+        let mut state = locked(&self.state);
         let Some(at) = state.computers.iter().position(|c| c.id == id) else {
             return Ok(None);
         };
@@ -640,10 +654,10 @@ impl Book {
     }
 
     pub(crate) fn is_reached_at(&self, address: &str) -> anyhow::Result<()> {
-        let mut state = locked(&self.state);
-        if state.address.as_deref() != Some(address) {
+        let is_known = locked(&self.state).address.as_deref() == Some(address);
+        if !is_known {
             accounts::save_address(&locked(&self.db), address)?;
-            state.address = Some(address.to_owned());
+            locked(&self.state).address = Some(address.to_owned());
         }
         Ok(())
     }

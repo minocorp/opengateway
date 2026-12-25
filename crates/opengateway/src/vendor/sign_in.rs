@@ -100,7 +100,7 @@ impl Vendors {
             .send()
             .await?;
         let status = response.status();
-        let answer: Value = response.json().await?;
+        let answer: Value = response.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
             // Everything else passes: https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/manager.rs
             let is_final = status == StatusCode::UNAUTHORIZED
@@ -114,11 +114,22 @@ impl Vendors {
                 Problem::Unreachable
             });
         }
-        let fresh = from_tokens(&answer, now)?;
+        // Each of the tokens may be missing, which means the old one stays.
+        let fresh = from_tokens(&answer, now);
+        let is_new = !fresh.token.expose().is_empty();
+        if !is_new && fresh.refresh.is_none() {
+            return Err(Problem::Unreachable);
+        }
+        let old = sign_in.clone();
         Ok(SignIn {
-            refresh: fresh.refresh.or_else(|| sign_in.refresh.clone()),
-            identity: fresh.identity.or_else(|| sign_in.identity.clone()),
-            ..fresh
+            token: if is_new { fresh.token } else { old.token },
+            expires_at: if is_new {
+                fresh.expires_at
+            } else {
+                old.expires_at
+            },
+            refresh: fresh.refresh.or(old.refresh),
+            identity: fresh.identity.or(old.identity),
         })
     }
 
@@ -138,11 +149,8 @@ fn claims(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn from_tokens(tokens: &Value, now: i64) -> Result<SignIn, Problem> {
+fn from_tokens(tokens: &Value, now: i64) -> SignIn {
     let token = field(tokens, "/access_token");
-    if token.is_empty() {
-        return Err(Problem::Unreachable);
-    }
     let lasts = tokens.get("expires_in").and_then(Value::as_i64);
     let expires_at = lasts.map(|seconds| now + seconds * 1_000).or_else(|| {
         claims(token)?
@@ -157,13 +165,17 @@ fn from_tokens(tokens: &Value, now: i64) -> Result<SignIn, Problem> {
             .as_str()
             .map(str::to_owned)
     });
-    Ok(SignIn {
+    SignIn {
         token: Secret::new(token),
         refresh: (!refresh.is_empty()).then(|| Secret::new(refresh)),
         expires_at,
         identity,
-    })
+    }
 }
+
+// The list of an OpenAI key does not say what a model is for.
+// https://developers.openai.com/api/docs/models
+const NOT_FOR_AGENTS: [&str; 6] = ["image", "audio", "realtime", "transcribe", "tts", "search"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct DeviceCode {
@@ -248,26 +260,39 @@ impl Vendors {
         if response.status().is_client_error() {
             return Err(Problem::Refused);
         }
-        from_tokens(&response.error_for_status()?.json().await?, now).map(Some)
+        let sign_in = from_tokens(&response.error_for_status()?.json().await?, now);
+        if sign_in.token.expose().is_empty() {
+            return Err(Problem::Unreachable);
+        }
+        Ok(Some(sign_in))
     }
 }
 
 // What the owner pasted from `claude setup-token`, or a key: line breaks of the terminal and the
 // words around it do not matter.
 pub(crate) fn pasted(kind: Kind, text: &str, now: i64) -> Option<SignIn> {
-    let joined: String = text.split_whitespace().collect();
-    let token = match kind {
-        Kind::ClaudePlan => {
-            let start = joined.find("sk-ant-oat")?;
-            let token: String = joined
-                .get(start..)?
+    let is_part = |line: &&str| {
+        let line = line.trim();
+        !line.is_empty()
+            && line
                 .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                .collect();
-            token
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    };
+    let token: String = match kind {
+        Kind::ClaudePlan => {
+            let start = text.find("sk-ant-oat")?;
+            let mut lines = text.get(start..)?.lines();
+            let first = lines.next()?.split_whitespace().next()?;
+            let first = first
+                .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+            std::iter::once(first)
+                .chain(lines.take_while(is_part).map(str::trim))
+                .collect()
         }
         Kind::ChatGptPlan => return None,
-        Kind::OtherPlan | Kind::AnthropicKey | Kind::OpenAiKey | Kind::OtherKey => joined,
+        Kind::OtherPlan | Kind::AnthropicKey | Kind::OpenAiKey | Kind::OtherKey => {
+            text.split_whitespace().collect()
+        }
     };
     (!token.is_empty()).then(|| SignIn {
         token: Secret::new(token),
@@ -315,7 +340,10 @@ impl Vendors {
                 });
             }
             Kind::OpenAiKey => {
-                listed.retain(|m| field(m, "/id").starts_with("gpt-"));
+                listed.retain(|m| {
+                    let id = field(m, "/id");
+                    id.starts_with("gpt-") && !NOT_FOR_AGENTS.iter().any(|word| id.contains(word))
+                });
                 listed.sort_by_key(|m| std::cmp::Reverse(m.get("created").and_then(Value::as_i64)));
             }
             Kind::ClaudePlan | Kind::AnthropicKey => {
@@ -385,6 +413,9 @@ mod tests {
         let sign_in = pasted(Kind::ClaudePlan, printed, 0).unwrap();
         assert_eq!(sign_in.token.expose(), "sk-ant-oat01-abc_DEF-123AA");
         assert_eq!(sign_in.expires_at, Some(CLAUDE_TOKEN_LASTS));
+        let more = format!("{printed}\nStore this token securely.");
+        let sign_in = pasted(Kind::ClaudePlan, &more, 0).unwrap();
+        assert_eq!(sign_in.token.expose(), "sk-ant-oat01-abc_DEF-123AA");
         assert!(pasted(Kind::ClaudePlan, "hello", 0).is_none());
         assert!(pasted(Kind::AnthropicKey, " \n", 0).is_none());
     }
@@ -394,7 +425,7 @@ mod tests {
         let claims = json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "acct" } });
         let id_token = format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims.to_string()));
         let tokens = json!({ "access_token": "a", "id_token": id_token, "expires_in": 60 });
-        let sign_in = from_tokens(&tokens, 1_000).unwrap();
+        let sign_in = from_tokens(&tokens, 1_000);
         assert_eq!(sign_in.identity.as_deref(), Some("acct"));
         assert_eq!(sign_in.expires_at, Some(61_000));
         assert!(sign_in.refresh.is_none());

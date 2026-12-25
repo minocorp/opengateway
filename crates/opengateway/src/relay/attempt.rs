@@ -30,11 +30,16 @@ pub(super) enum Outcome {
 
 pub(super) struct Failed {
     pub(super) verdict: Verdict,
-    pub(super) model: String,
     pub(super) sent_at: i64,
+    pub(super) said: Option<Said>,
+}
+
+// What the vendor said, and the same in the client's form.
+pub(super) struct Said {
     pub(super) status: u16,
     pub(super) words: String,
-    pub(super) response: Option<Response<Body>>,
+    pub(super) is_about_length: bool,
+    pub(super) response: Response<Body>,
 }
 
 pub(super) struct Sending<'a> {
@@ -42,6 +47,8 @@ pub(super) struct Sending<'a> {
     pub(super) translated: bool,
     pub(super) model: String,
     pub(super) sealed_from: usize,
+    // The conversation was with another account until now.
+    pub(super) is_new_here: bool,
     pub(super) silence: Duration,
     pub(super) left: Option<Left>,
 }
@@ -49,6 +56,7 @@ pub(super) struct Sending<'a> {
 pub(super) fn words_of(body: &[u8]) -> String {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     [
+        "/response/error/message",
         "/error/message",
         "/detail",
         "/message",
@@ -76,7 +84,7 @@ impl Pending {
     fn call(&self) -> Call<'_> {
         Call {
             account: self.account.id,
-            model: &self.model,
+            model: &self.asker.model,
             sent_at: self.sent_at,
         }
     }
@@ -164,17 +172,25 @@ impl Reading {
     }
 
     // Until the first real content nothing reaches the client, so any trouble stays unseen.
-    async fn begin(&mut self) -> Result<(VecDeque<Bytes>, bool), Cut> {
+    async fn begin(&mut self) -> Result<(VecDeque<Bytes>, bool), (Cut, Option<Said>)> {
         let mut held = VecDeque::new();
         loop {
-            let raw = self.frames.next().await?.ok_or(Trouble::Outage)?;
-            let (bytes, meaning) = self.shape(raw);
+            let next = self.frames.next().await.map_err(|cut| (cut, None))?;
+            let raw = next.ok_or((Trouble::Outage.into(), None))?;
+            let (bytes, meaning) = self.shape(raw.clone());
             held.extend(bytes);
             match meaning {
                 Meaning::Bookkeeping => {}
                 Meaning::Content => return Ok((held, false)),
                 Meaning::End => return Ok((held, true)),
-                Meaning::Failure(verdict) => return Err(Cut::Vendor(verdict)),
+                Meaning::Failure(verdict) => {
+                    let mut said = said_in_stream(self.client, &raw);
+                    if self.translation.is_none() {
+                        let whole: Vec<u8> = held.iter().flatten().copied().collect();
+                        said.response = event_stream(Body::from(whole));
+                    }
+                    return Err((Cut::Vendor(verdict), Some(said)));
+                }
             }
         }
     }
@@ -230,20 +246,27 @@ impl Reading {
     }
 }
 
-async fn collected(mut frames: Frames, kind: Kind, back: translate::Back) -> Result<Bytes, Cut> {
+async fn collected(
+    client: Api,
+    mut frames: Frames,
+    kind: Kind,
+    back: translate::Back,
+) -> Result<Bytes, (Cut, Option<Said>)> {
+    let broken = || (Cut::from(Trouble::Outage), None);
     let mut collector = Collector::new(back);
     loop {
-        let raw = frames.next().await?.ok_or(Trouble::Outage)?;
+        let next = frames.next().await.map_err(|cut| (cut, None))?;
+        let raw = next.ok_or_else(broken)?;
         let Some(frame) = parse(&raw) else {
             continue;
         };
         let meaning = meaning(kind, &frame);
         if let Meaning::Failure(verdict) = meaning {
-            return Err(Cut::Vendor(verdict));
+            return Err((Cut::Vendor(verdict), Some(said_in_stream(client, &raw))));
         }
-        collector.push(&frame).map_err(|_| Trouble::Outage)?;
+        collector.push(&frame).map_err(|_| broken())?;
         if meaning == Meaning::End {
-            return collector.finish().map_err(|_| Trouble::Outage.into());
+            return collector.finish().map_err(|_| broken());
         }
     }
 }
@@ -261,8 +284,14 @@ fn outgoing(vendors: &Vendors, ask: &Ask, sending: &Sending<'_>) -> Result<Outgo
     let unsealed = sealed::without(ask.api, &ask.body, sending.sealed_from).map(Bytes::from);
     let body = unsealed.unwrap_or_else(|| ask.body.clone());
     if !sending.translated {
+        let mut headers = vendor::relayed_headers(account, &ask.headers);
+        if sending.is_new_here {
+            // It names the server that holds this turn, which is one of the account before.
+            // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+            headers.remove("x-codex-turn-state");
+        }
         return Ok(Outgoing {
-            headers: vendor::relayed_headers(account, &ask.headers),
+            headers,
             body,
             url: format!("{}{}", vendors.url(account), ask.query),
             back: None,
@@ -286,32 +315,57 @@ fn outgoing(vendors: &Vendors, ask: &Ask, sending: &Sending<'_>) -> Result<Outgo
     })
 }
 
-fn relayed_words(
-    ask: &Ask,
-    translated: bool,
-    status: u16,
-    headers: &HeaderMap,
-    body: Bytes,
-) -> Response<Body> {
-    if translated {
-        let words = words_of(&body);
-        // Claude Code shortens the conversation by itself when the message opens like this.
-        // https://platform.claude.com/docs/en/api/errors
-        let words = if vendor::is_about_length(&body) {
-            format!("prompt is too long: {words}")
-        } else {
-            words
-        };
-        let error = ErrorBody::new(status, ErrorKind::InvalidRequest, words);
-        return json_response(status, error.json(ask.api));
+// The vendor's words about a question that OpenGateway wrote, or about an answer that ended before
+// it began.
+fn in_the_clients_form(client: Api, status: u16, body: &[u8]) -> Said {
+    let words = words_of(body);
+    let is_about_length = vendor::is_about_length(body);
+    // Claude Code shortens the conversation by itself when the message opens like this.
+    // https://platform.claude.com/docs/en/api/errors
+    let message = if is_about_length && !words.starts_with(vendor::TOO_LONG) {
+        format!("{}: {words}", vendor::TOO_LONG)
+    } else {
+        words.clone()
+    };
+    let error = ErrorBody::new(status, ErrorKind::InvalidRequest, message);
+    Said {
+        status,
+        words,
+        is_about_length,
+        response: json_response(status, error.json(client)),
     }
-    let mut response = json_response(status, body);
-    for name in ["request-id", "x-request-id", "x-should-retry"] {
-        if let Some(value) = headers.get(name) {
-            response.headers_mut().insert(name, value.clone());
+}
+
+fn said_in_stream(client: Api, raw: &Bytes) -> Said {
+    let data = parse(raw).map_or_default(|frame| frame.data);
+    in_the_clients_form(client, 400, data.as_bytes())
+}
+
+fn said(ask: &Ask, translated: bool, status: u16, headers: &HeaderMap, body: Bytes) -> Said {
+    let mut said = in_the_clients_form(ask.api, status, &body);
+    if !translated {
+        said.response = json_response(status, body);
+        for name in ["request-id", "x-request-id", "x-should-retry"] {
+            if let Some(value) = headers.get(name) {
+                said.response.headers_mut().insert(name, value.clone());
+            }
         }
     }
-    response
+    said
+}
+
+// A proxy or a login page in between also answers with 200.
+fn is_an_answer(api: Api, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        object: Option<String>,
+    }
+    serde_json::from_slice::<Head>(body).is_ok_and(|head| match api {
+        Api::Messages => head.kind.as_deref() == Some("message"),
+        Api::Responses => head.object.as_deref() == Some("response"),
+    })
 }
 
 pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> Outcome {
@@ -326,18 +380,16 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
         sealed_from,
         silence,
         left,
+        is_new_here: _,
     } = sending;
     let kind = account.kind;
     let sent_at = crate::now();
-    let failed = |cut: Cut, model: String| match cut {
+    let failed = |cut: Cut, said: Option<Said>| match cut {
         Cut::Stopping => Outcome::Stopping,
         Cut::Vendor(verdict) => Outcome::Failed(Failed {
             verdict,
-            model,
             sent_at,
-            status: 0,
-            words: String::new(),
-            response: None,
+            said,
         }),
     };
     // An answer that is not streamed says nothing until it is whole.
@@ -349,8 +401,8 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
         .headers(outgoing.headers)
         .body(outgoing.body);
     let response = match timeout(silence, request.send()).await {
-        Err(_) => return failed(Trouble::Silent.into(), model),
-        Ok(Err(_)) => return failed(Trouble::Outage.into(), model),
+        Err(_) => return failed(Trouble::Silent.into(), None),
+        Ok(Err(_)) => return failed(Trouble::Outage.into(), None),
         Ok(Ok(response)) => response,
     };
     let status = response.status().as_u16();
@@ -365,32 +417,30 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
             .and_then(Result::ok)
             .unwrap_or_default();
         let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        return Outcome::Failed(Failed {
-            verdict: vendor::refusal(kind, status, &headers, &parsed, crate::now()),
-            model,
-            sent_at,
-            status,
-            words: words_of(&body),
-            response: Some(relayed_words(ask, translated, status, &headers, body)),
-        });
+        let verdict = vendor::refusal(kind, status, &headers, &parsed, crate::now());
+        let said = said(ask, translated, status, &headers, body);
+        return failed(Cut::Vendor(verdict), Some(said));
     }
 
     let is_stream = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/event-stream"));
+    if ask.stream && !is_stream {
+        return failed(Trouble::Outage.into(), None);
+    }
     let pending = Pending {
         book: Arc::clone(&relay.book),
         asker: ask.asker.clone(),
         account: Arc::clone(account),
-        model: model.clone(),
+        model,
         sent_at,
         left,
     };
     let belongs = || {
         relay.book.belongs(&ask.asked(), account.id, sealed_from);
     };
-    let mut answer = if is_stream && ask.stream {
+    let mut answer = if ask.stream {
         let mut reading = Reading {
             frames: Frames::new(response, silence, relay.stopping.clone()),
             kind,
@@ -399,7 +449,7 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
         };
         let (held, is_whole) = match reading.begin().await {
             Ok(begun) => begun,
-            Err(cut) => return failed(cut, model),
+            Err((cut, said)) => return failed(cut, said),
         };
         belongs();
         event_stream(Body::from_stream(reading.stream(held, is_whole, pending)))
@@ -407,20 +457,20 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
         let whole = match (is_stream, outgoing.back) {
             (true, Some(back)) => {
                 let frames = Frames::new(response, silence, relay.stopping.clone());
-                collected(frames, kind, back).await
+                collected(ask.api, frames, kind, back).await
             }
             (_, back) => match (timeout(silence, response.bytes()).await, back) {
                 (Ok(Ok(body)), Some(back)) => {
-                    translate::answer(&back, &body).map_err(|_| Trouble::Outage.into())
+                    translate::answer(&back, &body).map_err(|_| (Trouble::Outage.into(), None))
                 }
-                (Ok(Ok(body)), None) => Ok(body),
-                (Ok(Err(_)), _) => Err(Trouble::Outage.into()),
-                (Err(_), _) => Err(Trouble::Silent.into()),
+                (Ok(Ok(body)), None) if is_an_answer(ask.api, &body) => Ok(body),
+                (Ok(Ok(_) | Err(_)), _) => Err((Trouble::Outage.into(), None)),
+                (Err(_), _) => Err((Trouble::Silent.into(), None)),
             },
         };
         let body = match whole {
             Ok(body) => body,
-            Err(cut) => return failed(cut, model),
+            Err((cut, said)) => return failed(cut, said),
         };
         belongs();
         pending.whole();

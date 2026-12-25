@@ -30,6 +30,7 @@ use crate::words::{self, Facts};
 const LARGEST_QUESTION: usize = 64 << 20;
 // Docker kills ten seconds after it asked.
 const ANSWERS_MAY_FINISH: Duration = Duration::from_secs(8);
+const LAST_WORDS: Duration = Duration::from_millis(500);
 const RECENT: usize = 200;
 
 pub(crate) struct Door {
@@ -198,6 +199,7 @@ async fn serve(listen: &str) -> anyhow::Result<String> {
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
     let commands = terminal::listen(Arc::clone(&door), &home)?;
+    let mut over = Stopping(phase.subscribe());
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stopped = async move {
@@ -214,9 +216,12 @@ async fn serve(listen: &str) -> anyhow::Result<String> {
     crate::note(format_args!(
         "Listening on {listen}. For a link to the page, run: opengateway"
     ));
-    axum::serve(listener, router(door))
-        .with_graceful_shutdown(stopped)
-        .await?;
+    let serving = axum::serve(listener, router(door)).with_graceful_shutdown(stopped);
+    tokio::select! {
+        served = serving => served?,
+        // A client that never finishes its question would hold the server until it is killed.
+        () = over.is_over_for(LAST_WORDS) => {}
+    }
     commands.abort();
     relay.finish_renewals().await;
     book.close();
