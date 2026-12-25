@@ -389,7 +389,8 @@ pub(crate) fn refusal(
         // https://code.claude.com/docs/en/errors
         400 if message.contains("organization has been disabled") => Verdict::Out(Trouble::Refused),
         429 if code == "usage_not_included" => Verdict::Out(Trouble::Refused),
-        408 | 409 | 429 | 500.. => Verdict::Out(Trouble::Outage),
+        // Whoever sends the question somewhere else is not the vendor's API.
+        ..400 | 408 | 409 | 429 | 500.. => Verdict::Out(Trouble::Outage),
         _ => Verdict::Invalid,
     }
 }
