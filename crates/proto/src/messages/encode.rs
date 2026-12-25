@@ -151,10 +151,17 @@ pub(crate) fn request(
 }
 
 // The API refuses a request without `max_tokens`, which Codex does not send. Thinking counts toward
-// it, and Codex gives a turn up that reaches it, so it is the most a model allows.
+// it, and Codex gives a turn up that reaches it, so it is the most a model is known to allow.
 // https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+// https://opencode.ai/inference/go/v1/models
 fn most_tokens(model: &str) -> u32 {
-    if model.contains("-4-5") {
+    let model = model.to_ascii_lowercase();
+    let is_known = ["claude", "glm", "k3", "kimi", "minimax"]
+        .iter()
+        .any(|family| model.starts_with(family));
+    if !is_known {
+        32_000
+    } else if model.contains("-4-5") {
         64_000
     } else {
         128_000

@@ -422,7 +422,7 @@ fn only_the_chatgpt_backend_goes_without_a_limit_and_always_streams() {
 }
 
 #[test]
-fn a_messages_vendor_always_gets_the_highest_limit_of_the_model() {
+fn a_messages_vendor_always_gets_the_highest_limit_known_of_the_model() {
     let limit = |model: &str| {
         let to = To {
             vendor: Vendor::Messages,
@@ -435,6 +435,9 @@ fn a_messages_vendor_always_gets_the_highest_limit_of_the_model() {
     };
     assert_eq!(limit("claude-opus-5-6"), 128_000);
     assert_eq!(limit("claude-haiku-4-5-20251001"), 64_000);
+    assert_eq!(limit("MiniMax-M4"), 128_000);
+    assert_eq!(limit("k3.2-flash"), 128_000);
+    assert_eq!(limit("step-5"), 32_000);
 }
 
 #[test]
