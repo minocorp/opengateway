@@ -131,6 +131,20 @@ fn refuse(facts: &mut Facts, id: AccountId, at: i64, words: &str) {
     });
 }
 
+fn answered(at: i64, account: &str) -> Answer {
+    Answer {
+        at,
+        computer: "macbook".to_owned(),
+        program: "Codex".to_owned(),
+        conversation: None,
+        asked: "gpt-6.1-sol".to_owned(),
+        answered: None,
+        account: account.to_owned(),
+        ms: 1,
+        left: None,
+    }
+}
+
 fn moved(facts: &mut Facts, from: &str, why: Why, to: &str) {
     facts.happened.push(Happened {
         at: NOW - 4 * MINUTE,
@@ -209,17 +223,7 @@ fn nothing_is_said_to_have_moved_without_a_record() {
 fn nobody_asks() {
     let mut facts = facts();
     facts.view.working.clear();
-    facts.recent.push(Answer {
-        at: NOW - 54 * MINUTE,
-        computer: "macbook".to_owned(),
-        program: "Codex".to_owned(),
-        conversation: None,
-        asked: "gpt-6.1-sol".to_owned(),
-        answered: None,
-        account: "ChatGPT C".to_owned(),
-        ms: 1,
-        left: None,
-    });
+    facts.recent.push(answered(NOW - 54 * MINUTE, "ChatGPT C"));
     assert_says(
         &facts,
         "Ready.",
@@ -527,7 +531,10 @@ fn a_stop_without_a_time_says_who_was_refused() {
     assert_says(
         &facts,
         "Your agents have stopped.",
-        &["Claude A and ChatGPT C were refused."],
+        &[
+            "Claude A and ChatGPT C were refused. Anthropic key P has no money left. Add money to \
+             go on.",
+        ],
     );
     assert_eq!(
         headline(&facts).action,
@@ -848,4 +855,120 @@ fn a_browser_says_what_it_may_do_and_since_when() {
         "This browser, signed in Wednesday 01:34"
     );
     assert_eq!(doing(&facts, &browser(3), 2), "May change everything here");
+}
+
+#[test]
+fn nobody_has_answered_since_the_last_answer_at_the_earliest() {
+    let mut facts = facts();
+    for id in 1..=4 {
+        keep_out(&mut facts, id, Why::Outage, NOW - 90 * MINUTE, NOW + MINUTE);
+    }
+    facts.view.working = vec![agent("Claude Code", 1, Doing::Waiting)];
+    facts.recent.push(answered(NOW - 4 * MINUTE, "ChatGPT C"));
+    assert_eq!(
+        said(&headline(&facts)).1,
+        ["No account has answered since 01:30. They go on by themselves as soon as one does."]
+    );
+}
+
+#[test]
+fn a_silence_is_seen_although_it_is_recorded_for_one_model() {
+    let mut facts = facts();
+    keep_out(&mut facts, 1, Why::Silent, NOW - MINUTE, NOW + MINUTE);
+    facts.view.accounts[0].outs[0].model = Some("claude-opus-5-6".to_owned());
+    assert_eq!(accounts(&facts).plans[0].status, "No answer since 01:33");
+}
+
+#[test]
+fn a_paid_key_that_agents_have_gone_to_is_named_during_a_hiccup() {
+    let mut facts = facts();
+    for id in [1, 2] {
+        keep_out(&mut facts, id, Why::Outage, NOW - MINUTE, NOW + MINUTE);
+    }
+    use_up(&mut facts, 3, NOW + 149 * MINUTE);
+    facts.view.working.clear();
+    assert_eq!(said(&headline(&facts)).0, "Ready.");
+    facts.view.working = vec![agent("Claude Code", 4, Doing::Asking)];
+    assert_says(
+        &facts,
+        "Running on your paid Anthropic key P.",
+        &["No plan can answer. ChatGPT C is back at 04:03."],
+    );
+}
+
+#[test]
+fn a_sign_in_that_has_ended_has_no_date_to_come() {
+    let mut facts = facts();
+    let seen = &mut facts.view.accounts[1];
+    Arc::make_mut(&mut seen.account).sign_in.expires_at = Some(NOW - 24 * HOUR);
+    assert_eq!(
+        said(&headline(&facts)).0,
+        "Everything is running. One thing to do: sign\u{a0}in to Claude B again."
+    );
+}
+
+#[test]
+fn the_plan_that_stands_in_for_a_vendor_is_the_one_that_is_open() {
+    let mut facts = facts();
+    let words = "This client is no longer supported.";
+    refuse(&mut facts, 1, NOW - 4 * MINUTE, words);
+    refuse(&mut facts, 2, NOW - 3 * MINUTE, words);
+    use_up(&mut facts, 3, NOW + 149 * MINUTE);
+    facts.view.accounts.push(account(5, "K", Kind::OtherPlan));
+    assert_eq!(said(&headline(&facts)).0, "Running on another plan.");
+}
+
+#[test]
+fn each_program_waits_for_an_account_that_may_serve_it() {
+    let mut facts = facts();
+    use_up(&mut facts, 1, NOW + 2 * MINUTE);
+    use_up(&mut facts, 2, NOW + 2 * MINUTE);
+    use_up(&mut facts, 3, NOW + 4 * MINUTE);
+    keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
+    facts.view.working = vec![agent("Codex", 3, Doing::Waiting)];
+    assert_eq!(
+        said(&headline(&facts)).1,
+        ["ChatGPT C is back at 01:38. They go on by themselves."]
+    );
+    facts
+        .view
+        .working
+        .push(agent("Claude Code", 1, Doing::Waiting));
+    assert_eq!(
+        said(&headline(&facts)).1,
+        [
+            "Claude Code can go on at 01:36 with Claude A, Codex at 01:38 with ChatGPT C. They go \
+             on by themselves."
+        ]
+    );
+}
+
+#[test]
+fn programs_that_stopped_are_named_while_another_works() {
+    let mut facts = facts();
+    keep_out(&mut facts, 3, Why::SignIn, NOW - MINUTE, NOW);
+    keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
+    facts.view.working = vec![
+        agent("Claude Code", 2, Doing::Thinking),
+        agent("Codex", 3, Doing::Stopped),
+        agent("opencode", 3, Doing::Stopped),
+    ];
+    assert_says(
+        &facts,
+        "Codex and opencode have stopped.",
+        &["ChatGPT C was refused. Anthropic key P has no money left. Add money to go on."],
+    );
+}
+
+#[test]
+fn an_empty_key_is_named_when_there_is_nothing_else() {
+    let mut facts = facts();
+    facts.view.accounts.drain(..3);
+    keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
+    facts.view.working = vec![agent("Claude Code", 4, Doing::Stopped)];
+    assert_says(
+        &facts,
+        "Your agents have stopped.",
+        &["Anthropic key P has no money left. Add money to go on."],
+    );
 }

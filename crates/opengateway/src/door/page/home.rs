@@ -225,7 +225,7 @@ fn notice(facts: &Facts, shown: &Shown) -> Option<Html> {
         let id = shown.restored?;
         let seen = facts.view.accounts.iter().find(|s| s.account.id == id)?;
         let label = seen.account.label();
-        if seen.outs.is_empty() {
+        if seen.outs.is_empty() && !seen.account.paused {
             html("{} can answer again.", &[&label])
         } else if has_a_key(seen.account.kind) {
             html("{} has the new key now.", &[&label])

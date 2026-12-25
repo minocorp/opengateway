@@ -554,6 +554,8 @@ async fn accounts_are_added_renamed_paused_and_removed() {
         .await
         .goes_to("/admin#a2");
     lab.get("/admin").await.has("Paused").has("Resume");
+    let paused = lab.get("/admin?restored=2").await;
+    paused.has("ChatGPT B has the new sign-in now.");
     lab.post("/admin/account/2/resume", &[])
         .await
         .goes_to("/admin#a2");
@@ -742,6 +744,9 @@ async fn other_programs_get_a_key_and_a_phone_a_code() {
         .await
         .has("This browser")
         .has("You are using it now. To come back you need a new link from the server.");
+    lab.get("/admin/computers?make=1")
+        .await
+        .has("<button data-busy=\"Making it…\">Make the key</button>");
     let shown = lab.post("/admin/computers/phone", &[]).await;
     lab.get(&shown.to).await.has("<svg class=\"qr\"");
 }

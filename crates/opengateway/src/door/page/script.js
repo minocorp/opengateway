@@ -24,11 +24,20 @@ document.addEventListener('click', async event => {
 document.addEventListener('submit', event => {
   const button = event.target.querySelector('[data-busy]')
   if (!button) return
-  if (button.textContent === button.dataset.busy) return event.preventDefault()
+  if (button.dataset.words) return event.preventDefault()
+  button.dataset.words = button.textContent
   button.textContent = button.dataset.busy
 })
-// A page that the browser kept shows a button that was pressed and news that are old.
-addEventListener('pageshow', event => event.persisted && location.reload())
+// A page that the browser kept shows old news and a button that was pressed. Only a page that
+// renews itself is loaded again: another may be the answer to a form, which would be sent twice.
+addEventListener('pageshow', event => {
+  if (!event.persisted) return
+  if (main.hasAttribute('data-live')) return location.reload()
+  for (const button of main.querySelectorAll('[data-words]')) {
+    button.textContent = button.dataset.words
+    delete button.dataset.words
+  }
+})
 
 function vendor() {
   const select = document.getElementById('vendor')

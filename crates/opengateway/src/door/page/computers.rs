@@ -135,7 +135,7 @@ async fn body(
              <label for=\"name\">Name of the program</label><div class=\"row\">\
              <input id=\"name\" name=\"name\" maxlength=\"30\" required autofocus \
              autocapitalize=\"none\">\
-             <button>Make the key</button></div></form>",
+             <button data-busy=\"Making it…\">Make the key</button></div></form>",
         )
     });
     let key = made.map(|made| {
