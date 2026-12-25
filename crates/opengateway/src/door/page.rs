@@ -4,6 +4,7 @@ mod history;
 mod home;
 mod html;
 
+use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
 use axum::Router;
@@ -87,6 +88,20 @@ fn page(status: StatusCode, title: &str, renews: Renews, body: &Html) -> Respons
 
 fn back(to: &'static str, words: &'static str) -> Html {
     html("<a class=\"back\" href=\"{}\">← {}</a>", &[&to, &words])
+}
+
+// A value in the query of an address.
+fn in_query(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(char::from(byte));
+        } else {
+            // Writing into a String cannot fail.
+            write!(out, "%{byte:02X}").ok();
+        }
+    }
+    out
 }
 
 fn now_link() -> Html {

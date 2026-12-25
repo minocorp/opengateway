@@ -8,7 +8,7 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use serde::Deserialize;
 
 use super::html::{Html, fixed, html};
-use super::{Owner, Renews, command, heading, now_link, page as document};
+use super::{Owner, Renews, command, heading, in_query, now_link, page as document};
 use crate::book::{Computer, Role, View};
 use crate::door::session::{Opens, new_key};
 use crate::door::{Broken, Door, join_line};
@@ -194,10 +194,7 @@ pub(super) async fn shut(
     let gone = door.book().shut_out(shut.id)?;
     let to = gone.map_or_else(
         || "/admin/computers".to_owned(),
-        |computer| {
-            let name = computer.name.replace(' ', "+");
-            format!("/admin/computers?gone={name}")
-        },
+        |computer| format!("/admin/computers?gone={}", in_query(&computer.name)),
     );
     Ok(Redirect::to(&to).into_response())
 }

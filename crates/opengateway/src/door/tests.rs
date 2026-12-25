@@ -643,6 +643,20 @@ async fn other_programs_get_a_key_and_a_phone_a_code() {
 }
 
 #[tokio::test]
+async fn a_program_is_named_whole_when_it_is_shut_out() {
+    let mut lab = Lab::new("shut-named").await;
+    lab.sign_in().await;
+    lab.post("/admin/computers/key", &[("name", "R&D #2")])
+        .await
+        .has("has a key.");
+    let computers = lab.door.book().view().computers;
+    let program = computers.iter().find(|c| c.role == Role::Program).unwrap();
+    let id = program.id.to_string();
+    let said = lab.post("/admin/computers/shut", &[("id", &id)]).await;
+    lab.get(&said.to).await.has("R&amp;D #2 is shut out.");
+}
+
+#[tokio::test]
 async fn the_commands_ask_the_running_server() {
     let lab = Lab::new("terminal").await;
     let data = lab.folder.join("data");

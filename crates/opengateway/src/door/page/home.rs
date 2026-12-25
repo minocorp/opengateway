@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::add::{UP, choice_list, name_problem};
 use super::html::{Html, fixed, html};
-use super::{Owner, Renews, command, missing, page as document};
+use super::{Owner, Renews, command, in_query, missing, page as document};
 use crate::door::session::Opens;
 use crate::door::{Broken, Door, join_line};
 use crate::words::Facts;
@@ -330,8 +330,7 @@ pub(super) async fn change(
         }
         "remove" => {
             book.remove_account(id)?;
-            let label = account.label().replace(' ', "+");
-            format!("/admin?removed={label}")
+            format!("/admin?removed={}", in_query(&account.label()))
         }
         "rename" => {
             let name = change.name.trim();
