@@ -113,7 +113,7 @@ pub(crate) fn nothing_left(
 
 pub(crate) fn unknown_key(address: &str) -> ErrorBody {
     let message = format!(
-        "OpenGateway does not know this computer. Open {address}/admin/computers and paste the line shown there here."
+        "OpenGateway does not know this computer. Open {address}/admin/computers and paste its line into a terminal on this computer."
     );
     ErrorBody::new(401, ErrorKind::Authentication, message)
 }
