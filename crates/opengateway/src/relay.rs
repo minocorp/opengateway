@@ -12,7 +12,7 @@ use futures_util::StreamExt as _;
 use proto::error::{ErrorBody, ErrorKind};
 use proto::{Api, sealed};
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::book::{
     Account, Asked, Book, Computer, Doing, Event, Failure, Left, Reason, Role, SignIn,
@@ -24,9 +24,9 @@ use crate::vendor::{self, Vendors, Verdict};
 use crate::words::{self, CLAUDE_CODE, CODEX};
 use attempt::{Outcome, Said, Sending, attempt};
 
-const PATIENCE: i64 = 240_000;
+const PATIENCE: Duration = Duration::from_secs(240);
 // Without a stream there can be no sign of life, and proxies cut a silent connection after 100 s.
-const PATIENCE_WITHOUT_STREAM: i64 = 90_000;
+const PATIENCE_WITHOUT_STREAM: Duration = Duration::from_secs(90);
 const SAVED_AGAIN_EVERY: Duration = Duration::from_secs(5);
 const SILENT_AT_MOST: Duration = Duration::from_secs(50);
 // The second silent account in a row is more likely a hard question than a second hanging account.
@@ -80,7 +80,7 @@ struct Asker {
     // The session, one for an agent and everything it starts.
     agent: Option<String>,
     model: String,
-    asked_at: i64,
+    asked: Instant,
 }
 
 pub(crate) struct Arrived {
@@ -120,6 +120,10 @@ impl Ask {
     fn fail(&self, error: &ErrorBody) -> Response<Body> {
         refusal(self.api, error)
     }
+}
+
+fn millis(time: Duration) -> i64 {
+    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn json_response(status: u16, body: Bytes) -> Response<Body> {
@@ -213,7 +217,7 @@ fn read(arrived: Arrived) -> Result<Ask, ErrorBody> {
             computer: computer.name,
             agent,
             model: peeked.model,
-            asked_at: crate::now(),
+            asked: Instant::now(),
         },
         claude_code: computer.role == Role::Computer && claude_code_session.is_some(),
         tokens: tokens(&body),
@@ -296,7 +300,7 @@ impl Relay {
         if let Choice::Send {
             account,
             knock: false,
-        } = self.choose(&ask, &[], 0, false)
+        } = self.choose(&ask, &[], Duration::ZERO, false)
             && let Some(account) = self.book.account(account)
             && self.is_native(&ask, &account)
         {
@@ -324,7 +328,7 @@ impl Relay {
         &self,
         ask: &Ask,
         cannot_read: &[AccountId],
-        patience: i64,
+        patience: Duration,
         may_knock: bool,
     ) -> Choice {
         let conversation = ask
@@ -336,11 +340,13 @@ impl Relay {
             .as_ref()
             .map(|c| c.account)
             .or_else(|| of_the_agent().map(|c| c.account));
+        // The clock of the server may be set while a question waits.
+        let patience = patience.saturating_sub(ask.asker.asked.elapsed());
         let question = Question {
             model: &ask.asker.model,
             claude_code: ask.claude_code,
             tokens: ask.tokens,
-            patience_until: ask.asker.asked_at + patience,
+            patience_until: crate::now() + millis(patience),
             cannot_read,
             last,
             called_invalid_by: conversation.filter(|c| c.called_invalid).map(|c| c.account),
