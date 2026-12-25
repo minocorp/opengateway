@@ -631,6 +631,28 @@ impl Book {
         Ok(computer)
     }
 
+    // The same computer with a new key, so that it does not stand there twice.
+    pub(crate) fn join_again(
+        &self,
+        known: &Computer,
+        key: &str,
+        zone: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let key_hash = hashed(key);
+        accounts::replace_key(&locked(&self.db), known.id, key_hash, zone)?;
+        for computer in &mut locked(&self.state).computers {
+            if computer.id == known.id {
+                computer.key_hash = key_hash;
+                computer.zone = zone.map(str::to_owned);
+            }
+        }
+        self.settle()?;
+        self.happened(Event::Joined {
+            computer: known.name.clone(),
+        });
+        Ok(())
+    }
+
     pub(crate) fn is_in_zone(&self, id: i64, zone: &str) -> anyhow::Result<()> {
         let is_new = |c: &Computer| c.id == id && c.zone.as_deref() != Some(zone);
         if locked(&self.state).computers.iter().any(is_new) {

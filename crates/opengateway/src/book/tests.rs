@@ -108,6 +108,8 @@ fn a_damaged_or_deleted_history_stops_nothing() {
     let book = Book::open(&folder.0).unwrap();
     assert!(folder.0.join("history.db.damaged").exists());
     fs::remove_file(&path).unwrap();
+    let empty = book.history.read().unwrap().day(0, i64::MAX).unwrap();
+    assert_eq!(empty.questions, 0);
     book.answered(&call(1, 0), answer("Claude A", "one", None));
     book.close();
     let day = book.history.read().unwrap().day(0, i64::MAX).unwrap();

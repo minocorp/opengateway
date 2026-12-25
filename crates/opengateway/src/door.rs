@@ -14,7 +14,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, RawQuery, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, RawQuery, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,7 +24,7 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-use crate::book::{Book, PaidUse, Role};
+use crate::book::{Book, Computer, PaidUse, Role};
 use crate::relay::{Arrived, Phase, Relay, Stopping, refusal};
 use crate::vendor::Vendors;
 use crate::words::time::Clock;
@@ -75,15 +76,20 @@ impl Door {
             .or_else(listen)
     }
 
-    // For a page, whose own address is the best there is.
+    // For whoever is here: the address that led them here is the best there is, unless it only means
+    // something on their own machine.
     fn address_for(&self, headers: &HeaderMap) -> String {
-        self.public
+        let reached = session::reached_at(headers);
+        reached
             .clone()
-            .or_else(|| session::reached_at(headers))
+            .filter(|address| !session::is_loopback(address))
+            .or_else(|| self.public.clone())
+            .or(reached)
             .unwrap_or_default()
     }
 
-    // Only after a cookie or a key: a link with a stranger's address would hand the page over.
+    // Only the owner's cookie or a code counts. Whoever has a key could otherwise send the owner's
+    // next link to a server of their own.
     fn is_reached(&self, headers: &HeaderMap) -> anyhow::Result<()> {
         match session::reached_at(headers) {
             Some(address) if !session::is_loopback(&address) => self.book().is_reached_at(&address),
@@ -245,34 +251,57 @@ async fn serve(listen: &str) -> anyhow::Result<String> {
     Ok(String::new())
 }
 
-fn key(headers: &HeaderMap) -> Option<&str> {
-    let text = |name| headers.get(name).and_then(|v| v.to_str().ok());
-    text("x-api-key").or_else(|| text("authorization")?.strip_prefix("Bearer "))
+// Who asks. It is known before the question itself is read, so that a stranger cannot fill the
+// memory.
+struct Asker {
+    api: Api,
+    computer: Computer,
+}
+
+fn api_of(uri: &Uri) -> Api {
+    if uri.path().starts_with("/v1/messages") {
+        Api::Messages
+    } else {
+        Api::Responses
+    }
+}
+
+impl FromRequestParts<Arc<Door>> for Asker {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        door: &Arc<Door>,
+    ) -> impl Future<Output = Result<Self, Response>> + Send {
+        let api = api_of(&parts.uri);
+        let text = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
+        let bearer = text("authorization").and_then(|value| value.strip_prefix("Bearer "));
+        // An agent may also send a key of its own that its shell has.
+        let computer = [bearer, text("x-api-key")]
+            .into_iter()
+            .flatten()
+            .filter_map(|key| door.book().whose_key(key))
+            // What a browser was given only opens the page.
+            .find(|computer| computer.role != Role::Page);
+        let asker = computer
+            .map(|computer| Self { api, computer })
+            .ok_or_else(|| {
+                let address = door.address_for(&parts.headers);
+                refusal(api, &words::unknown_key(&address)).into_response()
+            });
+        std::future::ready(asker)
+    }
 }
 
 async fn ask(
     State(door): State<Arc<Door>>,
+    Asker { api, computer }: Asker,
     uri: Uri,
     RawQuery(query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let api = if uri.path().starts_with("/v1/messages") {
-        Api::Messages
-    } else {
-        Api::Responses
-    };
     let address = door.address_for(&headers);
-    // What a browser was given only opens the page.
-    let computer = key(&headers)
-        .and_then(|key| door.book().whose_key(key))
-        .filter(|computer| computer.role != Role::Page);
-    let Some(computer) = computer else {
-        return refusal(api, &words::unknown_key(&address)).into_response();
-    };
-    if let Err(error) = door.is_reached(&headers) {
-        crate::note(format_args!("cannot keep the address: {error:#}"));
-    }
     let arrived = Arrived {
         api,
         computer,

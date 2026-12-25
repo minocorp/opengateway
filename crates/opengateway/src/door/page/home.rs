@@ -225,8 +225,12 @@ fn notice(facts: &Facts, shown: &Shown) -> Option<Html> {
     let said = if let Some(removed) = &shown.removed {
         html("{} is removed.", &[removed])
     } else {
-        let label = facts.view.label(shown.restored?)?;
-        html("{} can answer again.", &[&label])
+        let id = shown.restored?;
+        let seen = facts.view.accounts.iter().find(|s| s.account.id == id)?;
+        if !seen.outs.is_empty() {
+            return None;
+        }
+        html("{} can answer again.", &[&seen.account.label()])
     };
     Some(html("<p class=\"done\" role=\"status\">{}</p>", &[&said]))
 }
