@@ -5,6 +5,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use proto::Api;
+use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -181,6 +183,23 @@ pub(crate) fn command(words: &[String]) -> anyhow::Result<String> {
     }
 }
 
+// After a start of the machine the address, of Tailscale for example, may come later than this.
+async fn listen_on(address: &str) -> anyhow::Result<TcpListener> {
+    let mut is_told = false;
+    loop {
+        match TcpListener::bind(address).await {
+            Err(error) if error.kind() == ErrorKind::AddrNotAvailable => {
+                if !is_told {
+                    crate::note(format_args!("Waiting for this machine to have {address}"));
+                }
+                is_told = true;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            bound => return bound.with_context(|| format!("cannot listen on {address}")),
+        }
+    }
+}
+
 #[tokio::main]
 async fn serve(listen: &str) -> anyhow::Result<String> {
     let home = home()?;
@@ -195,9 +214,7 @@ async fn serve(listen: &str) -> anyhow::Result<String> {
         .ok()
         .filter(|address| !address.is_empty());
     let door = Arc::new(Door::new(Arc::clone(&relay), public, listen));
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("cannot listen on {listen}"))?;
+    let listener = listen_on(listen).await?;
     let commands = terminal::listen(Arc::clone(&door), &home)?;
     let mut over = Stopping(phase.subscribe());
     let mut terminate = signal(SignalKind::terminate())?;

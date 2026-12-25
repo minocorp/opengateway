@@ -14,6 +14,8 @@ use sign_in::Problem;
 const USER_AGENT: &str = concat!("opengateway/", env!("CARGO_PKG_VERSION"));
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
+// Known when this was written, and only used where Anthropic does not say.
+const NEWEST_OPUS: &str = "claude-opus-5-6";
 const FIVE_HOURS: u32 = 300;
 const A_WEEK: u32 = 10_080;
 
@@ -123,7 +125,13 @@ impl Vendors {
         if let Some(other) = &account.other {
             return Ok(vec![other.steps_in_with.clone()]);
         }
-        let mut listed = self.models(account).await?;
+        let mut listed = match self.models(account).await {
+            // The list may be closed to a plan.
+            Err(Problem::Unreachable) if account.kind == Kind::ClaudePlan => {
+                vec![NEWEST_OPUS.to_owned()]
+            }
+            listed => listed?,
+        };
         listed.sort_by_key(|model| !model.contains("opus"));
         Ok(listed)
     }

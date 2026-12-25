@@ -10,13 +10,17 @@ main() {
   docker pull "$image" || docker image inspect "$image" >/dev/null 2>&1 || stop "Cannot get $image."
 
   address=$(own_address)
-  if [ -n "$address" ]; then
-    publish=$address:8787:8787
-    tell="OPENGATEWAY_ADDRESS=http://$address:8787"
-  else
-    publish=127.0.0.1:8787:8787
-    tell=OPENGATEWAY_ADDRESS=
-  fi
+  listen=${address:-127.0.0.1}
+  # Docker does not start a container again whose address came later than itself, as that of
+  # Tailscale may after a start of the machine. OpenGateway waits for its address.
+  case $(docker info --format '{{.OperatingSystem}} {{.SecurityOptions}}') in
+    *Desktop* | *rootless*)
+      # Docker has a network of its own here. Without a public address nobody outside gets in.
+      [ -n "$(public_address)" ] && publish=$listen:8787:8787 || publish=8787:8787
+      network="-p $publish" command=
+      ;;
+    *) network="--network host" command="serve --listen $listen:8787" ;;
+  esac
 
   # The old one is kept until the new one runs.
   old=
@@ -27,8 +31,9 @@ main() {
     docker rename opengateway "$old"
   fi
   # shellcheck disable=SC2086 # several arguments are meant to be several words
-  if ! docker run -d --name opengateway --restart unless-stopped -v opengateway:/data \
-    -p "$publish" -e "$tell" ${OPENGATEWAY_DOCKER_ARGS:-} "$image" >/dev/null; then
+  if ! docker run -d --name opengateway --restart unless-stopped -v opengateway:/data $network \
+    -e "OPENGATEWAY_ADDRESS=${address:+http://$address:8787}" ${OPENGATEWAY_DOCKER_ARGS:-} \
+    "$image" $command >/dev/null; then
     if [ -n "$old" ]; then
       docker rm -f opengateway >/dev/null 2>&1 || true
       docker rename "$old" opengateway
@@ -85,13 +90,22 @@ own_address() {
       through=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')
       found=$(ipconfig getifaddr "$through" 2>/dev/null) || true
       ;;
-    *)
-      found=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
-      ;;
+    *) found=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p') ;;
   esac
-  case $found in
-    10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) echo "$found" ;;
+  ! is_public "$found" || return 0
+  echo "$found"
+}
+
+is_public() {
+  case $1 in
+    "" | 0.* | 10.* | 127.* | 169.254.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) false ;;
+    100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) false ;;
   esac
+}
+
+public_address() {
+  { ip -4 -o addr 2>/dev/null || ifconfig; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p' |
+    while read -r found; do ! is_public "$found" || echo "$found"; done
 }
 
 main

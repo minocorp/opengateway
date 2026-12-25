@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
@@ -58,6 +58,17 @@ fn unfit(status: StatusCode, body: &Value) -> Unfit {
             .take(300)
             .collect(),
     }
+}
+
+// The token of `claude setup-token` is made for questions only, so the list may be closed to it, and
+// a question may be asked by Claude Code alone. What says nothing against the token is taken as good.
+// https://code.claude.com/docs/en/authentication
+fn is_only_closed(status: StatusCode, body: &Value) -> bool {
+    let words = field(body, "/error/message");
+    let is_about_the_list = ["scope", "support", "allow"]
+        .iter()
+        .any(|word| words.contains(word));
+    status.is_client_error() && (status != StatusCode::UNAUTHORIZED || is_about_the_list)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -303,28 +314,21 @@ pub(crate) fn pasted(kind: Kind, text: &str, now: i64) -> Option<SignIn> {
 }
 
 impl Vendors {
-    async fn list(&self, account: &Account) -> Result<(HeaderMap, Value), Unfit> {
+    async fn ask_for_the_list(&self, account: &Account) -> reqwest::Result<reqwest::Response> {
         let mut headers = own_headers(account, None);
         headers.remove(header::CONTENT_TYPE);
-        let response = self
-            .http
+        self.http
             .get(self.models_url(account))
             .headers(headers)
             .timeout(Duration::from_secs(10))
             .send()
-            .await?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.json().await.unwrap_or(Value::Null);
-            return Err(unfit(status, &body));
-        }
-        let headers = response.headers().clone();
-        Ok((headers, response.json().await?))
+            .await
     }
 
     // The best first.
     pub(crate) async fn models(&self, account: &Account) -> Result<Vec<String>, Problem> {
-        let (_, body) = self.list(account).await.map_err(|unfit| unfit.problem)?;
+        let response = self.ask_for_the_list(account).await?;
+        let body: Value = response.error_for_status()?.json().await?;
         let mut listed: Vec<&Value> = body
             .get("models")
             .or_else(|| body.get("data"))
@@ -364,11 +368,21 @@ impl Vendors {
 
     // Asked once, when the owner adds it. Who the vendor says it is, if it says so.
     pub(crate) async fn check(&self, account: &Account) -> Result<Option<String>, Unfit> {
-        let (headers, _) = self.list(account).await?;
-        Ok(headers
+        let response = self.ask_for_the_list(account).await?;
+        let identity = response
+            .headers()
             .get("anthropic-organization-id")
             .and_then(|id| id.to_str().ok())
-            .map(str::to_owned))
+            .map(str::to_owned);
+        let status = response.status();
+        if status.is_success() {
+            return Ok(identity);
+        }
+        let body = response.json().await.unwrap_or(Value::Null);
+        if account.kind == Kind::ClaudePlan && is_only_closed(status, &body) {
+            return Ok(identity);
+        }
+        Err(unfit(status, &body))
     }
 
     // Another vendor's list does not prove a key, so one question of one word does. A plan that is
@@ -418,6 +432,22 @@ mod tests {
         assert_eq!(sign_in.token.expose(), "sk-ant-oat01-abc_DEF-123AA");
         assert!(pasted(Kind::ClaudePlan, "hello", 0).is_none());
         assert!(pasted(Kind::AnthropicKey, " \n", 0).is_none());
+    }
+
+    #[test]
+    fn a_list_closed_to_a_claude_token_says_nothing_against_it() {
+        let says = |status: u16, message: &str| {
+            let body = json!({ "error": { "message": message } });
+            is_only_closed(StatusCode::from_u16(status).unwrap(), &body)
+        };
+        assert!(says(403, "OAuth token does not meet scope requirement"));
+        assert!(says(
+            401,
+            "OAuth authentication is currently not supported."
+        ));
+        assert!(!says(401, "OAuth token has been revoked."));
+        assert!(!says(401, "Invalid bearer token"));
+        assert!(!says(503, "Overloaded"));
     }
 
     #[test]

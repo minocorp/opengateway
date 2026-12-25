@@ -541,10 +541,13 @@ impl Relay {
                         {
                             return *said.response;
                         }
-                        self.book.stopped(&ask.asked(), back);
+                        let view = self.book.view();
                         let zone = ask.zone.as_deref();
-                        let error =
-                            words::nothing_left(&self.book.view(), back, zone, &ask.address);
+                        let error = words::nothing_left(&view, back, zone, &ask.address);
+                        // An agent that is told of an outage tries again by itself.
+                        if !view.accounts.is_empty() && error.kind != ErrorKind::Overloaded {
+                            self.book.stopped(&ask.asked(), back);
+                        }
                         return ask.fail(&error);
                     }
                 }
