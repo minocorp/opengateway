@@ -234,11 +234,9 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
 
 // Accounts added one after the other are one piece of news, and so is an agent that repeats itself.
 fn is_more_of(newer: &Happened, older: &Happened) -> bool {
-    match (&newer.event, &older.event) {
-        (Event::AccountAdded { .. }, Event::AccountAdded { .. }) => true,
-        (Event::Failed(newer), Event::Failed(older)) => newer == older,
-        _ => false,
-    }
+    let is_added = |of: &Happened| matches!(of.event, Event::AccountAdded { .. });
+    (is_added(newer) && is_added(older))
+        || (matches!(newer.event, Event::Failed(_)) && newer.event == older.event)
 }
 
 fn together(facts: &Facts, group: &[Happened]) -> Option<Entry> {
@@ -246,9 +244,12 @@ fn together(facts: &Facts, group: &[Happened]) -> Option<Entry> {
     let mut entry = entry(facts, newest);
     let mut added: Vec<&str> = group
         .iter()
-        .filter_map(|happened| match &happened.event {
-            Event::AccountAdded { account } => Some(account.as_str()),
-            _ => None,
+        .filter_map(|happened| {
+            if let Event::AccountAdded { account } = &happened.event {
+                Some(account.as_str())
+            } else {
+                None
+            }
         })
         .collect();
     added.reverse();
@@ -336,29 +337,6 @@ pub(crate) fn answer_text(facts: &Facts, answer: &Answer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn added(account: &str) -> Happened {
-        Happened {
-            at: 0,
-            event: Event::AccountAdded {
-                account: account.to_owned(),
-            },
-            agents: Vec::new(),
-            went_on_at: None,
-        }
-    }
-
-    #[test]
-    fn accounts_added_in_a_row_are_one_line() {
-        let happened = [added("Claude B"), added("Claude A")];
-        assert!(is_more_of(&happened[0], &happened[1]));
-        let facts = Facts {
-            happened: happened.to_vec(),
-            ..Facts::default()
-        };
-        let told: Vec<String> = entries(&facts).map(|e| e.text.to_string()).collect();
-        assert_eq!(told, ["Claude A and Claude B were added."]);
-    }
 
     #[test]
     fn short_words_match_whole_words_only() {

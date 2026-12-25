@@ -4,6 +4,7 @@ use super::*;
 use crate::book::{
     Account, Answer, Computer, Day, PaidUse, Role, Secret, Share, Shares, SignIn, View,
 };
+use crate::words::history::entries;
 use crate::words::rows::accounts;
 
 // Friday, 25 December 2026, 01:34 in Seoul.
@@ -471,4 +472,20 @@ fn a_paid_key_says_for_whom_it_was_used_today() {
         "12 requests today, for opencode asking for Claude"
     );
     assert_eq!(row.about, ["Last used today at 00:41."]);
+}
+
+#[test]
+fn accounts_added_in_a_row_are_one_line() {
+    let added = |account: &str| Happened {
+        at: NOW,
+        event: Event::AccountAdded {
+            account: account.to_owned(),
+        },
+        agents: Vec::new(),
+        went_on_at: None,
+    };
+    let mut facts = facts();
+    facts.happened = vec![added("Claude B"), added("Claude A")];
+    let told: Vec<String> = entries(&facts).map(|e| e.text.to_string()).collect();
+    assert_eq!(told, ["Claude A and Claude B were added."]);
 }
