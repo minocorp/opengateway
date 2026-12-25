@@ -54,6 +54,9 @@ pub fn len(api: Api, body: &[u8]) -> usize {
 // Leaves out the reasoning written before item `from`; every other byte stays as it was. A
 // compaction item stays: it is all that is left of the conversation it stands for.
 pub fn without(api: Api, body: &[u8], from: usize) -> Option<Vec<u8>> {
+    if from == 0 {
+        return None;
+    }
     let history = history(api, body)?;
     let rewritten = rewrite(history, |at, item| match api {
         _ if at >= from => Kept::Same,
