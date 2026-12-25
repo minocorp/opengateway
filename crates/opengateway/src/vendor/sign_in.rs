@@ -315,6 +315,9 @@ impl Vendors {
     // The best first.
     pub(crate) async fn models(&self, account: &Account) -> Result<Vec<String>, Problem> {
         let response = self.ask_for_the_list(account).await?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err(Problem::Refused);
+        }
         let body: Value = response.error_for_status()?.json().await?;
         let mut listed: Vec<&Value> = body
             .get("models")

@@ -309,10 +309,9 @@ pub(crate) fn record(
         .iter()
         .filter(|out| out.covers(call.account, call.model))
         .any(|out| {
-            call.sent_at < out.since
-                || (out.why == Why::Limit
-                    && out.holds(now)
-                    && matches!(why, Why::Outage | Why::Silent))
+            out.holds(now)
+                && (call.sent_at < out.since
+                    || (out.why == Why::Limit && matches!(why, Why::Outage | Why::Silent)))
         });
     if is_known {
         return None;
@@ -366,6 +365,17 @@ pub(crate) fn knocked(outs: &mut [Out], account: AccountId, now: i64) {
         out.knocked_at = now;
         out.knocks = out.knocks.saturating_add(1);
     }
+}
+
+// The first words of an answer already prove that a limit is over.
+pub(crate) fn is_back(outs: &mut Vec<Out>, call: &Call<'_>) -> bool {
+    let known = outs.len();
+    outs.retain(|out| {
+        !(out.why == Why::Limit
+            && out.covers(call.account, call.model)
+            && out.since <= call.sent_at)
+    });
+    outs.len() < known
 }
 
 pub(crate) fn answered(outs: &mut Vec<Out>, call: &Call<'_>) -> Vec<Out> {

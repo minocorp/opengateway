@@ -315,6 +315,7 @@ mod tests {
         assert!(new.contains("[model_providers.other]\nname = \"Other\""));
         assert!(new.contains("[model_providers.opengateway]\nname = \"OpenGateway\""));
         assert!(new.contains("base_url = \"http://gate:8787/v1\""));
+        assert!(new.contains("wire_api = \"responses\""));
         assert!(new.contains("experimental_bearer_token = \"og_k\""));
         assert!(!new.contains("model_provider = \"openai\""));
     }

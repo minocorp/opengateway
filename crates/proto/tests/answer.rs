@@ -143,6 +143,8 @@ fn a_claude_answer_reaches_codex_with_its_tools_named_back() {
     assert_eq!(output[1]["input"], "*** Begin");
     assert_eq!(output[2]["namespace"], "mcp__lab");
     assert_eq!(output[2]["name"], "add");
+    assert_eq!(output[1].get("encrypted_function_args"), None);
+    assert_eq!(output[2]["encrypted_function_args"], json!([]));
     assert_eq!(answer["usage"]["input_tokens"], 8);
 }
 
@@ -298,6 +300,158 @@ fn errors_take_the_clients_form() {
         ]
         .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
         .join("\n")
+    );
+}
+
+#[test]
+fn a_question_that_is_too_long_can_be_shortened_by_each_client() {
+    let error = ErrorBody::new(400, ErrorKind::TooLong, "prompt is too long");
+    let whole = |api| serde_json::from_slice::<Value>(&error.json(api)).unwrap();
+    assert_eq!(
+        whole(Api::Messages)["error"],
+        json!({ "type": "invalid_request_error", "message": "prompt is too long" })
+    );
+    assert_eq!(
+        whole(Api::Responses)["error"]["code"],
+        "context_length_exceeded"
+    );
+    let stream = String::from_utf8(error.sse(Api::Responses).to_vec()).unwrap();
+    assert_eq!(
+        events(&stream)[0]["response"]["error"]["code"],
+        "context_length_exceeded"
+    );
+}
+
+#[test]
+fn a_refusal_of_claude_reaches_codex_with_its_explanation() {
+    let answer = |explanation: Value| {
+        json!({ "id": "msg_1", "model": "claude-opus-5-6", "content": [], "stop_reason": "refusal",
+            "stop_details": { "type": "refusal", "category": "cyber", "explanation": explanation } })
+    };
+    let declined = whole(
+        Api::Responses,
+        Vendor::Messages,
+        &answer(json!("could enable harm")),
+    );
+    assert_eq!(declined["status"], "completed");
+    assert_eq!(
+        declined["output"][0]["content"][0]["text"],
+        "could enable harm"
+    );
+    let unexplained = whole(Api::Responses, Vendor::Messages, &answer(Value::Null));
+    assert_eq!(
+        unexplained["output"][0]["content"][0]["text"],
+        "The model declined to answer."
+    );
+
+    let upstream = frames(&[
+        json!({ "type": "message_start", "message": { "id": "msg_1", "model": "claude-opus-5-6" } }),
+        json!({ "type": "message_delta", "delta": answer(json!("could enable harm")) }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let codex = events(&streamed(Api::Responses, Vendor::Messages, &upstream));
+    assert_eq!(
+        codex.last().unwrap()["response"]["output"],
+        declined["output"]
+    );
+    let claude = events(&streamed(Api::Messages, Vendor::OtherMessages, &upstream));
+    let ending = &claude[claude.len() - 2]["delta"];
+    assert_eq!(ending["stop_details"]["explanation"], "could enable harm");
+}
+
+#[test]
+fn a_search_of_gpt_reaches_claude_code_as_one_of_anthropic() {
+    let searched = json!({ "type": "web_search_call", "id": "ws_1", "status": "completed",
+        "action": { "type": "search", "queries": ["rust", "rust news"] } });
+    let opened = json!({ "type": "web_search_call", "id": "ws_2", "status": "completed",
+        "action": { "type": "open_page", "url": "https://rust-lang.org" } });
+    let citation = json!({ "type": "url_citation", "start_index": 0, "end_index": 4,
+        "url": "https://rust-lang.org", "title": "Rust" });
+    let message = json!({ "type": "message", "content": [
+        { "type": "output_text", "text": "Rust is out.", "annotations": [citation, citation] },
+    ] });
+    let output = json!([searched, opened, message]);
+    let whole = whole(
+        Api::Messages,
+        Vendor::ChatGpt,
+        &json!({ "id": "resp_1", "model": "gpt-6.1-sol", "status": "completed", "output": output }),
+    );
+    let content = &whole["content"];
+    assert_eq!(content[0]["text"], "Rust is out.");
+    assert_eq!(content[1]["type"], "server_tool_use");
+    assert_eq!(content[1]["input"], json!({ "query": "rust, rust news" }));
+    assert_eq!(content[2]["tool_use_id"], content[1]["id"]);
+    assert_eq!(content[2]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(content[2]["content"][0]["title"], "Rust");
+    assert_eq!(content[2]["content"][0]["url"], "https://rust-lang.org");
+    assert_eq!(whole["usage"]["server_tool_use"]["web_search_requests"], 1);
+
+    let mut upstream = vec![
+        json!({ "type": "response.created", "response": { "id": "resp_1", "model": "gpt-6.1-sol" } }),
+    ];
+    for (index, item) in output.as_array().unwrap().iter().enumerate() {
+        upstream.push(
+            json!({ "type": "response.output_item.done", "output_index": index, "item": item }),
+        );
+    }
+    upstream.push(json!({ "type": "response.completed", "response": {} }));
+    let upstream = frames(&upstream);
+    assert_eq!(
+        collected(Api::Messages, Vendor::ChatGpt, &upstream).unwrap(),
+        whole
+    );
+    let stream = events(&streamed(Api::Messages, Vendor::ChatGpt, &upstream));
+    let blocks: Vec<&Value> = stream
+        .iter()
+        .filter(|event| event["type"] == "content_block_start")
+        .map(|event| &event["content_block"])
+        .collect();
+    assert_eq!(blocks[1]["id"], content[1]["id"]);
+    assert_eq!(*blocks[2], content[2]);
+    let delta = stream
+        .iter()
+        .find(|event| event["delta"]["type"] == "input_json_delta")
+        .unwrap();
+    assert_eq!(
+        delta["delta"]["partial_json"],
+        r#"{"query":"rust, rust news"}"#
+    );
+    let usage = &stream[stream.len() - 2]["usage"];
+    assert_eq!(usage["server_tool_use"]["web_search_requests"], 1);
+}
+
+#[test]
+fn a_search_for_tools_comes_back_to_codex_as_one() {
+    let body = json!({ "model": "m", "input": "hi", "tools": [
+        { "type": "tool_search", "execution": "client", "parameters": { "type": "object" } },
+    ] });
+    let to = To {
+        vendor: Vendor::Messages,
+        model: "stand-in",
+        conversation: None,
+    };
+    let back = translate::request(Api::Responses, &to, body.to_string().as_bytes())
+        .unwrap()
+        .back;
+    let mut stream = Stream::new(back);
+    let mut out: Vec<Bytes> = Vec::new();
+    let call = json!({ "type": "tool_use", "id": "t", "name": "tool_search", "input": {} });
+    let input = json!({ "type": "input_json_delta", "partial_json": r#"{"query":"add"}"# });
+    for frame in frames(&[
+        json!({ "type": "message_start", "message": { "id": "msg_1", "model": "claude-opus-5-6" } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": call }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": input }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }),
+    ]) {
+        out.extend(stream.push(&frame).unwrap());
+    }
+    out.extend(stream.finish());
+    let codex = events(&String::from_utf8(out.concat()).unwrap());
+    assert_eq!(
+        codex.last().unwrap()["response"]["output"][0],
+        json!({ "type": "tool_search_call", "id": "tsc_msg_1_0", "call_id": "t",
+            "status": "completed", "execution": "client", "arguments": { "query": "add" } })
     );
 }
 

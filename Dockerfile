@@ -32,7 +32,8 @@ COPY --from=build /opengateway /opengateway
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /opengateway /usr/local/bin/opengateway
 COPY --from=build --chown=nonroot:nonroot /data /data
-ENV OPENGATEWAY_HOME=/data
+# SQLite needs a folder it may write to when it makes the history smaller.
+ENV OPENGATEWAY_HOME=/data SQLITE_TMPDIR=/data
 VOLUME /data
 EXPOSE 8787
 ENTRYPOINT ["opengateway"]

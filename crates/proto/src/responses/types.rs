@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -9,7 +11,7 @@ pub(super) struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) instructions: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) tools: Vec<Tool<'a>>,
+    pub(super) tools: Vec<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tool_choice: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,7 +55,7 @@ pub(super) enum Tool<'a> {
         name: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<&'a str>,
-        parameters: Option<&'a RawValue>,
+        parameters: Option<Cow<'a, RawValue>>,
         strict: bool,
     },
     Custom {
@@ -63,6 +65,19 @@ pub(super) enum Tool<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         format: Option<&'a RawValue>,
     },
+    WebSearch {
+        filters: Filters<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_location: Option<&'a RawValue>,
+    },
+}
+
+#[derive(Serialize)]
+pub(super) struct Filters<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) allowed_domains: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) blocked_domains: Option<&'a [String]>,
 }
 
 #[derive(Serialize)]
@@ -141,6 +156,16 @@ pub(super) struct AnswerItem {
     pub(super) arguments: String,
     #[serde(default)]
     pub(super) input: String,
+    pub(super) action: Option<Action>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Action {
+    #[serde(rename = "type", default)]
+    pub(super) kind: String,
+    pub(super) query: Option<String>,
+    pub(super) queries: Option<Vec<String>>,
+    pub(super) url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +174,13 @@ pub(super) struct AnswerPart {
     pub(super) kind: String,
     pub(super) text: Option<String>,
     pub(super) refusal: Option<String>,
+    pub(super) annotations: Option<Vec<Annotation>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Annotation {
+    pub(super) url: Option<String>,
+    pub(super) title: Option<String>,
 }
 
 #[derive(Deserialize)]

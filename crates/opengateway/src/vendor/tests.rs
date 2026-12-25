@@ -272,9 +272,117 @@ fn shares_of_one_account_do_not_reach_the_agent() {
         ("anthropic-ratelimit-unified-status", "allowed"),
         ("set-cookie", "a=b"),
     ]);
-    let answered = answer_headers(&from);
+    let answered = answer_headers(1, &from);
     assert_eq!(answered.len(), 1);
     assert_eq!(text(&answered, "request-id"), "req_1");
+}
+
+#[test]
+fn a_chatgpt_limit_of_one_model_leaves_the_others() {
+    let body = json!({ "error": { "type": "usage_limit_reached", "resets_at": 1_800_000_060 } });
+    let refused = |active, name| {
+        let headers = headers(&[
+            ("x-codex-active-limit", active),
+            ("x-codex-astra-limit-name", name),
+        ]);
+        refusal(Kind::ChatGptPlan, 429, &headers, &body, NOW)
+    };
+    let until = Some(NOW + 60_000);
+    assert_eq!(
+        refused("codex_astra", "GPT-6.3-Astra"),
+        limit(until, None, true)
+    );
+    assert_eq!(
+        refused("codex_astra", "gpt-reserve"),
+        limit(until, None, false)
+    );
+    assert_eq!(refused("codex", ""), limit(until, None, false));
+}
+
+#[test]
+fn what_a_plan_does_not_include_is_no_trouble_of_the_account() {
+    let of_a_model = json!({ "detail":
+        "The 'gpt-x' model is not supported when using Codex with a ChatGPT account." });
+    let of_the_length = json!({ "type": "error", "error": { "type": "rate_limit_error",
+        "message": "Usage credits are required for long context requests." } });
+    let unknown = json!({ "error": { "code": "model_not_found", "message": "no such model" } });
+    let is_in_a_stream = json!({ "type": "response.failed", "response": { "error":
+        { "code": "model_not_found", "message": "no such model" } } });
+    assert_eq!(
+        verdict(Kind::ChatGptPlan, 400, &of_a_model),
+        Verdict::NoSuchModel
+    );
+    assert_eq!(
+        verdict(Kind::ClaudePlan, 429, &of_the_length),
+        Verdict::TooMuch
+    );
+    assert_eq!(
+        verdict(Kind::OpenAiKey, 400, &unknown),
+        Verdict::NoSuchModel
+    );
+    assert_eq!(
+        stream_refusal(Kind::ChatGptPlan, &is_in_a_stream, NOW),
+        Verdict::NoSuchModel
+    );
+}
+
+#[test]
+fn a_chatgpt_plan_that_spends_credits_bills_extra() {
+    let with = |used| {
+        let headers = headers(&[
+            ("x-codex-primary-used-percent", used),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-reset-at", "1800003600"),
+            ("x-codex-credits-has-credits", "True"),
+        ]);
+        shares(Kind::ChatGptPlan, &headers, NOW)
+            .unwrap()
+            .extra_until
+    };
+    assert_eq!(with("100"), Some(NOW + 3_600_000));
+    assert_eq!(with("99"), None);
+}
+
+#[test]
+fn what_names_a_server_only_returns_to_the_account_it_came_from() {
+    let from_the_vendor = headers(&[("x-codex-turn-state", "abc"), ("x-codex-other", "no")]);
+    let answer = answer_headers(7, &from_the_vendor);
+    assert_eq!(answer.len(), 1);
+    let account = |id| Account {
+        id,
+        name: "C".to_owned(),
+        kind: Kind::ChatGptPlan,
+        sign_in: crate::book::SignIn {
+            token: crate::book::Secret::new("t"),
+            refresh: None,
+            expires_at: None,
+            identity: None,
+        },
+        other: None,
+        paused: false,
+    };
+    let state = |id| {
+        let headers = relayed_headers(&account(id), &answer);
+        text(&headers, "x-codex-turn-state").to_owned()
+    };
+    assert_eq!(state(7), "abc");
+    assert_eq!(state(8), "");
+}
+
+#[test]
+fn every_vendor_says_in_its_own_words_that_a_question_is_too_long() {
+    for words in [
+        "prompt is too long: 1000001 tokens > 1000000 maximum",
+        "Usage credits are required for long context requests.",
+        "Input token length too long",
+        "Invalid request: Your request exceeded model token limit: 262144",
+        "Prompt too long",
+    ] {
+        let body = json!({ "error": { "message": words } }).to_string();
+        assert!(is_about_length(body.as_bytes()), "{words}");
+    }
+    let other = json!({ "error": { "message": "max_tokens is too large" } }).to_string();
+    assert!(!is_about_length(other.as_bytes()));
 }
 
 #[test]
@@ -391,7 +499,7 @@ fn trouble_of_the_vendor_passes_and_trouble_with_the_plan_does_not() {
         let passes = Verdict::Out(Trouble::Outage);
         assert_eq!(verdict(plan, status, &Value::Null), passes, "{status}");
     }
-    assert_eq!(verdict(plan, 404, &Value::Null), Verdict::Invalid);
+    assert_eq!(verdict(plan, 404, &Value::Null), Verdict::NoSuchModel);
     let not_included = json!({ "error": { "type": "usage_not_included" } });
     assert_eq!(
         verdict(plan, 429, &not_included),

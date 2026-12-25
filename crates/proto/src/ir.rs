@@ -12,6 +12,7 @@ pub(crate) struct Request {
     pub(crate) system: Vec<String>,
     pub(crate) items: Vec<Item>,
     pub(crate) tools: Vec<Tool>,
+    pub(crate) search: Option<Search>,
     pub(crate) tool_choice: Option<ToolChoice>,
     pub(crate) parallel_tool_calls: Option<bool>,
     pub(crate) max_output_tokens: Option<u32>,
@@ -31,7 +32,15 @@ pub(crate) struct Decoded {
     pub(crate) dropped: Dropped,
     pub(crate) reasoning: bool,
     pub(crate) namespaces: Namespaces,
+    // The tools asked for that only the client's own vendor runs.
+    pub(crate) hosted: Vec<String>,
+    pub(crate) searches_tools: bool,
 }
+
+// Codex looks for the tools it did not declare with a tool of a type of its own, which other
+// vendors get as a function.
+// https://developers.openai.com/api/docs/guides/tools-tool-search
+pub(crate) const TOOL_SEARCH: &str = "tool_search";
 
 // Flat tool name to Codex's namespace and the name inside it.
 pub(crate) type Namespaces = BTreeMap<String, (String, String)>;
@@ -90,6 +99,18 @@ pub(crate) enum Input {
     Text {
         format: Option<Box<RawValue>>,
     },
+}
+
+// The web search that the vendor runs by itself.
+#[derive(Debug)]
+pub(crate) enum Search {
+    Anthropic {
+        allowed_domains: Option<Vec<String>>,
+        blocked_domains: Option<Vec<String>>,
+        user_location: Option<Box<RawValue>>,
+    },
+    // As it was asked for: a limit that gets lost would let it reach further than it may.
+    OpenAi(Box<RawValue>),
 }
 
 impl Request {
@@ -151,15 +172,36 @@ pub(crate) struct Response {
 pub(crate) enum Output {
     Text(String),
     ToolCall(ToolCall),
+    Searched(Searched),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// What the vendor searched the web for while it answered, and the pages the answer names.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Searched {
+    pub(crate) queries: Vec<String>,
+    pub(crate) pages: Vec<Page>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Page {
+    pub(crate) url: String,
+    pub(crate) title: String,
+}
+
+impl Searched {
+    pub(crate) fn query(&self) -> String {
+        self.queries.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopReason {
     EndTurn,
     MaxTokens,
     ToolUse,
     StopSequence,
-    Refusal,
+    // With the vendor's explanation, where the answer itself does not hold it.
+    Refusal(Option<String>),
     ContentFilter,
     ContextWindow,
 }
@@ -195,6 +237,7 @@ pub(crate) enum Event {
     Stop {
         index: u32,
     },
+    Searched(Searched),
     Usage(Usage),
     End(StopReason),
     Error(ErrorBody),

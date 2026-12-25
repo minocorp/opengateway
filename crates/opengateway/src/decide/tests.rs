@@ -330,6 +330,45 @@ fn an_account_that_cannot_read_or_is_paused_is_left_out() {
 }
 
 #[test]
+fn a_silence_noticed_after_the_last_bench_counts() {
+    let mut outs = Vec::new();
+    fail(&mut outs, A, Trouble::Silent, 0, 90 * SECOND);
+    let over = 150 * SECOND;
+    assert_ne!(decide(&claude(), &accounts(), &outs, over - 1), send(A));
+    fail(
+        &mut outs,
+        A,
+        Trouble::Silent,
+        65 * SECOND,
+        over + 5 * SECOND,
+    );
+    let last = Question {
+        last: Some(A),
+        ..claude()
+    };
+    assert_eq!(
+        decide(&last, &accounts(), &outs, over + 5 * SECOND),
+        send(B)
+    );
+}
+
+#[test]
+fn the_first_words_of_an_answer_end_a_limit_but_no_outage() {
+    let limit = Trouble::Limit {
+        until: Some(HOUR),
+        window_minutes: Some(300),
+        this_model: false,
+    };
+    let call = Call {
+        account: A,
+        model: "claude-x",
+        sent_at: 1,
+    };
+    assert!(is_back(&mut outs(&[(A, limit)]), &call));
+    assert!(!is_back(&mut outs(&[(A, Trouble::Outage)]), &call));
+}
+
+#[test]
 fn every_trouble_lasts_as_long_as_its_kind_does() {
     let unnamed = Trouble::Limit {
         until: None,

@@ -34,6 +34,8 @@ pub struct ErrorBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     InvalidRequest,
+    // Both agents shorten the conversation by themselves when they are told this.
+    TooLong,
     Authentication,
     Permission,
     RateLimit,
@@ -83,10 +85,15 @@ impl ErrorBody {
     // code names a request that can never work.
     // https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/sse/responses.rs
     pub(crate) fn stream_error(&self) -> Value {
-        let code = if self.kind == ErrorKind::InvalidRequest {
-            "invalid_prompt"
-        } else {
-            "server_error"
+        let code = match self.kind {
+            ErrorKind::InvalidRequest => "invalid_prompt",
+            ErrorKind::TooLong => "context_length_exceeded",
+            ErrorKind::Authentication
+            | ErrorKind::Permission
+            | ErrorKind::RateLimit
+            | ErrorKind::UsageLimit
+            | ErrorKind::Overloaded
+            | ErrorKind::Server => "server_error",
         };
         json!({ "code": code, "message": self.message })
     }
@@ -110,7 +117,7 @@ impl ErrorBody {
 
     fn anthropic_type(&self) -> &'static str {
         match self.kind {
-            ErrorKind::InvalidRequest => "invalid_request_error",
+            ErrorKind::InvalidRequest | ErrorKind::TooLong => "invalid_request_error",
             ErrorKind::Authentication => "authentication_error",
             ErrorKind::Permission => "permission_error",
             ErrorKind::RateLimit | ErrorKind::UsageLimit => "rate_limit_error",
@@ -122,6 +129,8 @@ impl ErrorBody {
     fn openai_type_and_code(&self) -> (&'static str, &'static str) {
         match self.kind {
             ErrorKind::InvalidRequest => ("invalid_request_error", "invalid_request"),
+            // https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/error.rs
+            ErrorKind::TooLong => ("invalid_request_error", "context_length_exceeded"),
             ErrorKind::Authentication => ("authentication_error", "invalid_api_key"),
             ErrorKind::Permission => ("permission_error", "permission_denied"),
             ErrorKind::RateLimit => ("rate_limit_error", "rate_limit_exceeded"),

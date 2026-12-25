@@ -17,8 +17,8 @@ use crate::book::{Computer, Role};
 use crate::words::computers::{Joined, Tried, joined};
 
 const SCRIPT: &str = include_str!("join/script.sh");
-const GONE: &str = "This line no longer works. For a new one, run on the server: \
-                    docker exec opengateway opengateway";
+const GONE: &str = "This line no longer works. A new one stands on the page of OpenGateway, \
+                    under Computers.";
 // Both programs have answered by now, or been given up.
 const TRIED_WITHIN: i64 = 5 * 60_000;
 
