@@ -129,9 +129,9 @@ fn command(line: &str) -> Html {
 
 fn locked() -> Response {
     let body = html(
-        "<header class=\"act\"><h1>This page opens with a link.</h1>\
-         <div class=\"lead\"><p>This command prints one. Run it on the machine where OpenGateway \
-         runs:</p></div>{}</header>",
+        "<header class=\"act\"><h1>This page opens with a link from your server.\
+         </h1><div class=\"lead\"><p>Run this on the machine where OpenGateway runs, then open the \
+         link it prints:</p></div>{}</header>",
         &[&command("docker exec opengateway opengateway")],
     );
     page(

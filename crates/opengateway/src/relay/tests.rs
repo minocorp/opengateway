@@ -417,7 +417,7 @@ async fn nothing_left_says_until_when_and_asks_nobody_to_retry() {
     lab.script("A", vec![is_used_up()]);
     let (status, text) = lab.claude().await;
     assert_eq!(status, 429);
-    assert!(text.contains("Claude A is free first, at"), "{text}");
+    assert!(text.contains("Claude A is back first, at"), "{text}");
     assert!(!text.contains("credit"), "{text}");
 }
 

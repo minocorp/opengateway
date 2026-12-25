@@ -62,30 +62,38 @@ pub(crate) fn nothing_left(
     {
         return ErrorBody::new(529, ErrorKind::Overloaded, "No account answers right now.");
     }
-    // " Claude A needs ...", " Claude A and Claude B need ..."
-    let of_those = |is_why: fn(Why) -> bool, one: &str, several: &str| {
-        let out: Vec<String> = view
-            .accounts
+    let out_by = |is_why: fn(Why) -> bool| -> Vec<String> {
+        view.accounts
             .iter()
             .filter(|seen| is_out_only_by(seen, is_why))
             .map(|seen| seen.account.label())
-            .collect();
-        let verb = if out.len() == 1 { one } else { several };
-        let who = Text::default().accounts(&out);
-        (!out.is_empty()).then(|| format!(" {who} {verb}"))
+            .collect()
     };
-    let no_money = of_those(|why| why == Why::NoMoney, "has", "have")
-        .map_or_default(|who| format!("{who} no money left."));
-    let is_signed_out = |why| matches!(why, Why::SignIn | Why::Refused);
-    let sign_in = of_those(is_signed_out, "needs", "need")
-        .map_or_default(|who| format!("{who} a new sign-in: {address}/admin"));
+    let empty = out_by(|why| why == Why::NoMoney).join(" or ");
+    let no_money = if empty.is_empty() {
+        String::new()
+    } else {
+        format!(" To go on now, add money to {empty}.")
+    };
+    let signed_out = out_by(|why| matches!(why, Why::SignIn | Why::Refused));
+    let sign_in = if signed_out.is_empty() {
+        String::new()
+    } else {
+        let who = Text::default().accounts(&signed_out);
+        let need = if signed_out.len() == 1 {
+            "needs"
+        } else {
+            "need"
+        };
+        format!(" {who} {need} a new sign-in: {address}/admin")
+    };
     let clock = Clock::new(view.now, zone);
     if let Some((until, id)) = back {
         let mut error = ErrorBody::new(
             429,
             ErrorKind::UsageLimit,
             format!(
-                "Every plan is used up. {} is free first, at {} ({}). Then type \"continue\".{no_money}{sign_in}",
+                "Every plan is used up. {} is back first, at {} ({}). Then type \"continue\".{no_money}{sign_in}",
                 view.label(id).unwrap_or_default(),
                 clock.when(until),
                 clock.distance(until),

@@ -2,6 +2,11 @@
 
 All your Claude and ChatGPT plans work as one. When one is used up, hangs or is signed out, Claude Code and Codex go on with the next.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/home-dark.png">
+  <img src="docs/home-light.png" width="880" alt="The page of OpenGateway: everything is running, two of four plans are used up, and their work went on with the other two.">
+</picture>
+
 ## Start
 
 On your server, with Docker:

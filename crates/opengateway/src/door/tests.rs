@@ -341,7 +341,9 @@ async fn a_stranger_is_refused_before_the_question_is_read() {
 #[tokio::test]
 async fn a_stranger_gets_nothing_and_a_link_works_once() {
     let mut lab = Lab::new("stranger").await;
-    lab.get("/admin").await.has("This page opens with a link.");
+    lab.get("/admin")
+        .await
+        .has("This page opens with a link from your server.");
     assert_eq!(lab.get("/admin/computers").await.status, 401);
     let code = lab.door.codes.fresh(Opens::Page, crate::now()).unwrap();
     let path = format!("/admin/in/{code}");
