@@ -668,7 +668,7 @@ async fn other_programs_get_a_key_and_a_phone_a_code() {
     let key = made
         .has("opencode has a key.")
         .body
-        .split("<span>og_")
+        .split("<code>og_")
         .nth(1)
         .unwrap();
     let key = format!("og_{}", key.split('<').next().unwrap());

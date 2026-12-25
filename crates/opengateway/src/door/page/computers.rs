@@ -137,9 +137,12 @@ fn body(
     let key = made.map(|made| {
         html(
             "<div role=\"status\"><p><b>{} has a key.</b> It is shown only now.</p>\
-             <div class=\"secret\"><span>Address</span><span>{}/v1</span>\
-             <span>Key</span><span>{}</span></div></div>",
-            &[&made.name, &address, &made.key],
+             <p class=\"hint\">Address</p>{}<p class=\"hint\">Key</p>{}</div>",
+            &[
+                &made.name,
+                &command(&format!("{address}/v1")),
+                &command(&made.key),
+            ],
         )
     });
     Ok(html(
