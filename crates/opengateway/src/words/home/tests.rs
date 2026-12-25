@@ -4,6 +4,7 @@ use super::*;
 use crate::book::{
     Account, Answer, Computer, Day, PaidUse, Role, Secret, Share, Shares, SignIn, View,
 };
+use crate::words::computers::doing;
 use crate::words::history::entries;
 use crate::words::rows::accounts;
 
@@ -108,6 +109,26 @@ fn keep_out(facts: &mut Facts, id: AccountId, why: Why, since: i64, until: i64) 
 
 fn use_up(facts: &mut Facts, id: AccountId, until: i64) {
     keep_out(facts, id, Why::Limit, NOW - MINUTE, until);
+}
+
+// The vendor refuses an account as a whole, with these words.
+fn refuse(facts: &mut Facts, id: AccountId, at: i64, words: &str) {
+    keep_out(facts, id, Why::Refused, at, NOW + MINUTE);
+    facts.happened.push(Happened {
+        at,
+        event: Event::WentOut {
+            account: facts.view.label(id).unwrap(),
+            reason: crate::book::Reason {
+                why: Why::Refused,
+                window_minutes: None,
+            },
+            model: None,
+            until: None,
+            words: Some(words.to_owned()),
+        },
+        agents: Vec::new(),
+        went_on_at: None,
+    });
 }
 
 fn moved(facts: &mut Facts, from: &str, why: Why, to: &str) {
@@ -220,7 +241,7 @@ fn a_lost_sign_in_is_the_one_thing_to_do() {
     assert_says(
         &facts,
         "Everything is running. One thing to do: sign\u{a0}in to Claude B again.",
-        &["Anthropic refused its sign-in at 01:30. Its work went on with Claude A."],
+        &["Anthropic refused the sign-in of Claude B at 01:30. Its work went on with Claude A."],
     );
     assert_eq!(
         headline(&facts).action,
@@ -229,11 +250,58 @@ fn a_lost_sign_in_is_the_one_thing_to_do() {
 }
 
 #[test]
-fn a_first_refusal_asks_for_nothing_yet() {
+fn a_refused_account_is_named_with_the_vendors_words() {
     let mut facts = facts();
-    keep_out(&mut facts, 2, Why::Refused, NOW - MINUTE, NOW + MINUTE);
-    assert_eq!(said(&headline(&facts)).0, "Everything is running.");
-    assert_eq!(accounts(&facts).plans[1].status, "Refused since 01:33");
+    refuse(
+        &mut facts,
+        2,
+        NOW - 4 * MINUTE,
+        "This organization has been disabled.",
+    );
+    assert_says(
+        &facts,
+        "Everything is running. Anthropic refuses Claude B.",
+        &[
+            "Anthropic refused Claude B at 01:30: \u{201c}This organization has been \
+             disabled.\u{201d}",
+        ],
+    );
+    assert_eq!(
+        headline(&facts).action,
+        Action::SignIn(2, "Sign in to Claude B again".to_owned())
+    );
+    let row = &accounts(&facts).plans[1];
+    assert_eq!(row.status, "Refused since 01:30");
+    assert_eq!(
+        row.about,
+        ["Anthropic\u{2019}s words: \u{201c}This organization has been disabled.\u{201d}"]
+    );
+}
+
+#[test]
+fn a_lost_sign_in_comes_before_a_refused_account_and_both_are_told() {
+    let mut facts = facts();
+    refuse(
+        &mut facts,
+        1,
+        NOW - 4 * MINUTE,
+        "This organization has been disabled.",
+    );
+    keep_out(&mut facts, 2, Why::SignIn, NOW - 3 * MINUTE, NOW);
+    let (title, lines) = said(&headline(&facts));
+    assert_eq!(
+        title,
+        "Running on ChatGPT. One thing to do: sign\u{a0}in to Claude B again."
+    );
+    assert_eq!(
+        lines,
+        [
+            "No Claude plan can answer.",
+            "Anthropic refused the sign-in of Claude B at 01:31.",
+            "Anthropic refused Claude A at 01:30: \u{201c}This organization has been \
+             disabled.\u{201d}",
+        ]
+    );
 }
 
 #[test]
@@ -250,17 +318,37 @@ fn a_sign_in_that_ends_is_named_two_weeks_before() {
 #[test]
 fn a_vendor_that_refuses_all_plans_at_once_is_not_blamed_on_the_sign_ins() {
     let mut facts = facts();
-    keep_out(&mut facts, 1, Why::SignIn, NOW - 4 * MINUTE, NOW);
-    keep_out(&mut facts, 2, Why::Refused, NOW - 3 * MINUTE, NOW);
+    let words = "This client is no longer supported.";
+    refuse(&mut facts, 1, NOW - 4 * MINUTE, words);
+    refuse(&mut facts, 2, NOW - 3 * MINUTE, words);
     assert_says(
         &facts,
         "Running on ChatGPT.",
         &[
             "Anthropic refuses all your plans since 01:30. That is probably not your sign-ins: \
-           this version of OpenGateway may be too old for Claude.",
+             this version of OpenGateway may be too old for Claude.",
+            "If the update does not help, sign\u{a0}in to Claude A and Claude B again.",
         ],
     );
     assert_eq!(headline(&facts).action, Action::Update);
+}
+
+#[test]
+fn the_version_is_not_blamed_for_sign_ins_and_closed_accounts() {
+    let asks_to_sign_in = |facts: &Facts| matches!(headline(facts).action, Action::SignIn(..));
+    let mut signed_out = facts();
+    keep_out(&mut signed_out, 1, Why::SignIn, NOW - 4 * MINUTE, NOW);
+    keep_out(&mut signed_out, 2, Why::SignIn, NOW - 3 * MINUTE, NOW);
+    assert!(asks_to_sign_in(&signed_out));
+    let refused_with = |a: &str, b: &str| {
+        let mut facts = facts();
+        refuse(&mut facts, 1, NOW - 4 * MINUTE, a);
+        refuse(&mut facts, 2, NOW - 3 * MINUTE, b);
+        facts
+    };
+    let closed = "This organization has been disabled.";
+    assert!(asks_to_sign_in(&refused_with(closed, closed)));
+    assert!(asks_to_sign_in(&refused_with("One reason.", "Another.")));
 }
 
 #[test]
@@ -348,9 +436,36 @@ fn nothing_left() {
     assert_eq!(accounts.heading, Some("In the order they come back"));
     let order: Vec<&str> = accounts.plans.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(order, ["Claude A", "ChatGPT C", "Claude B"]);
+    let event = |event| Happened {
+        at: NOW - MINUTE,
+        event,
+        agents: Vec::new(),
+        went_on_at: None,
+    };
+    let failure = Event::Failed(crate::book::Failure {
+        computer: "macbook".to_owned(),
+        program: "Codex".to_owned(),
+        model: "gpt-6.1-sol".to_owned(),
+        account: "ChatGPT C".to_owned(),
+        status: 400,
+        words: "no".to_owned(),
+        conversation: None,
+    });
+    // The same failure asked again is one line in the history, and one failure everywhere.
+    facts.happened = vec![
+        event(Event::Stopped { until: None }),
+        event(failure.clone()),
+        event(failure),
+    ];
     assert_eq!(
         today(&facts).unwrap(),
-        "Today 312 requests were answered, 5 of them after a change of account."
+        "Today 312 requests were answered, 5 of them after a change of account. 1 failed. Agents \
+         stopped once."
+    );
+    assert_eq!(
+        crate::words::history::summary(&facts).unwrap(),
+        "Today 312 requests answered, 5 of them after a change of account. 1 failed. Agents \
+         stopped once."
     );
 }
 
@@ -381,8 +496,9 @@ fn a_sign_in_that_would_free_stopped_agents_is_offered() {
 #[test]
 fn a_vendor_that_refuses_all_plans_is_named_when_agents_have_stopped_too() {
     let mut facts = facts();
-    keep_out(&mut facts, 1, Why::SignIn, NOW - 4 * MINUTE, NOW);
-    keep_out(&mut facts, 2, Why::SignIn, NOW - 3 * MINUTE, NOW);
+    let words = "This client is no longer supported.";
+    refuse(&mut facts, 1, NOW - 4 * MINUTE, words);
+    refuse(&mut facts, 2, NOW - 3 * MINUTE, words);
     use_up(&mut facts, 3, NOW + 149 * MINUTE);
     keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
     facts.view.working = vec![agent("Claude Code", 1, Doing::Stopped)];
@@ -392,6 +508,7 @@ fn a_vendor_that_refuses_all_plans_is_named_when_agents_have_stopped_too() {
         &[
             "Anthropic refuses all your plans since 01:30. That is probably not your sign-ins: \
              this version of OpenGateway may be too old for Claude.",
+            "If the update does not help, sign\u{a0}in to Claude A and Claude B again.",
             "Claude Code can go on at 04:03 with ChatGPT C.",
             "Then type \u{201c}continue\u{201d} in each agent.",
         ],
@@ -430,7 +547,8 @@ fn a_sign_in_to_renew_does_not_hide_a_paid_key() {
         "Running on your paid Anthropic key P. One thing to do: sign\u{a0}in to Claude A again.",
         &[
             "No plan can answer. ChatGPT C is back at 04:03.",
-            "Anthropic refused its sign-in at 01:30. Its work went on with Anthropic key P.",
+            "Anthropic refused the sign-in of Claude A at 01:30. Its work went on with Anthropic key \
+             P.",
         ],
     );
     let seen = &mut facts.view.accounts[0];
@@ -627,11 +745,27 @@ fn a_paid_key_says_for_whom_it_was_used_today() {
         row.note,
         "12 requests today, for opencode asking for Claude"
     );
-    assert_eq!(row.about, ["Last used today at 00:41."]);
-    facts.paid[0].asked_by = vec![("Claude Code".to_owned(), "claude-opus-5-6".to_owned())];
+    assert_eq!(row.about[0], "Last used today at 00:41.");
+    let mut asked_by = |asked: &[(&str, &str)]| {
+        let owned = |(program, model): &(&str, &str)| ((*program).to_owned(), (*model).to_owned());
+        facts.paid[0].asked_by = asked.iter().map(owned).collect();
+        accounts(&facts).paid[0].note.clone()
+    };
+    let agent = ("Claude Code", "claude-opus-5-6");
+    let small = ("Claude Code", "claude-haiku-5");
+    let script = ("script", "claude-opus-5-6");
+    let codex = ("Codex", "gpt-6.1-sol");
     assert_eq!(
-        accounts(&facts).paid[0].note,
+        asked_by(&[agent, small]),
         "12 requests today, for Claude Code"
+    );
+    assert_eq!(
+        asked_by(&[agent, script, small]),
+        "12 requests today, for Claude Code and script asking for Claude"
+    );
+    assert_eq!(
+        asked_by(&[agent, script, codex]),
+        "12 requests today, for Claude Code and 2 others"
     );
 }
 
@@ -685,4 +819,33 @@ fn accounts_added_in_a_row_are_one_line() {
             "Claude A was added."
         ]
     );
+}
+
+#[test]
+fn a_browser_says_what_it_may_do_and_since_when() {
+    let browser = |id| Computer {
+        id,
+        name: format!("Safari {id}"),
+        role: Role::Page,
+        key_hash: [0; 32],
+        zone: None,
+    };
+    let mut facts = facts();
+    facts.happened.push(Happened {
+        at: NOW - 48 * HOUR,
+        event: Event::MayLook {
+            computer: "Safari 2".to_owned(),
+        },
+        agents: Vec::new(),
+        went_on_at: None,
+    });
+    assert_eq!(
+        doing(&facts, &browser(2), 7),
+        "May change everything here, signed in Wednesday 01:34"
+    );
+    assert_eq!(
+        doing(&facts, &browser(2), 2),
+        "This browser, signed in Wednesday 01:34"
+    );
+    assert_eq!(doing(&facts, &browser(3), 2), "May change everything here");
 }

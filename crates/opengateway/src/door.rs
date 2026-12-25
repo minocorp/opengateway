@@ -180,6 +180,7 @@ pub(crate) fn command(words: &[String]) -> anyhow::Result<String> {
         ["serve"] => serve("127.0.0.1:8787"),
         ["serve", "--listen", listen] => serve(listen),
         [] | ["log", ..] => terminal::ask(&home()?, &words),
+        ["--help" | "-h"] => Ok(terminal::help()),
         [unknown, ..] => {
             let link = home()
                 .and_then(|home| terminal::ask(&home, &["link"]))

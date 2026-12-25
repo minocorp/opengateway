@@ -9,9 +9,10 @@ use serde::Deserialize;
 
 use super::html::{Html, fixed, html};
 use super::{Owner, Renews, command, heading, home_link, in_query, page as document};
-use crate::book::{Computer, Role, View};
+use crate::book::{Computer, Role};
 use crate::door::session::{Opens, new_key};
 use crate::door::{Broken, Door, LONGEST_COMPUTER_NAME, join_line};
+use crate::words::Facts;
 use crate::words::computers::{before_shutting_out, doing};
 
 #[derive(Debug, Default, Deserialize)]
@@ -27,7 +28,7 @@ struct Made {
 }
 
 // Shutting out asks once, where the computer stands in the list.
-fn row(view: &View, computer: &Computer, reader: i64) -> Html {
+fn row(facts: &Facts, computer: &Computer, reader: i64) -> Html {
     html(
         "<li id=\"c{}\"><b>{}</b><span>{}</span><details>\
          <summary class=\"btn quiet\" aria-label=\"Shut out {}\">Shut out</summary>\
@@ -38,10 +39,10 @@ fn row(view: &View, computer: &Computer, reader: i64) -> Html {
         &[
             &computer.id,
             &computer.name,
-            &doing(computer, &view.working, reader),
+            &doing(facts, computer, reader),
             &computer.name,
             &computer.name,
-            &before_shutting_out(computer, &view.working, reader),
+            &before_shutting_out(computer, &facts.view.working, reader),
             &computer.id,
             &computer.name,
         ],
@@ -72,8 +73,14 @@ fn qr(link: &str) -> Html {
     )
 }
 
-fn body(door: &Door, owner: &Owner, shown: &Shown, made: Option<&Made>) -> Result<Html, Broken> {
-    let view = door.book().view();
+async fn body(
+    door: &Door,
+    owner: &Owner,
+    shown: &Shown,
+    made: Option<&Made>,
+) -> Result<Html, Broken> {
+    let facts = door.facts(owner.zone.clone()).await?;
+    let view = &facts.view;
     let address = door.address_for(&owner.headers);
     let now = crate::now();
     let notice = shown.gone.as_ref().map(|name| {
@@ -88,7 +95,7 @@ fn body(door: &Door, owner: &Owner, shown: &Shown, made: Option<&Made>) -> Resul
         let rows: Html = view
             .computers
             .iter()
-            .map(|computer| row(&view, computer, owner.browser))
+            .map(|computer| row(&facts, computer, owner.browser))
             .collect();
         html("<ul class=\"machines\">{}</ul>", &[&rows])
     };
@@ -110,7 +117,8 @@ fn body(door: &Door, owner: &Owner, shown: &Shown, made: Option<&Made>) -> Resul
     });
     let code = phone.map(|code| {
         html(
-            "{}<p class=\"hint\">Point the phone’s camera at it. Works once, for 10 minutes.</p>",
+            "{}<p class=\"hint\">Point the phone’s camera at it. Works once, for \
+             10 minutes. The phone may then change everything here.</p>",
             &[&qr(&format!("{address}/admin/in/{code}"))],
         )
     });
@@ -145,7 +153,7 @@ fn body(door: &Door, owner: &Owner, shown: &Shown, made: Option<&Made>) -> Resul
         "{}{}{}{}<section class=\"connect\"><h3>Connect {} computer</h3>\
          <p>On a computer with Claude Code or Codex, paste:</p>{}\
          <p class=\"hint\">Works once, for 10 minutes.</p>\
-         <div class=\"offer\" id=\"phone\"><p>A phone, to look at this page</p>{}</div>{}\
+         <div class=\"offer\" id=\"phone\"><p>A phone, to use this page</p>{}</div>{}\
          <div class=\"offer\" id=\"program\"><p>Another program, such as opencode or a script</p>{}</div>{}{}\
          </section>",
         &[
@@ -169,7 +177,7 @@ pub(super) async fn page(
     owner: Owner,
     Query(shown): Query<Shown>,
 ) -> Result<Response, Broken> {
-    let body = body(&door, &owner, &shown, None)?;
+    let body = body(&door, &owner, &shown, None).await?;
     let renews = if shown.make.is_some() {
         Renews::Never
     } else {
@@ -227,6 +235,6 @@ pub(super) async fn key(
         name: computer.name,
         key,
     };
-    let body = body(&door, &owner, &Shown::default(), Some(&made))?;
+    let body = body(&door, &owner, &Shown::default(), Some(&made)).await?;
     Ok(document(StatusCode::OK, "Computers", Renews::Never, &body))
 }

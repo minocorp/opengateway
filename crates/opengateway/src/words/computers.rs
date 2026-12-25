@@ -1,6 +1,6 @@
 use super::time::plural;
-use super::{CLAUDE_CODE, CODEX};
-use crate::book::{Computer, Doing, Role, Working};
+use super::{CLAUDE_CODE, CODEX, Facts};
+use crate::book::{Computer, Doing, Event, Role, Working};
 
 fn of<'a>(computer: &Computer, working: &'a [Working]) -> impl Iterator<Item = &'a Working> {
     working
@@ -12,12 +12,27 @@ pub(crate) fn is_waiting(computer: &Computer, working: &[Working]) -> bool {
     of(computer, working).any(|w| w.doing == Doing::Waiting)
 }
 
+// When a browser signed in. A name can be used again once a browser is shut out.
+fn signed_in(facts: &Facts, browser: &Computer) -> Option<String> {
+    let happened = facts.happened.iter().find(|happened| {
+        matches!(&happened.event, Event::MayLook { computer } if *computer == browser.name)
+    })?;
+    Some(format!(", signed in {}", facts.clock.when(happened.at)))
+}
+
 // What the list of computers says beside a name. The reader is the browser that shows it.
-pub(crate) fn doing(computer: &Computer, working: &[Working], reader: i64) -> String {
+pub(crate) fn doing(facts: &Facts, computer: &Computer, reader: i64) -> String {
+    let working = &facts.view.working;
     let agents = of(computer, working).count();
     match computer.role {
-        Role::Page if computer.id == reader => "This browser".to_owned(),
-        Role::Page => "May look at this page".to_owned(),
+        Role::Page => {
+            let what = if computer.id == reader {
+                "This browser"
+            } else {
+                "May change everything here"
+            };
+            format!("{what}{}", signed_in(facts, computer).unwrap_or_default())
+        }
         Role::Computer | Role::Program if agents > 0 => {
             let what = if is_waiting(computer, working) {
                 "waiting"
@@ -37,7 +52,7 @@ pub(crate) fn before_shutting_out(computer: &Computer, working: &[Working], read
             .to_owned();
     }
     if computer.role == Role::Page {
-        return "It cannot see this page after that.".to_owned();
+        return "It cannot see or change anything here after that.".to_owned();
     }
     let agents = of(computer, working).count();
     let stops = match agents {

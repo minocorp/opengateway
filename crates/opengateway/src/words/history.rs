@@ -281,24 +281,51 @@ pub(crate) fn entries(facts: &Facts) -> impl Iterator<Item = Entry> {
         .filter_map(|group| together(facts, group))
 }
 
-// "Today 312 requests, all answered, 5 of them after a change of account. Yesterday one failed."
+// What went wrong on a day, counted by the lines that the history shows for it.
+pub(crate) fn failures(facts: &Facts, days_ago: i32) -> Option<String> {
+    let from = facts.clock.midnight(days_ago);
+    let to = if days_ago == 0 {
+        i64::MAX
+    } else {
+        facts.clock.midnight(days_ago - 1)
+    };
+    let count = |test: fn(&Event) -> bool| {
+        facts
+            .happened
+            .chunk_by(is_more_of)
+            .filter_map(<[Happened]>::first)
+            .filter(|happened| (from..to).contains(&happened.at) && test(&happened.event))
+            .count()
+    };
+    let failed = match count(|event| matches!(event, Event::Failed(_))) {
+        0 => None,
+        n => Some(format!("{n} failed.")),
+    };
+    let stopped = match count(|event| matches!(event, Event::Stopped { .. })) {
+        0 => None,
+        1 => Some("Agents stopped once.".to_owned()),
+        n => Some(format!("Agents stopped {n} times.")),
+    };
+    let said: Vec<String> = failed.into_iter().chain(stopped).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+// "Today 312 requests, all answered, 5 of them after a change of account. Yesterday: 1 failed."
 pub(crate) fn summary(facts: &Facts) -> Option<String> {
     let (today, yesterday) = (facts.today, facts.yesterday);
     let mut sentences = Vec::new();
     if today.questions > 0 || today.failed > 0 {
         let requests = plural(usize::try_from(today.questions).unwrap_or(0), "request");
         let moved = after_a_move(today);
-        sentences.push(if today.failed == 0 {
-            format!("Today {requests}, all answered{moved}.")
-        } else {
-            format!("Today {requests} answered{moved}, {} failed.", today.failed)
+        sentences.push(match failures(facts, 0) {
+            None => format!("Today {requests}, all answered{moved}."),
+            Some(failures) => format!("Today {requests} answered{moved}. {failures}"),
         });
     }
     if yesterday.questions > 0 || yesterday.failed > 0 {
-        sentences.push(match yesterday.failed {
-            0 => "Yesterday nothing failed.".to_owned(),
-            1 => "Yesterday one failed.".to_owned(),
-            n => format!("Yesterday {n} failed."),
+        sentences.push(match failures(facts, 1) {
+            None => "Yesterday nothing failed.".to_owned(),
+            Some(failures) => format!("Yesterday: {failures}"),
         });
     }
     (!sentences.is_empty()).then(|| sentences.join(" "))

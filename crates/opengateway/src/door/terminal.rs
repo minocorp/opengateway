@@ -23,6 +23,18 @@ const SOCKET: &str = "socket";
 const LOG_LINES: usize = 50;
 const LONGEST_COMMAND: u64 = 4_096;
 
+pub(super) fn help() -> String {
+    format!(
+        "OpenGateway {}\n\n\
+         opengateway                    how things stand, and a link to the page that works once\n\
+         opengateway log                what happened\n\
+         opengateway log <words>        only what holds a status, model, computer, account or word\n\
+         opengateway serve              the server itself, on 127.0.0.1:8787\n\
+         opengateway serve --listen <address>\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 // What the running server says to these words.
 pub(super) fn ask(home: &Path, words: &[&str]) -> anyhow::Result<String> {
     let mut server = UnixStream::connect(home.join(SOCKET)).context(
@@ -156,7 +168,7 @@ fn summary(door: &Door, facts: &Facts) -> anyhow::Result<String> {
         table(&mut out, &accounts.plans)?;
     }
     if !accounts.paid.is_empty() {
-        writeln!(out, "\nPaid, only when no plan can answer")?;
+        writeln!(out, "\n{}", rows::PAID)?;
         table(&mut out, &accounts.paid)?;
     }
     for computer in &facts.view.computers {

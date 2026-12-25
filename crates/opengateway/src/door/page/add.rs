@@ -18,6 +18,7 @@ use crate::vendor::others::{OFFERED, READS, UNKNOWN_READS};
 use crate::vendor::sign_in::{DEVICE_PAGE, DeviceCode, Problem, pasted};
 use crate::words::Text;
 use crate::words::home::has_a_key;
+use crate::words::rows::PAID;
 
 const ANOTHER_PLAN: &str = "<p class=\"hint\">If that browser is signed in with another plan, use \
                             a private window.</p>";
@@ -120,8 +121,8 @@ pub(super) fn choice_list() -> Html {
         html("<ul class=\"choices\">{}</ul>", &[&rows])
     };
     html(
-        "{}<h2>Paid, only when no plan can answer</h2>{}",
-        &[&rows(&Way::PLANS), &rows(&Way::PAID)],
+        "{}<h2>{}</h2>{}",
+        &[&rows(&Way::PLANS), &PAID, &rows(&Way::PAID)],
     )
 }
 

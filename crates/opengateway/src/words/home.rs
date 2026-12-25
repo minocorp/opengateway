@@ -1,3 +1,4 @@
+use super::history::failures;
 use super::time::{Clock, plural};
 use super::{CLAUDE_CODE, CODEX, Facts, Text, after_a_move};
 use crate::book::{Doing, Event, Happened, Seen, Working};
@@ -96,11 +97,29 @@ pub(crate) fn has_a_key(kind: Kind) -> bool {
     }
 }
 
+// What the vendor said when it refused this account, if a record holds it.
+pub(super) fn said<'a>(facts: &'a Facts, seen: &Seen, why: Why, since: i64) -> Option<&'a str> {
+    let happened = went_out(facts, &seen.account.label(), why).filter(|h| h.at >= since)?;
+    if let Event::WentOut { words, .. } = &happened.event {
+        words.as_deref().filter(|words| !words.is_empty())
+    } else {
+        None
+    }
+}
+
+// "This organization has been disabled." and "Your account has been deactivated." are about the
+// account, whatever version asks.
+fn is_about_the_account(words: &str) -> bool {
+    ["disabled", "deactivated", "suspended"]
+        .iter()
+        .any(|word| words.contains(word))
+}
+
 // What is left for the owner to do while everything else goes on.
 struct Task {
     tone: Tone,
     sentence: Text,
-    line: Option<Text>,
+    lines: Vec<Text>,
     button: Action,
 }
 
@@ -108,7 +127,7 @@ struct Task {
 struct Refusing {
     kind: Kind,
     other: &'static str,
-    line: String,
+    lines: Vec<Text>,
 }
 
 fn first_of(seen: &Seen, why: Why) -> Option<&Out> {
@@ -154,13 +173,7 @@ fn state(facts: &Facts, seen: &Seen) -> State {
         return State::SignedOut { since: since(out) };
     }
     if let Some(out) = first_of(seen, Why::Refused) {
-        let since = since(out);
-        // A first refusal may be the vendor's mistake: the owner is asked after the second.
-        return if out.times == 0 {
-            State::Refused { since }
-        } else {
-            State::SignedOut { since }
-        };
+        return State::Refused { since: since(out) };
     }
     if first_of(seen, Why::NoMoney).is_some() {
         return State::NoMoney;
@@ -296,18 +309,24 @@ impl<'a> Home<'a> {
         Some(text.say("."))
     }
 
-    fn signed_out(&self) -> impl Iterator<Item = (&'a Seen, i64)> {
-        self.accounts
+    // Those that a new sign-in may bring back: first the ones whose sign-in was refused, then the
+    // ones refused as a whole.
+    fn refused(&self) -> Vec<(&'a Seen, Why, i64)> {
+        let mut refused: Vec<_> = self
+            .accounts
             .iter()
             .filter_map(|(seen, state)| match *state {
-                State::SignedOut { since } => Some((*seen, since)),
+                State::SignedOut { since } => Some((*seen, Why::SignIn, since)),
+                State::Refused { since } => Some((*seen, Why::Refused, since)),
                 State::Free
                 | State::Paused
-                | State::Refused { .. }
                 | State::NoMoney
                 | State::UsedUp { .. }
                 | State::Silent { .. } => None,
             })
+            .collect();
+        refused.sort_by_key(|(_, why, _)| *why != Why::SignIn);
+        refused
     }
 
     // What the owner can do so that one of these programs need not wait for a limit to end.
@@ -317,7 +336,7 @@ impl<'a> Home<'a> {
                 .iter()
                 .any(|program| may_serve(seen.account.kind, *program == CLAUDE_CODE))
         };
-        if let Some((seen, _)) = self.signed_out().find(|(seen, _)| serves(seen)) {
+        if let Some((seen, ..)) = self.refused().into_iter().find(|(seen, ..)| serves(seen)) {
             return Some((Self::to_do("Sooner: ", seen), Self::button(seen)));
         }
         let (seen, _) = self
@@ -354,6 +373,9 @@ impl<'a> Home<'a> {
     }
 
     fn after_a_stop(&self) -> Option<Headline> {
+        if !self.facts.view.has_stopped_agents() {
+            return None;
+        }
         let mut stopped: Vec<&Working> = self
             .facts
             .view
@@ -369,7 +391,7 @@ impl<'a> Home<'a> {
         let mut programs: Vec<&str> = left.iter().map(|(w, _)| w.program.as_str()).collect();
         programs.dedup();
         if freed.is_empty() {
-            return (!programs.is_empty()).then(|| self.still_stopped(&programs));
+            return Some(self.still_stopped(&programs));
         }
         let mut names: Vec<&str> = freed.iter().map(|(w, _)| w.program.as_str()).collect();
         names.dedup();
@@ -419,7 +441,7 @@ impl<'a> Home<'a> {
         let go_on = self.can_go_on(programs);
         if let Some(refusing) = self.refusing_vendor() {
             return headline
-                .line(refusing.line)
+                .lines(refusing.lines)
                 .lines(go_on)
                 .line(then)
                 .action(Action::Update);
@@ -440,8 +462,9 @@ impl<'a> Home<'a> {
     // Said when no limit names the time at which it ends.
     fn why_nothing_answers(&self) -> Text {
         let signed_out: Vec<String> = self
-            .signed_out()
-            .map(|(seen, _)| seen.account.label())
+            .refused()
+            .iter()
+            .map(|(seen, ..)| seen.account.label())
             .collect();
         if signed_out.is_empty() {
             return "No account can answer.".into();
@@ -452,7 +475,8 @@ impl<'a> Home<'a> {
             .say(format!(" {were} refused."))
     }
 
-    // Every plan of one vendor refused within minutes is hardly the owner's sign-ins.
+    // Every plan of one vendor refused with the same words within minutes is hardly the owner's
+    // doing, unless the words are about the sign-in or the account.
     fn refusing_vendor(&self) -> Option<Refusing> {
         [
             (Kind::ClaudePlan, "Claude", "Anthropic", "ChatGPT"),
@@ -460,36 +484,51 @@ impl<'a> Home<'a> {
         ]
         .into_iter()
         .find_map(|(kind, product, company, other)| {
-            let mut plans = 0;
-            let refused: Vec<i64> = self
+            let plans: Vec<_> = self
                 .accounts
                 .iter()
                 .filter(|(seen, _)| seen.account.kind == kind && !seen.account.paused)
-                .inspect(|_| plans += 1)
-                .filter_map(|(_, state)| match *state {
-                    State::SignedOut { since } | State::Refused { since } => Some(since),
-                    State::Free
-                    | State::Paused
-                    | State::NoMoney
-                    | State::UsedUp { .. }
-                    | State::Silent { .. } => None,
+                .collect();
+            let refused: Vec<(i64, &str)> = plans
+                .iter()
+                .filter_map(|(seen, state)| {
+                    if let State::Refused { since } = *state {
+                        Some((since, said(self.facts, seen, Why::Refused, since)?))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
-            let (first, last) = (*refused.iter().min()?, *refused.iter().max()?);
-            if plans < 2 || refused.len() < plans || last - first > AT_ABOUT_THE_SAME_TIME {
+            let first = refused.iter().map(|(since, _)| *since).min()?;
+            let last = refused.iter().map(|(since, _)| *since).max()?;
+            let (_, words) = *refused.first()?;
+            if plans.len() < 2
+                || refused.len() < plans.len()
+                || last - first > AT_ABOUT_THE_SAME_TIME
+                || refused.iter().any(|(_, other)| *other != words)
+                || is_about_the_account(words)
+            {
                 return None;
             }
+            let labels: Vec<String> = plans.iter().map(|(seen, _)| seen.account.label()).collect();
             let line = format!(
                 "{company} refuses all your plans since {}. That is probably not your sign-ins: \
                  this version of OpenGateway may be too old for {product}.",
                 self.clock().when(first)
             );
-            Some(Refusing { kind, other, line })
+            let sign_in = Text::from("If the update does not help, sign\u{a0}in to ")
+                .accounts(&labels)
+                .say(" again.");
+            Some(Refusing {
+                kind,
+                other,
+                lines: vec![line.into(), sign_in],
+            })
         })
     }
 
     fn refused_by_a_vendor(&self) -> Option<Headline> {
-        let Refusing { kind, other, line } = self.refusing_vendor()?;
+        let Refusing { kind, other, lines } = self.refusing_vendor()?;
         let has_other = self
             .open()
             .any(|seen| !seen.account.kind.is_paid() && seen.account.kind != kind);
@@ -501,8 +540,8 @@ impl<'a> Home<'a> {
             "Nothing can answer.".to_owned()
         };
         Some(
-            Headline::new(Tone::Out, title)
-                .line(line)
+            Headline::new(Tone::Act, title)
+                .lines(lines)
                 .action(Action::Update),
         )
     }
@@ -634,35 +673,49 @@ impl<'a> Home<'a> {
         (agents > 0).then(|| format!("{} {are} working.", plural(agents, "agent")))
     }
 
-    fn lost_sign_in(&self) -> Option<Task> {
-        let (seen, since) = self.signed_out().next()?;
-        let what = if has_a_key(seen.account.kind) {
-            "key"
+    fn lost_account(&self) -> Option<Task> {
+        let refused = self.refused();
+        let (seen, why, _) = *refused.first()?;
+        let sentence = if why == Why::SignIn {
+            Self::to_do("One thing to do: ", seen)
         } else {
-            "sign-in"
+            Text::from(format!("{} refuses ", seen.account.company()))
+                .account(&seen.account.label())
+                .say(".")
         };
-        let mut line = Text::from(format!(
-            "{} refused its {what} at {}.",
-            seen.account.company(),
-            self.clock().when(since)
-        ));
-        let label = seen.account.label();
-        let mut heirs = went_on(self.facts, &label, Why::SignIn);
-        if heirs.is_empty() {
-            heirs = went_on(self.facts, &label, Why::Refused);
-        }
-        if !heirs.is_empty() {
-            line = line
-                .say(" Its work went on with ")
-                .accounts(&heirs)
-                .say(".");
-        }
         Some(Task {
             tone: Tone::Act,
-            sentence: Self::to_do("One thing to do: ", seen),
-            line: Some(line),
+            sentence,
+            lines: refused
+                .iter()
+                .map(|(seen, why, since)| self.how_it_was_lost(seen, *why, *since))
+                .collect(),
             button: Self::button(seen),
         })
+    }
+
+    fn how_it_was_lost(&self, seen: &Seen, why: Why, since: i64) -> Text {
+        let label = seen.account.label();
+        let what = match (why, has_a_key(seen.account.kind)) {
+            (Why::SignIn, true) => "the key of ",
+            (Why::SignIn, false) => "the sign-in of ",
+            (Why::Limit | Why::NoMoney | Why::Outage | Why::Silent | Why::Refused, _) => "",
+        };
+        let mut line = Text::from(format!("{} refused {what}", seen.account.company()))
+            .account(&label)
+            .say(format!(" at {}", self.clock().when(since)));
+        line = match said(self.facts, seen, why, since) {
+            Some(words) if why == Why::Refused => line.say(format!(": \u{201c}{words}\u{201d}")),
+            Some(_) | None => line.say("."),
+        };
+        let heirs = went_on(self.facts, &label, why);
+        if heirs.is_empty() {
+            line
+        } else {
+            line.say(" Its work went on with ")
+                .accounts(&heirs)
+                .say(".")
+        }
     }
 
     fn ending_sign_in(&self) -> Option<Task> {
@@ -678,7 +731,7 @@ impl<'a> Home<'a> {
         Some(Task {
             tone: Tone::Out,
             sentence: Self::to_do(&by, seen),
-            line: None,
+            lines: Vec::new(),
             button: Self::button(seen),
         })
     }
@@ -686,7 +739,7 @@ impl<'a> Home<'a> {
     // Who answers comes first, so that a sign-in to renew cannot hide that a paid key is spent.
     fn running(&self) -> Headline {
         let stands_in = self.on_a_paid_key().or_else(|| self.on_another_vendor());
-        let Some(task) = self.lost_sign_in().or_else(|| self.ending_sign_in()) else {
+        let Some(task) = self.lost_account().or_else(|| self.ending_sign_in()) else {
             return stands_in.unwrap_or_else(|| self.calm());
         };
         let mut headline = stands_in.unwrap_or_else(|| {
@@ -697,17 +750,17 @@ impl<'a> Home<'a> {
                 "Ready."
             };
             let headline = Headline::new(task.tone, title);
-            if task.line.is_some() {
-                headline
-            } else {
+            if task.lines.is_empty() {
                 headline
                     .line(working.unwrap_or_else(|| self.nobody_works()))
                     .lines(self.moved())
+            } else {
+                headline
             }
         });
         headline.tone = task.tone;
         headline.title.push(task.sentence);
-        headline.lines(task.line).action(task.button)
+        headline.lines(task.lines).action(task.button)
     }
 
     fn on_a_paid_key(&self) -> Option<Headline> {
@@ -831,14 +884,9 @@ pub(crate) fn today(facts: &Facts) -> Option<String> {
     let requests = usize::try_from(day.questions).unwrap_or(0);
     let were = if requests == 1 { "was" } else { "were" };
     let moved = after_a_move(day);
-    // While agents stand still, a count of failures would argue with the headline.
-    let failed = match day.failed {
-        _ if facts.view.has_stopped_agents() => String::new(),
-        0 => " None failed.".to_owned(),
-        n => format!(" {n} failed."),
-    };
+    let failed = failures(facts, 0).unwrap_or_else(|| "None failed.".to_owned());
     Some(format!(
-        "Today {} {were} answered{moved}.{failed}",
+        "Today {} {were} answered{moved}. {failed}",
         plural(requests, "request")
     ))
 }

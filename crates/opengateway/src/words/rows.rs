@@ -1,11 +1,14 @@
 use super::Facts;
-use super::home::{Home, State, Tone, has_a_key, limit_name};
+use super::home::{Home, State, Tone, has_a_key, limit_name, said};
 use super::time::plural;
 use super::{CLAUDE_CODE, CODEX};
 use crate::book::{Doing, PaidUse, Seen, Working};
 use crate::decide::{AccountId, Kind, Why};
 
 const AN_HOUR: i64 = 3_600_000;
+
+// Also true for a program that asks for a model which no plan may give it.
+pub(crate) const PAID: &str = "Paid, only for what your plans cannot give";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Meter {
@@ -84,16 +87,34 @@ fn paid_note(paid: Option<&PaidUse>) -> String {
         return "not used today".to_owned();
     };
     let count = usize::try_from(paid.questions).unwrap_or(0);
-    let for_whom = paid.asked_by.first().map_or_default(|(program, model)| {
-        match (program.as_str(), family(model)) {
-            (CLAUDE_CODE, "Claude") | (CODEX, "GPT") => format!(", for {program}"),
-            (_, family) => format!(", for {program} asking for {family}"),
+    let mut whom: Vec<String> = Vec::new();
+    for (program, model) in &paid.asked_by {
+        let who = match (program.as_str(), family(model)) {
+            (CLAUDE_CODE, "Claude") | (CODEX, "GPT") => program.clone(),
+            (_, family) => format!("{program} asking for {family}"),
+        };
+        if !whom.contains(&who) {
+            whom.push(who);
         }
-    });
+    }
+    let for_whom = match whom.as_slice() {
+        [] => String::new(),
+        [only] => format!(", for {only}"),
+        [first, second] => format!(", for {first} and {second}"),
+        [first, others @ ..] => format!(", for {first} and {} others", others.len()),
+    };
     format!("{} today{for_whom}", plural(count, "request"))
 }
 
 impl Home<'_> {
+    fn vendors_words(&self, seen: &Seen, why: Why, since: i64) -> Option<String> {
+        let words = said(self.facts, seen, why, since)?;
+        Some(format!(
+            "{}\u{2019}s words: \u{201c}{words}\u{201d}",
+            seen.account.company()
+        ))
+    }
+
     fn row(&self, seen: &Seen, state: State) -> Row {
         let clock = self.clock();
         let account = &seen.account;
@@ -132,14 +153,22 @@ impl Home<'_> {
                 }
                 .into();
                 row.note = format!("since {}", clock.when(since));
+                row.about
+                    .extend(self.vendors_words(seen, Why::SignIn, since));
             }
             State::Refused { since } => {
-                row.tone = Tone::Out;
+                row.tone = Tone::Act;
                 row.status = format!("Refused since {}", clock.when(since));
+                row.about
+                    .extend(self.vendors_words(seen, Why::Refused, since));
             }
             State::NoMoney => {
                 row.tone = Tone::Act;
                 row.status = "No money left".into();
+                row.about.push(format!(
+                    "Add money at {}. The key answers again within a minute.",
+                    account.company()
+                ));
             }
             State::UsedUp { until, window } => {
                 row.tone = Tone::Out;
@@ -211,6 +240,13 @@ impl Home<'_> {
                     format!("Last used {day} at {}.", clock.time(paid.last_at))
                 },
             ));
+        }
+        if account.kind == Kind::AnthropicKey {
+            row.about.push(
+                "Claude plans serve only Claude Code, so this key answers other programs that ask \
+                 for Claude."
+                    .to_owned(),
+            );
         }
         if let Some(other) = &account.other
             && state != State::Free

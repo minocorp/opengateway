@@ -51,6 +51,7 @@ ul{list-style:none;margin:0;padding:0}
 .resume{position:absolute;right:28px;top:8px}
 .resume button{min-height:40px;font-size:14px}
 .today{margin:28px 0 14px;color:var(--dim)}
+.version{margin:36px 0 0;color:var(--dim);font-size:13px}
 .ev li{display:grid;grid-template-columns:3.5em 1fr;column-gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
 .ev time{color:var(--dim)}
 .ev p{margin:0}

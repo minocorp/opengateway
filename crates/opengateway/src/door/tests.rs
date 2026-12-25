@@ -537,7 +537,8 @@ async fn accounts_are_added_renamed_paused_and_removed() {
              127.0.0.1&nbsp;<b>C</b> can answer.",
         )
         .has("steps in with glm-9")
-        .has("Paid, only when no plan can answer")
+        .has("Paid, only for what your plans cannot give")
+        .has(concat!("OpenGateway ", env!("CARGO_PKG_VERSION")))
         .has("/join/");
 
     lab.post("/admin/account/1/rename", &[("name", "work")])
@@ -787,6 +788,9 @@ async fn the_commands_ask_the_running_server() {
     let log = ask(&["log"]).await.unwrap();
     assert_eq!(log, "Nothing has happened yet.\n");
     listening.abort();
+    let help = command(&["--help".to_owned()]).unwrap();
+    assert!(help.starts_with(concat!("OpenGateway ", env!("CARGO_PKG_VERSION"), "\n")));
+    assert!(help.contains("opengateway serve --listen <address>"));
     let gone = lab.folder.join("nowhere");
     let error = terminal::ask(&gone, &[]).unwrap_err().to_string();
     assert!(error.contains("opengateway serve"), "{error}");

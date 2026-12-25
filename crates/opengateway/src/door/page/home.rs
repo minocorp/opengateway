@@ -263,9 +263,8 @@ fn body(
     });
     let paid = (!accounts.paid.is_empty()).then(|| {
         html(
-            "<section class=\"paid\"><h2>Paid, only when no plan can answer</h2><ul>{}</ul>\
-             </section>",
-            &[&list(&accounts.paid)],
+            "<section class=\"paid\"><h2>{}</h2><ul>{}</ul></section>",
+            &[&rows::PAID, &list(&accounts.paid)],
         )
     });
     let today = home::today(facts).map(|line| html("<p class=\"today\">{}</p>", &[&line]));
@@ -279,7 +278,7 @@ fn body(
         )
     });
     let body = html(
-        "<div class=\"home n{}\">{}{}{}{}{}{}</div>",
+        "<div class=\"home n{}\">{}{}{}{}{}{}<p class=\"version\">OpenGateway {}</p></div>",
         &[
             &widest,
             &notice(facts, shown),
@@ -288,6 +287,7 @@ fn body(
             &paid,
             &today,
             &nav,
+            &env!("CARGO_PKG_VERSION"),
         ],
     );
     Ok((title, body))
