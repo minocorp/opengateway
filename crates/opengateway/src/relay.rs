@@ -485,7 +485,8 @@ impl Relay {
         } else {
             PATIENCE_WITHOUT_STREAM
         };
-        let whole_history = sealed::len(ask.api, &ask.body);
+        // Reads all of the question, so only a conversation that has moved pays for it.
+        let whole_history = || sealed::len(ask.api, &ask.body);
         let mut cannot_read = Vec::new();
         let mut last_words: Option<Said> = None;
         let mut unsealed = Vec::new();
@@ -580,9 +581,14 @@ impl Relay {
                 .as_deref()
                 .and_then(|id| self.book.conversation(id));
             let sealed_from = match &conversation {
-                _ if unsealed.contains(&id) => whole_history,
-                Some(c) if c.account != id && vendor::seals(account.kind) => whole_history,
-                Some(c) if c.account == id && c.sealed_from <= whole_history => c.sealed_from,
+                _ if unsealed.contains(&id) => whole_history(),
+                Some(c) if c.account != id && vendor::seals(account.kind) => whole_history(),
+                Some(c) if c.account == id && c.sealed_from > 0 => {
+                    // A shorter history is another one.
+                    Some(c.sealed_from)
+                        .filter(|from| *from <= whole_history())
+                        .unwrap_or(0)
+                }
                 _ => 0,
             };
             let is_new_here = conversation.as_ref().is_some_and(|c| c.account != id);
