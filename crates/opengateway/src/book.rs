@@ -625,9 +625,9 @@ impl Book {
     pub(crate) fn sign_in_again(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<()> {
         self.renew(id, sign_in)?;
         let mut state = locked(&self.state);
-        state
-            .outs
-            .retain(|out| out.account != id || !matches!(out.why, Why::SignIn | Why::Refused));
+        state.outs.retain(|out| {
+            out.account != id || matches!(out.why, Why::Limit | Why::Outage | Why::Silent)
+        });
         self.save_outs(&state);
         let label = state.label(id);
         drop(state);
@@ -663,6 +663,14 @@ impl Book {
         if let Some(account) = self.edit(id, |account| account.paused = paused) {
             accounts::save_account(&locked(&self.db), &account)?;
             self.settle()?;
+            if !paused {
+                // The owner wants it tried again. Only what the vendor named an end for stands.
+                let mut state = locked(&self.state);
+                state
+                    .outs
+                    .retain(|out| out.account != id || out.time_is_named);
+                self.save_outs(&state);
+            }
             let account = account.label();
             self.happened(if paused {
                 Event::Paused { account }
