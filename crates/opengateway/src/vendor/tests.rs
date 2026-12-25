@@ -78,6 +78,25 @@ fn a_chatgpt_plan_names_its_limit_in_the_body() {
 }
 
 #[test]
+fn a_time_beyond_every_date_is_no_time() {
+    for time in ["1e300", "inf", "NaN", "-1"] {
+        let headers = headers(&[("retry-after", time)]);
+        let body = json!({ "error": { "type": "usage_limit_reached", "resets_at": i64::MAX } });
+        assert_eq!(
+            refusal(Kind::ChatGptPlan, 429, &headers, &body, NOW),
+            limit(None, None, false),
+            "{time}"
+        );
+        let go = json!({ "error": { "type": "GoUsageLimitError" } });
+        assert_eq!(
+            refusal(Kind::OtherPlan, 429, &headers, &go, NOW),
+            limit(None, None, false),
+            "{time}"
+        );
+    }
+}
+
+#[test]
 fn an_empty_balance_is_no_invalid_question() {
     let anthropic = json!({ "error": { "type": "invalid_request_error",
         "message": "Your credit balance is too low to access the Anthropic API." } });
@@ -114,6 +133,10 @@ fn a_refused_sign_in_a_refused_account_and_a_refused_question_differ() {
         Verdict::Out(Trouble::Refused)
     );
     assert_eq!(verdict(plan, 400, &invalid), Verdict::Invalid);
+    assert_eq!(
+        verdict(plan, 302, &Value::Null),
+        Verdict::Out(Trouble::Outage)
+    );
 }
 
 #[test]

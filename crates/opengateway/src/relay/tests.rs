@@ -14,8 +14,10 @@ use crate::book::{Other, Secret, SignIn};
 use crate::decide::Kind;
 
 const HANGS: u16 = 0;
-// A header of the fake vendor alone: after what is scripted, the answer neither goes on nor ends.
+// Headers of the fake vendor alone: after what is scripted, the answer neither goes on nor ends.
 const STAYS_OPEN: &str = "x-stays-open";
+// The answer comes after more than a second.
+const IS_SLOW: &str = "x-is-slow";
 
 struct Reply {
     status: u16,
@@ -75,7 +77,11 @@ async fn vendor(
         headers: Vec::new(),
         body: "nothing was scripted".to_owned(),
     });
-    let is_open = reply.headers.iter().any(|(name, _)| *name == STAYS_OPEN);
+    let has = |wanted| reply.headers.iter().any(|(name, _)| *name == wanted);
+    let is_open = has(STAYS_OPEN);
+    if has(IS_SLOW) {
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+    }
     let mut response = Response::builder().status(reply.status);
     for (name, value) in reply.headers {
         response = response.header(name, value);
@@ -149,25 +155,9 @@ impl Lab {
     }
 
     async fn ask(&self, api: Api, headers: &[(&'static str, &str)], body: &Value) -> (u16, String) {
-        let mut map = HeaderMap::new();
-        for (name, value) in headers {
-            map.insert(*name, value.parse().unwrap());
-        }
-        let arrived = Arrived {
-            api,
-            computer: Computer {
-                id: 1,
-                name: "macbook".to_owned(),
-                role: Role::Computer,
-                key_hash: [0; 32],
-                zone: None,
-            },
-            address: "http://gateway".to_owned(),
-            query: String::new(),
-            headers: map,
-            body: body.to_string().into(),
-        };
-        let response = Arc::clone(&self.relay).ask(arrived).await;
+        let response = Arc::clone(&self.relay)
+            .ask(arrived(api, headers, body))
+            .await;
         let status = response.status().as_u16();
         let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -185,6 +175,27 @@ impl Lab {
 
     fn last_seen(&self) -> Seen {
         self.vendor.seen.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+fn arrived(api: Api, headers: &[(&'static str, &str)], body: &Value) -> Arrived {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        map.insert(*name, value.parse().unwrap());
+    }
+    Arrived {
+        api,
+        computer: Computer {
+            id: 1,
+            name: "macbook".to_owned(),
+            role: Role::Computer,
+            key_hash: [0; 32],
+            zone: None,
+        },
+        address: "http://gateway".to_owned(),
+        query: String::new(),
+        headers: map,
+        body: body.to_string().into(),
     }
 }
 
@@ -343,6 +354,52 @@ async fn another_vendor_goes_on_and_says_who_it_is() {
     assert_eq!(seen.json()["model"], "gpt-x");
     let agent = header(&seen.headers, "user-agent").unwrap();
     assert!(agent.starts_with("opengateway/"), "{agent}");
+}
+
+#[tokio::test]
+async fn accounts_that_fail_in_turns_do_not_hold_a_question_for_ever() {
+    let lab = Lab::new("turns", &PLANS[..2]).await;
+    // Out for the shortest time, a second, which is over when the next one has failed.
+    let until = (crate::now() / 1_000).to_string();
+    let limit = |more| Reply {
+        headers: vec![
+            ("anthropic-ratelimit-unified-status", "rejected".to_owned()),
+            ("anthropic-ratelimit-unified-reset", until.clone()),
+            (more, String::new()),
+        ],
+        ..refuses(429, &Value::Null)
+    };
+    lab.script("A", vec![limit("x-none"), claude_says("too late")]);
+    lab.script("B", vec![limit(IS_SLOW)]);
+    let mut ask = read(arrived(Api::Messages, &CLAUDE_CODE, &question("claude-x"))).unwrap();
+    ask.asker.asked = Instant::now().checked_sub(PATIENCE).unwrap();
+    let response = lab.relay.answer(&ask).await;
+    assert_eq!(response.status(), 529);
+    assert_eq!(lab.asked(), ["A", "B"]);
+}
+
+#[tokio::test]
+async fn a_page_that_refuses_the_question_is_put_in_the_agents_error_form() {
+    for (page, message) in [
+        ("<html>Too Large</html>", "<html>Too Large</html>"),
+        (
+            "",
+            "The vendor refused this question with status 413 and no words.",
+        ),
+    ] {
+        let lab = Lab::new("page-refuses", &PLANS).await;
+        let reply = Reply {
+            status: 413,
+            headers: Vec::new(),
+            body: page.to_owned(),
+        };
+        lab.script("A", vec![reply]);
+        let (status, text) = lab.claude().await;
+        assert_eq!(status, 413);
+        let error: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["error"]["message"], message);
+    }
 }
 
 #[tokio::test]

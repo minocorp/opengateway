@@ -340,4 +340,26 @@ mod tests {
         assert!(new.contains("experimental_bearer_token = \"og_k\""));
         assert!(!new.contains("model_provider = \"openai\""));
     }
+
+    #[test]
+    fn codex_keeps_the_comments_around_what_is_replaced() {
+        let present = "# mine\nmodel_provider = \"openai\" # until July\n\n\
+            # the gateway\n[model_providers.opengateway] # here\nname = \"Old\"\n\n[tui]\n";
+        let new = codex(present, "http://gate:8787", "og_k").unwrap();
+        assert!(
+            new.starts_with("# mine\nmodel_provider = \"opengateway\" # until July\n"),
+            "{new}"
+        );
+        assert!(
+            new.contains("# the gateway\n[model_providers.opengateway] # here\n"),
+            "{new}"
+        );
+        assert!(new.ends_with("[tui]\n"), "{new}");
+    }
+
+    #[test]
+    fn codex_joins_twice_in_a_table_of_one_line() {
+        let once = codex("model_providers = {   }\n", "http://a", "k").unwrap();
+        assert_eq!(codex(&once, "http://a", "k").unwrap(), once);
+    }
 }

@@ -220,6 +220,59 @@ fn parts_of_reasoning_are_not_taken_for_text() {
 }
 
 #[test]
+fn items_written_at_once_reach_every_client_whole_and_in_order() {
+    let call = |arguments: &str| json!({ "type": "function_call", "call_id": "c", "name": "add", "arguments": arguments });
+    let text = |delta: &str| json!({ "type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": delta });
+    let upstream = frames(&[
+        json!({ "type": "response.created", "response": { "id": "r", "model": "m" } }),
+        text("one "),
+        json!({ "type": "response.output_item.added", "output_index": 1, "item": call("") }),
+        json!({ "type": "response.function_call_arguments.delta", "output_index": 1, "delta": "{\"a\":" }),
+        text("two"),
+        json!({ "type": "response.function_call_arguments.delta", "output_index": 1, "delta": "1}" }),
+        json!({ "type": "response.output_item.done", "output_index": 1, "item": call("{\"a\":1}") }),
+        json!({ "type": "response.output_item.done", "output_index": 0, "item":
+            { "type": "message", "content": [{ "type": "output_text", "text": "one two" }] } }),
+        json!({ "type": "response.completed", "response": {} }),
+    ]);
+    let claude = events(&streamed(Api::Messages, Vendor::ChatGpt, &upstream));
+    let said: Vec<_> = claude
+        .iter()
+        .filter(|event| event["type"].as_str().unwrap().starts_with("content"))
+        .map(|event| {
+            let delta = &event["delta"];
+            let text = delta["text"].as_str().or(delta["partial_json"].as_str());
+            (event["index"].as_u64().unwrap(), text)
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (0, None),
+            (0, Some("one ")),
+            (0, Some("two")),
+            (0, None),
+            (1, None),
+            (1, Some("{\"a\":1}")),
+            (1, None),
+        ]
+    );
+    let codex = events(&streamed(Api::Responses, Vendor::ChatGpt, &upstream));
+    let output = &codex.last().unwrap()["response"]["output"];
+    assert_eq!(output[0]["type"], "message");
+    assert_eq!(output[1]["type"], "function_call");
+}
+
+#[test]
+fn usage_beyond_every_number_is_the_highest_number() {
+    let mut answer = claude_answer();
+    answer["usage"]["input_tokens"] = json!(u64::MAX);
+    let usage = &whole(Api::Responses, Vendor::Messages, &answer)["usage"];
+    assert_eq!(usage["input_tokens"], u64::MAX);
+    assert_eq!(usage["total_tokens"], u64::MAX);
+}
+
+#[test]
 fn an_unknown_item_fails_the_stream_instead_of_vanishing() {
     let upstream = frames(&[
         json!({ "type": "response.output_item.done", "output_index": 0, "item": { "type": "hologram" } }),
