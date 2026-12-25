@@ -133,6 +133,7 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let text = String::from_utf8_lossy(&body);
         assert!(text.starts_with("event: ping"), "{text}");
+        assert!(text.contains("event: error"), "{text}");
         assert!(text.contains("\"used up\""), "{text}");
     }
 
@@ -146,5 +147,30 @@ mod tests {
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let text = String::from_utf8_lossy(&body);
         assert_eq!(text.matches("event: keepalive").count(), 2, "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_long_in_coming_is_waited_for_with_signs_of_life() {
+        let work = Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            event_stream(Body::from("data: 1\n\n"))
+        });
+        let body = to_bytes(open(Api::Messages, work).into_body(), 4096).await;
+        let ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        assert_eq!(body.unwrap(), format!("{}data: 1\n\n", ping.repeat(3)));
+    }
+
+    #[tokio::test]
+    async fn an_ending_says_whether_asking_again_may_help() {
+        let ends = async |status, body: &'static str| {
+            let refusal = Response::builder().status(status).body(Body::from(body));
+            let ending = ending(Api::Messages, refusal.unwrap()).await;
+            String::from_utf8(ending.to_vec()).unwrap()
+        };
+        let invalid = ends(400, r#"{"error":{"message":"ids"}}"#).await;
+        assert!(invalid.contains("invalid_request_error"), "{invalid}");
+        let unknown = ends(502, "<html>").await;
+        assert!(unknown.contains("api_error"), "{unknown}");
+        assert!(unknown.contains("No account answered."), "{unknown}");
     }
 }

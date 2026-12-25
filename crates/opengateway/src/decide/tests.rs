@@ -328,3 +328,64 @@ fn an_account_that_cannot_read_or_is_paused_is_left_out() {
     };
     assert_eq!(decide(&long, &accounts, &[], 0), send(P));
 }
+
+#[test]
+fn every_trouble_lasts_as_long_as_its_kind_does() {
+    let unnamed = Trouble::Limit {
+        until: None,
+        window_minutes: None,
+        this_model: false,
+    };
+    for (trouble, expected) in [
+        (unnamed, [15 * MINUTE; 4]),
+        (Trouble::NoMoney, [15 * MINUTE; 4]),
+        (Trouble::Silent, [MINUTE; 4]),
+        (Trouble::Outage, [5_000, 10_000, 20_000, 40_000]),
+        (
+            Trouble::SignIn,
+            [MINUTE, 2 * MINUTE, 4 * MINUTE, 8 * MINUTE],
+        ),
+        (
+            Trouble::Refused,
+            [MINUTE, 2 * MINUTE, 4 * MINUTE, 8 * MINUTE],
+        ),
+    ] {
+        let mut outs = Vec::new();
+        let mut now = 0;
+        let lasted = expected.map(|_| {
+            fail(&mut outs, A, trouble, now, now);
+            let began = now;
+            now = outs[0].until;
+            now - began
+        });
+        assert_eq!(lasted, expected, "{trouble:?}");
+    }
+}
+
+#[test]
+fn a_knock_reaches_only_the_account_it_was_meant_for() {
+    let mut used_up = outs(&[(A, limit(1_000_000)), (B, limit(1_000_000))]);
+    knocked(&mut used_up, A, 45_000);
+    assert_eq!(decide(&claude(), &accounts(), &used_up, 45_000), knock(B));
+}
+
+#[test]
+fn nobody_knocks_at_an_account_whose_sign_in_is_refused_too() {
+    let plans = [account(A, Kind::ClaudePlan), account(C, Kind::ChatGptPlan)];
+    let of_one_model = Trouble::Limit {
+        until: Some(1_000_000),
+        window_minutes: None,
+        this_model: true,
+    };
+    let mut out = outs(&[(A, of_one_model)]);
+    assert_eq!(decide(&claude(), &plans, &out, 50_000), knock(A));
+    fail(&mut out, A, Trouble::SignIn, 1, 1);
+    assert_eq!(decide(&claude(), &plans, &out, 50_000), send(C));
+}
+
+#[test]
+fn a_paid_key_is_not_knocked_at() {
+    let accounts = [account(P, Kind::AnthropicKey), account(6, Kind::OpenAiKey)];
+    let used_up = outs(&[(P, limit(1_000_000))]);
+    assert_eq!(decide(&claude(), &accounts, &used_up, 900_000), send(6));
+}

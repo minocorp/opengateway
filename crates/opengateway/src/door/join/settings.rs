@@ -258,6 +258,7 @@ mod tests {
         assert_eq!(parsed["env"].get("ANTHROPIC_API_KEY"), None);
         assert_eq!(parsed["env"].get("CLAUDE_CODE_USE_BEDROCK"), None);
         assert_eq!(parsed["env"]["A"], "1");
+        assert!(new.ends_with("}\n"), "{new}");
     }
 
     #[test]

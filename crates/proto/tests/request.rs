@@ -238,6 +238,10 @@ fn effort_is_mapped_to_a_level_the_vendor_has() {
     assert_eq!(asked("minimal"), "low");
     assert_eq!(asked("xhigh"), "xhigh");
     assert_eq!(asked("ultra"), "max");
+    let mut body = codex(&json!("hi"));
+    body["reasoning"] = json!({ "effort": "ultra" });
+    let (_, notes) = sent(Api::Responses, Vendor::Messages, &body);
+    assert_eq!(notes, ["effort adjusted"]);
 
     let mut body = claude(&hello());
     body["output_config"] = json!({ "effort": "max" });
@@ -391,8 +395,10 @@ fn structured_output_crosses_both_ways() {
     assert_eq!(body["text"]["format"]["name"], "response");
 
     let mut body = codex(&json!("hi"));
-    body["text"] = json!({ "format": { "type": "json_schema", "name": "n", "schema": schema, "strict": true } });
-    let (body, _) = sent(Api::Responses, Vendor::Messages, &body);
+    body["text"] = json!({ "format": { "type": "json_schema", "name": "n", "schema": schema,
+        "strict": true, "description": "d", "shiny": 1 } });
+    let (body, notes) = sent(Api::Responses, Vendor::Messages, &body);
+    assert_eq!(notes, ["dropped text.format.shiny"]);
     assert_eq!(body["output_config"]["format"]["schema"], schema);
 }
 
@@ -425,4 +431,111 @@ fn only_the_chatgpt_backend_goes_without_a_limit_and_always_streams() {
 fn a_messages_vendor_always_gets_a_limit() {
     let (body, _) = sent(Api::Responses, Vendor::Messages, &codex(&json!("hi")));
     assert_eq!(body["max_tokens"], 32_000);
+}
+
+#[test]
+fn the_choice_of_a_tool_crosses_both_ways() {
+    let mut body = claude(&hello());
+    body["tools"] = json!([{ "name": "a", "input_schema": { "type": "object" } }]);
+    let mut to_gpt = |choice: Value| {
+        body["tool_choice"] = choice;
+        let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+        let parallel = body["parallel_tool_calls"].clone();
+        (body["tool_choice"].clone(), parallel, notes.join("; "))
+    };
+    let limit = "dropped max_tokens";
+    for (choice, expected) in [
+        (json!({ "type": "auto" }), json!("auto")),
+        (json!({ "type": "none" }), json!("none")),
+        (json!({ "type": "any" }), json!("required")),
+        (
+            json!({ "type": "tool", "name": "a" }),
+            json!({ "type": "function", "name": "a" }),
+        ),
+    ] {
+        assert_eq!(to_gpt(choice), (expected, Value::Null, limit.to_owned()));
+    }
+    let (choice, parallel, _) =
+        to_gpt(json!({ "type": "auto", "disable_parallel_tool_use": true }));
+    assert_eq!((choice, parallel), (json!("auto"), json!(false)));
+    let (choice, _, notes) = to_gpt(json!({ "type": "new", "shiny": 1 }));
+    assert_eq!(choice, Value::Null);
+    assert_eq!(notes, "dropped max_tokens, tool_choice, tool_choice.shiny");
+
+    let mut body = codex(&json!("hi"));
+    body["tools"] = json!([{ "type": "function", "name": "a" }]);
+    let mut to_claude = |choice: Value| {
+        body["tool_choice"] = choice;
+        let (body, notes) = sent(Api::Responses, Vendor::Messages, &body);
+        (body["tool_choice"].clone(), notes.join("; "))
+    };
+    for (choice, expected) in [
+        (json!("auto"), json!({ "type": "auto" })),
+        (json!("none"), json!({ "type": "none" })),
+        (json!("required"), json!({ "type": "any" })),
+        (
+            json!({ "type": "function", "name": "a" }),
+            json!({ "type": "tool", "name": "a" }),
+        ),
+        (
+            json!({ "type": "function", "name": "gone" }),
+            json!({ "type": "auto" }),
+        ),
+    ] {
+        assert_eq!(to_claude(choice), (expected, String::new()));
+    }
+    assert_eq!(
+        to_claude(json!({ "type": "new" })),
+        (Value::Null, "dropped tool_choice".to_owned())
+    );
+}
+
+#[test]
+fn what_is_left_out_of_any_part_of_a_question_is_named() {
+    let text = json!({ "type": "text", "media_type": "text/plain", "data": "b" });
+    let mut body = claude(&json!([
+        { "role": "user", "content": [
+            { "type": "document", "source": text, "new_in_document": 1 },
+        ] },
+        { "role": "assistant", "content": [
+            { "type": "tool_use", "id": "t", "name": "a", "input": {}, "new_in_call": 1 },
+        ] },
+        { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t", "new_in_result": 1, "content": [
+                { "type": "tool_reference", "tool_name": "b", "new_in_reference": 1 },
+            ] },
+        ] },
+        { "role": "system", "content": [{ "type": "text", "text": "x", "new_in_system": 1 }] },
+    ]));
+    let format = json!({ "type": "json_schema", "schema": {}, "new_in_format": 1 });
+    body["output_config"] = json!({ "format": format });
+    body["thinking"] = json!({ "type": "new" });
+    body["tools"] = json!([{ "type": "web_search_20250305", "name": "web_search" }]);
+    let (_, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+    assert_eq!(
+        notes,
+        [
+            "dropped content.new_in_call, content.new_in_document, content.new_in_reference, \
+             content.new_in_result, content.new_in_system, max_tokens, \
+             output_config.format.new_in_format, thinking, tools.web_search_20250305"
+        ]
+    );
+}
+
+#[test]
+fn an_earlier_call_keeps_its_kind_and_its_whole_name() {
+    let body = codex(&json!([
+        { "type": "custom_tool_call", "call_id": "c", "name": "patch", "input": "*** Begin" },
+        { "type": "custom_tool_call_output", "call_id": "c", "output": "ok" },
+        { "type": "function_call", "call_id": "f", "name": "add", "namespace": "mcp__lab",
+            "arguments": "{}" },
+    ]));
+    let (gpt, _) = sent(Api::Responses, Vendor::ChatGpt, &body);
+    let input = &gpt["input"];
+    assert_eq!(input[0]["type"], "custom_tool_call");
+    assert_eq!(input[0]["input"], "*** Begin");
+    assert_eq!(input[1]["type"], "custom_tool_call_output");
+    let (claude, _) = sent(Api::Responses, Vendor::Messages, &body);
+    let last = claude["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["content"][0]["name"], "mcp__lab__add");
 }

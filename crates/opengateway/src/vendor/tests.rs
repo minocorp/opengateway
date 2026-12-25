@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::book::{Other, Secret, SignIn};
 
 const NOW: i64 = 1_800_000_000_000;
 
@@ -10,6 +11,35 @@ fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         set(&mut headers, name, value);
     }
     headers
+}
+
+fn account(kind: Kind) -> Account {
+    Account {
+        id: 1,
+        name: "A".to_owned(),
+        kind,
+        sign_in: SignIn {
+            token: Secret::new("token"),
+            refresh: None,
+            expires_at: None,
+            identity: Some("acct".to_owned()),
+        },
+        other: None,
+        paused: false,
+    }
+}
+
+fn of_another_vendor(address: &str) -> Account {
+    Account {
+        other: Some(Other {
+            vendor: "Other".to_owned(),
+            address: address.to_owned(),
+            models: Vec::new(),
+            steps_in_with: String::new(),
+            reads: 0,
+        }),
+        ..account(Kind::OtherPlan)
+    }
 }
 
 fn verdict(kind: Kind, status: u16, body: &Value) -> Verdict {
@@ -48,6 +78,7 @@ fn a_claude_plan_names_its_limit_in_headers() {
         refused("seven_day_opus", "allowed"),
         limit(until, Some(10_080), true)
     );
+    assert_eq!(refused("overage", "allowed"), limit(until, None, false));
 }
 
 #[test]
@@ -140,6 +171,24 @@ fn other_plans_say_used_up_in_their_own_ways() {
         verdict(Kind::OtherPlan, 403, &kimi),
         limit(None, Some(300), false)
     );
+    let ended = json!({ "error": { "type": "access_terminated_error",
+        "message": "Your membership has ended." } });
+    assert_eq!(
+        verdict(Kind::OtherPlan, 403, &ended),
+        Verdict::Out(Trouble::Refused)
+    );
+    let says = |message: &str| {
+        let body = json!({ "error": { "type": "rate_limit_error", "message": message } });
+        verdict(Kind::OtherPlan, 429, &body)
+    };
+    assert_eq!(
+        says("You've reached your weekly usage limit."),
+        limit(None, Some(10_080), false)
+    );
+    assert_eq!(
+        says("The usage limit cannot be looked up now."),
+        Verdict::Out(Trouble::Outage)
+    );
     let zai = json!({ "error": { "type": "rate_limit_error",
         "message": "[1310][Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-12-28][id]" } });
     assert_eq!(
@@ -150,6 +199,18 @@ fn other_plans_say_used_up_in_their_own_ways() {
     assert_eq!(
         verdict(Kind::OtherPlan, 429, &minimax),
         limit(None, Some(300), true)
+    );
+    let of = |number: u32| {
+        let body = json!({ "error": { "code": number } });
+        verdict(Kind::OtherPlan, 429, &body)
+    };
+    assert_eq!(of(2067), limit(None, None, false));
+    assert_eq!(of(1113), Verdict::Out(Trouble::NoMoney));
+    assert_eq!(of(1309), Verdict::Out(Trouble::Refused));
+    let not_entitled = json!({ "error": { "type": "EntitlementError" } });
+    assert_eq!(
+        verdict(Kind::OtherPlan, 429, &not_entitled),
+        Verdict::Out(Trouble::Refused)
     );
     let busy = json!({ "error": { "code": "1305" } });
     assert_eq!(
@@ -188,19 +249,6 @@ fn what_is_left_comes_from_the_headers_of_an_answer() {
 
 #[test]
 fn only_credentials_change_on_the_agents_own_headers() {
-    let account = Account {
-        id: 1,
-        name: "A".to_owned(),
-        kind: Kind::ClaudePlan,
-        sign_in: crate::book::SignIn {
-            token: crate::book::Secret::new("sk-ant-oat01-x"),
-            refresh: None,
-            expires_at: None,
-            identity: None,
-        },
-        other: None,
-        paused: false,
-    };
     let from = headers(&[
         ("host", "gateway"),
         ("authorization", "Bearer og_secret"),
@@ -209,9 +257,9 @@ fn only_credentials_change_on_the_agents_own_headers() {
         ("cookie", "opengateway=secret"),
         ("x-forwarded-for", "10.0.0.1"),
     ]);
-    let sent = relayed_headers(&account, &from);
+    let sent = relayed_headers(&account(Kind::ClaudePlan), &from);
     assert_eq!(sent.len(), 3);
-    assert_eq!(text(&sent, "authorization"), "Bearer sk-ant-oat01-x");
+    assert_eq!(text(&sent, "authorization"), "Bearer token");
     assert_eq!(text(&sent, "anthropic-beta"), "context-1m,oauth-2025-04-20");
     assert_eq!(text(&sent, "user-agent"), "claude-cli/2.1.358");
 }
@@ -227,4 +275,162 @@ fn shares_of_one_account_do_not_reach_the_agent() {
     let answered = answer_headers(&from);
     assert_eq!(answered.len(), 1);
     assert_eq!(text(&answered, "request-id"), "req_1");
+}
+
+#[test]
+fn a_beta_the_agent_already_asks_for_is_not_asked_for_twice() {
+    let from = headers(&[("anthropic-beta", "oauth-2025-04-20, context-1m")]);
+    let sent = relayed_headers(&account(Kind::ClaudePlan), &from);
+    assert_eq!(
+        text(&sent, "anthropic-beta"),
+        "oauth-2025-04-20, context-1m"
+    );
+}
+
+#[test]
+fn a_translated_question_carries_what_its_vendor_wants() {
+    let sent = |account: &Account| {
+        let headers = own_headers(account, Some("s"));
+        let mut names: Vec<String> = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+            .filter(|line| !line.starts_with("content-type") && !line.starts_with("user-agent"))
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let version = "anthropic-version: 2023-06-01";
+    let bearer = "authorization: Bearer token";
+    assert_eq!(
+        sent(&account(Kind::ClaudePlan)),
+        ["anthropic-beta: oauth-2025-04-20", version, bearer]
+    );
+    assert_eq!(
+        sent(&account(Kind::AnthropicKey)),
+        [version, "x-api-key: token"]
+    );
+    assert_eq!(sent(&account(Kind::OpenAiKey)), [bearer]);
+    assert_eq!(
+        sent(&account(Kind::ChatGptPlan)),
+        [
+            bearer,
+            "chatgpt-account-id: acct",
+            "originator: opengateway",
+            "session-id: s"
+        ]
+    );
+    let go = of_another_vendor("https://opencode.ai/inference/go/anthropic");
+    assert_eq!(sent(&go), [version, bearer, "x-opencode-session: s"]);
+    let kimi = of_another_vendor("https://api.kimi.ai/coding");
+    assert_eq!(sent(&kimi), [version, bearer]);
+}
+
+#[test]
+fn every_vendor_is_asked_at_its_own_address() {
+    let vendors = Vendors::new().unwrap();
+    let go = of_another_vendor("https://opencode.ai/inference/go/anthropic");
+    let kimi = of_another_vendor("https://api.kimi.ai/coding");
+    for (account, asked, listed) in [
+        (
+            account(Kind::ClaudePlan),
+            "https://api.anthropic.com/v1/messages",
+            "https://api.anthropic.com/v1/models",
+        ),
+        (
+            account(Kind::ChatGptPlan),
+            "https://chatgpt.com/backend-api/codex/responses",
+            "https://chatgpt.com/backend-api/codex/models?client_version=0.180.0",
+        ),
+        (
+            account(Kind::OpenAiKey),
+            "https://api.openai.com/v1/responses",
+            "https://api.openai.com/v1/models",
+        ),
+        (
+            go,
+            "https://opencode.ai/inference/go/anthropic/v1/messages",
+            "https://opencode.ai/inference/go/v1/models",
+        ),
+        (
+            kimi,
+            "https://api.kimi.ai/coding/v1/messages",
+            "https://api.kimi.ai/coding/v1/models",
+        ),
+    ] {
+        assert_eq!(vendors.url(&account), asked);
+        assert_eq!(vendors.models_url(&account), listed);
+    }
+}
+
+#[test]
+fn a_model_of_another_plan_is_asked_in_the_dialect_of_who_made_it() {
+    for (model, vendor) in [
+        ("claude-haiku-5-5", translate::Vendor::Messages),
+        ("k3.2-flash", translate::Vendor::Kimi),
+        ("kimi-k3.1-pro", translate::Vendor::Kimi),
+        ("glm-5.4", translate::Vendor::OtherMessages),
+    ] {
+        assert_eq!(dialect(Kind::OtherPlan, model), vendor, "{model}");
+    }
+}
+
+#[test]
+fn a_chatgpt_plan_that_names_no_day_says_how_long() {
+    let body = json!({ "error": { "type": "usage_limit_reached" } });
+    let headers = headers(&[("retry-after", "90")]);
+    assert_eq!(
+        refusal(Kind::ChatGptPlan, 429, &headers, &body, NOW),
+        limit(Some(NOW + 90_000), None, false)
+    );
+}
+
+#[test]
+fn trouble_of_the_vendor_passes_and_trouble_with_the_plan_does_not() {
+    let plan = Kind::ChatGptPlan;
+    for status in [408, 409, 500, 503, 529] {
+        let passes = Verdict::Out(Trouble::Outage);
+        assert_eq!(verdict(plan, status, &Value::Null), passes, "{status}");
+    }
+    assert_eq!(verdict(plan, 404, &Value::Null), Verdict::Invalid);
+    let not_included = json!({ "error": { "type": "usage_not_included" } });
+    assert_eq!(
+        verdict(plan, 429, &not_included),
+        Verdict::Out(Trouble::Refused)
+    );
+}
+
+#[test]
+fn an_error_in_a_stream_of_anthropic_has_only_a_type() {
+    let of = |kind, name: &str| {
+        let data = json!({ "type": "error", "error": { "type": name, "message": "" } });
+        stream_refusal(kind, &data, NOW)
+    };
+    let plan = Kind::ClaudePlan;
+    assert_eq!(of(plan, "authentication_error"), Verdict::SignInRefused);
+    assert_eq!(of(plan, "permission_error"), Verdict::Out(Trouble::Refused));
+    assert_eq!(of(plan, "invalid_request_error"), Verdict::Invalid);
+    assert_eq!(of(plan, "billing_error"), Verdict::Out(Trouble::NoMoney));
+    assert_eq!(
+        of(Kind::OtherPlan, "GoUsageLimitError"),
+        limit(None, None, false)
+    );
+    let sealed = json!({ "error": { "message": "Invalid signature in thinking block" } });
+    assert_eq!(stream_refusal(plan, &sealed, NOW), Verdict::Sealed);
+}
+
+#[test]
+fn a_chatgpt_plan_says_what_is_left_of_its_windows() {
+    let headers = headers(&[
+        ("x-codex-primary-used-percent", "40.6"),
+        ("x-codex-primary-window-minutes", "300"),
+        ("x-codex-primary-reset-at", "1800003600"),
+    ]);
+    let seen = shares(Kind::ChatGptPlan, &headers, NOW).unwrap();
+    let left = Share {
+        window_minutes: 300,
+        left: 59,
+        ends_at: Some(NOW + 3_600_000),
+    };
+    assert_eq!(seen.windows, [left]);
+    assert_eq!(seen.extra_until, None);
 }

@@ -201,3 +201,34 @@ async fn done(
     };
     Ok(plain(StatusCode::OK, joined(&said)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_computer_is_known_by_its_name_with_or_without_a_number() {
+        let is_laptop = |name: &str| {
+            let computer = Computer {
+                id: 1,
+                name: name.to_owned(),
+                role: Role::Computer,
+                key_hash: [0; 32],
+                zone: None,
+            };
+            is_called(&computer, "laptop")
+        };
+        assert!(is_laptop("laptop") && is_laptop("laptop 2"));
+        assert!(!is_laptop("laptop pro") && !is_laptop("laptop2") && !is_laptop("desktop"));
+    }
+
+    #[test]
+    fn a_name_holds_nothing_that_could_mean_something_elsewhere() {
+        assert_eq!(
+            name_of(" mino's <mac> 책상.local-1_a "),
+            "minos mac 책상.local-1_a"
+        );
+        assert_eq!(name_of("$()"), "computer");
+        assert_eq!(name_of(&"a".repeat(99)).len(), LONGEST_COMPUTER_NAME);
+    }
+}

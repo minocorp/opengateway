@@ -723,3 +723,93 @@ async fn the_commands_ask_the_running_server() {
     let error = terminal::ask(&gone, &[]).unwrap_err().to_string();
     assert!(error.contains("opengateway serve"), "{error}");
 }
+
+#[tokio::test]
+async fn links_lead_to_where_the_owner_said_or_was() {
+    let lab = Lab::new("address").await;
+    let door = |public: Option<&str>, listen| {
+        Door::new(
+            Arc::clone(&lab.door.relay),
+            public.map(str::to_owned),
+            listen,
+        )
+    };
+    let said = door(Some("https://og.example/"), "10.0.0.1:8787");
+    let unsaid = door(None, "10.0.0.1:8787");
+    assert_eq!(door(None, "0.0.0.0:8787").address(), None);
+    assert_eq!(unsaid.address().unwrap(), "http://10.0.0.1:8787");
+
+    let host = |host: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", host.parse().unwrap());
+        headers
+    };
+    unsaid.is_reached(&host("127.0.0.1:8787")).unwrap();
+    assert_eq!(unsaid.address().unwrap(), "http://10.0.0.1:8787");
+    unsaid.is_reached(&host("gate:8787")).unwrap();
+    assert_eq!(unsaid.address().unwrap(), "http://gate:8787");
+    assert_eq!(said.address().unwrap(), "https://og.example");
+
+    assert_eq!(said.address_for(&host("gate:8787")), "http://gate:8787");
+    assert_eq!(said.address_for(&host("localhost")), "https://og.example");
+    assert_eq!(unsaid.address_for(&host("localhost")), "http://localhost");
+}
+
+#[tokio::test]
+async fn every_door_an_agent_knocks_at_answers_in_its_own_way() {
+    let mut lab = Lab::new("doors").await;
+    lab.sign_in().await;
+    lab.post("/admin/add/claude", &[("token", "sk-ant-oat01-AAA")])
+        .await
+        .goes_to("/admin/added/1");
+    lab.door
+        .book()
+        .add_computer("laptop", Role::Computer, "og_known", None)
+        .unwrap();
+    for path in ["/healthz", "/api/hello"] {
+        assert_eq!(lab.get(path).await.status, 200, "{path}");
+    }
+    let ask = |path: &str, key: &str, words: &str| {
+        let request = lab
+            .http
+            .post(format!("{}{path}", lab.at))
+            .bearer_auth(key)
+            .header("x-claude-code-session-id", "s")
+            .json(&json!({ "model": "claude-opus-5-6", "max_tokens": 1,
+                "messages": [{ "role": "user", "content": words }] }));
+        lab.send(request)
+    };
+    ask("/v1/messages/count_tokens", "og_known", "hi")
+        .await
+        .has("{\"input_tokens\":");
+    // Longer than what the web framework takes when nobody says otherwise.
+    let long = "word ".repeat(600_000);
+    let said = ask("/v1/messages", "og_known", &long).await;
+    assert_eq!(said.status, 200, "{}", said.body);
+    ask("/v1/messages", "og_unknown", "hi")
+        .await
+        .has("\"type\":\"authentication_error\"");
+    ask("/v1/responses", "og_unknown", "hi")
+        .await
+        .has("\"code\":\"invalid_api_key\"");
+}
+
+#[tokio::test]
+async fn settings_copied_from_another_computer_make_a_new_one() {
+    let lab = Lab::new("copied").await;
+    let book = lab.door.book();
+    book.add_computer("laptop", Role::Computer, "og_known", None)
+        .unwrap();
+    let join = async |name| {
+        let form = [("name", name), ("zone", "Asia/Seoul"), ("old", "og_known")];
+        let said = lab.post(&lab.line(), &form).await;
+        assert_eq!(said.status, 200, "{}", said.body);
+        book.whose_key(&said.body).unwrap()
+    };
+    assert_eq!(join("desktop").await.name, "desktop");
+    assert!(book.whose_key("og_known").is_some());
+    let again = join("laptop").await;
+    assert_eq!(again.name, "laptop");
+    assert_eq!(again.zone.as_deref(), Some("Asia/Seoul"));
+    assert!(book.whose_key("og_known").is_none());
+}

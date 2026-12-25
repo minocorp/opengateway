@@ -248,4 +248,43 @@ mod tests {
         let proxied = headers(&[("host", "og.example"), ("x-forwarded-proto", "https")]);
         assert_eq!(reached_at(&proxied).as_deref(), Some("https://og.example"));
     }
+
+    #[test]
+    fn letters_are_drawn_as_often_as_each_other() {
+        let drawn = random(LETTERS, 50_000).unwrap();
+        assert_eq!(drawn.len(), 50_000);
+        for letter in LETTERS {
+            let times = drawn.bytes().filter(|b| b == letter).count();
+            assert!((1_800..2_200).contains(&times), "{times}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_is_found_among_others() {
+        let both = headers(&[("cookie", "a=1; opengateway=k; b=2")]);
+        assert_eq!(cookie(&both, COOKIE), Some("k"));
+        assert_eq!(cookie(&both, "gateway"), None);
+    }
+
+    #[test]
+    fn a_cookie_given_over_https_never_leaves_it() {
+        let secure = headers(&[("x-forwarded-proto", "https")]);
+        assert!(keeps_cookie(&secure, "k").ends_with("; Secure"));
+        assert!(!keeps_cookie(&headers(&[]), "k").contains("Secure"));
+    }
+
+    #[test]
+    fn an_address_of_the_machine_itself_is_told_apart() {
+        for here in [
+            "http://localhost:8787",
+            "http://127.0.0.1",
+            "http://[::1]:1",
+        ] {
+            assert!(is_loopback(here), "{here}");
+        }
+        assert!(!is_loopback("http://gate:8787"));
+        let v6 = headers(&[("host", "[fd7a::1]:8787")]);
+        assert_eq!(reached_at(&v6).as_deref(), Some("http://[fd7a::1]:8787"));
+        assert_eq!(reached_at(&headers(&[("host", "")])), None);
+    }
 }

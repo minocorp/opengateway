@@ -300,3 +300,106 @@ fn errors_take_the_clients_form() {
         .join("\n")
     );
 }
+
+#[test]
+fn why_an_answer_ended_crosses_both_ways() {
+    let from_claude = |reason: &str| {
+        let mut answer = claude_answer();
+        answer["content"] = json!([]);
+        answer["stop_reason"] = json!(reason);
+        let answer = whole(Api::Responses, Vendor::Messages, &answer);
+        let why = answer["incomplete_details"]["reason"].clone();
+        (answer["status"].clone(), why)
+    };
+    for (reason, status, why) in [
+        ("end_turn", "completed", Value::Null),
+        ("stop_sequence", "completed", Value::Null),
+        ("max_tokens", "incomplete", json!("max_output_tokens")),
+        ("model_context_window_exceeded", "failed", Value::Null),
+        ("refusal", "completed", Value::Null),
+    ] {
+        assert_eq!(from_claude(reason), (json!(status), why), "{reason}");
+    }
+    let from_gpt = |reason: &str| {
+        let answer = json!({ "id": "r", "model": "m", "status": "incomplete", "output": [],
+            "incomplete_details": { "reason": reason } });
+        whole(Api::Messages, Vendor::ChatGpt, &answer)["stop_reason"].clone()
+    };
+    assert_eq!(from_gpt("max_output_tokens"), "max_tokens");
+    assert_eq!(from_gpt("content_filter"), "refusal");
+}
+
+#[test]
+fn a_stream_that_names_no_model_is_the_stand_ins() {
+    let mut upstream = claude_stream();
+    upstream[0].data = upstream[0].data.replace("claude-opus-5-6", "");
+    let stream = events(&streamed(Api::Messages, Vendor::Messages, &upstream));
+    assert_eq!(stream[0]["message"]["model"], "stand-in");
+    let collected = collected(Api::Messages, Vendor::Messages, &upstream).unwrap();
+    assert_eq!(collected["model"], "stand-in");
+}
+
+#[test]
+fn what_a_vendor_says_only_at_the_beginning_or_the_end_is_not_lost() {
+    let start = json!({ "type": "message_start", "message": { "id": "m", "model": "m" } });
+    let block = |index: u32, block: Value| {
+        [
+            json!({ "type": "content_block_start", "index": index, "content_block": block }),
+            json!({ "type": "content_block_stop", "index": index }),
+        ]
+    };
+    let mut claude = vec![start];
+    claude.extend(block(0, json!({ "type": "text", "text": "hi" })));
+    claude.extend(block(
+        1,
+        json!({ "type": "tool_use", "id": "t", "name": "add", "input": { "a": 1 } }),
+    ));
+    claude.push(json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }));
+    claude.push(json!({ "type": "message_stop" }));
+    let said = json!({ "type": "message", "content": [{ "type": "output_text", "text": "hi" }] });
+    let called =
+        json!({ "type": "function_call", "call_id": "t", "name": "add", "arguments": "{\"a\":1}" });
+    let gpt = [
+        json!({ "type": "response.created", "response": { "id": "m", "model": "m" } }),
+        json!({ "type": "response.output_item.done", "output_index": 0, "item": said }),
+        json!({ "type": "response.output_item.done", "output_index": 1, "item": called }),
+        json!({ "type": "response.completed", "response": { "status": "completed" } }),
+    ];
+    for (vendor, upstream) in [
+        (Vendor::Messages, frames(&claude)),
+        (Vendor::ChatGpt, frames(&gpt)),
+    ] {
+        let answer = collected(Api::Messages, vendor, &upstream).unwrap();
+        assert_eq!(answer["content"][0]["text"], "hi", "{vendor:?}");
+        assert_eq!(answer["content"][1]["input"], json!({ "a": 1 }));
+        assert_eq!(answer["stop_reason"], "tool_use");
+        let stream = events(&streamed(Api::Messages, vendor, &upstream));
+        let stops = stream.iter().filter(|e| e["type"] == "content_block_stop");
+        assert_eq!(stops.count(), 2, "{vendor:?}");
+    }
+}
+
+#[test]
+fn a_refusal_of_gpt_is_one_for_claude_code_too() {
+    let refusal = json!({ "type": "refusal", "refusal": "no" });
+    let message = json!({ "type": "message", "content": [refusal] });
+    let created = json!({ "type": "response.created", "response": { "id": "r", "model": "m" } });
+    let completed = json!({ "type": "response.completed", "response": {} });
+    let done = [
+        json!({ "type": "response.content_part.done", "output_index": 0, "content_index": 0,
+            "part": refusal }),
+        json!({ "type": "response.output_item.done", "output_index": 0, "item": message }),
+        json!({ "type": "response.refusal.delta", "output_index": 0, "content_index": 0,
+            "delta": "no" }),
+    ];
+    let whole_answer = json!({ "id": "r", "model": "m", "output": [message] });
+    let mut answers = vec![whole(Api::Messages, Vendor::ChatGpt, &whole_answer)];
+    for event in done {
+        let upstream = frames(&[created.clone(), event, completed.clone()]);
+        answers.push(collected(Api::Messages, Vendor::ChatGpt, &upstream).unwrap());
+    }
+    for answer in answers {
+        assert_eq!(answer["content"][0]["text"], "no");
+        assert_eq!(answer["stop_reason"], "refusal");
+    }
+}

@@ -56,7 +56,7 @@ async fn vendor(
     body: Bytes,
 ) -> Response<Body> {
     let seen = Seen {
-        path: uri.path().to_owned(),
+        path: uri.to_string(),
         headers,
         body,
     };
@@ -116,13 +116,7 @@ impl Lab {
         tokio::spawn(async move { axum::serve(listener, router).await });
         let book = Book::open(&folder).unwrap();
         for (name, kind) in accounts {
-            let sign_in = SignIn {
-                token: Secret::new(*name),
-                refresh: None,
-                expires_at: None,
-                identity: None,
-            };
-            book.add_account(name, *kind, sign_in, None).unwrap();
+            book.add_account(name, *kind, key(name), None).unwrap();
         }
         let (phase, phases) = watch::channel(Phase::Running);
         let vendors = Vendors {
@@ -148,29 +142,18 @@ impl Lab {
             .insert(token.to_owned(), replies.into());
     }
 
+    async fn respond(
+        &self,
+        api: Api,
+        headers: &[(&'static str, &str)],
+        body: &Value,
+    ) -> Response<Body> {
+        let arrived = arrived(api, headers, body);
+        Arc::clone(&self.relay).ask(arrived).await
+    }
+
     async fn ask(&self, api: Api, headers: &[(&'static str, &str)], body: &Value) -> (u16, String) {
-        let mut map = HeaderMap::new();
-        for (name, value) in headers {
-            map.insert(*name, value.parse().unwrap());
-        }
-        let arrived = Arrived {
-            api,
-            computer: Computer {
-                id: 1,
-                name: "macbook".to_owned(),
-                role: Role::Computer,
-                key_hash: [0; 32],
-                zone: None,
-            },
-            address: "http://gateway".to_owned(),
-            query: String::new(),
-            headers: map,
-            body: body.to_string().into(),
-        };
-        let response = Arc::clone(&self.relay).ask(arrived).await;
-        let status = response.status().as_u16();
-        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-        (status, String::from_utf8(body.to_vec()).unwrap())
+        whole(self.respond(api, headers, body).await).await
     }
 
     async fn claude(&self) -> (u16, String) {
@@ -183,9 +166,75 @@ impl Lab {
         seen.iter().map(|s| s.token().to_owned()).collect()
     }
 
+    fn doing(&self) -> Vec<Doing> {
+        let working = self.relay.book.view().working;
+        working.iter().map(|w| w.doing).collect()
+    }
+
+    async fn waits(&self) {
+        for _ in 0..500 {
+            if self.doing() == [Doing::Waiting] {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.doing(), [Doing::Waiting]);
+    }
+
+    fn happened(&self) -> Vec<Event> {
+        self.relay.book.close();
+        let reader = self.relay.book.history.read().unwrap();
+        let happened = reader.happened().unwrap();
+        happened.into_iter().map(|h| h.event).collect()
+    }
+
     fn last_seen(&self) -> Seen {
         self.vendor.seen.lock().unwrap().last().unwrap().clone()
     }
+}
+
+fn key(token: &str) -> SignIn {
+    SignIn {
+        token: Secret::new(token),
+        refresh: None,
+        expires_at: None,
+        identity: None,
+    }
+}
+
+fn renewable(token: &str, expires_at: i64) -> SignIn {
+    SignIn {
+        refresh: Some(Secret::new("first")),
+        expires_at: Some(expires_at),
+        ..key(token)
+    }
+}
+
+fn arrived(api: Api, headers: &[(&'static str, &str)], body: &Value) -> Arrived {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        map.insert(*name, value.parse().unwrap());
+    }
+    Arrived {
+        api,
+        computer: Computer {
+            id: 1,
+            name: "macbook".to_owned(),
+            role: Role::Computer,
+            key_hash: [0; 32],
+            zone: None,
+        },
+        address: "http://gateway".to_owned(),
+        query: "?beta=true".to_owned(),
+        headers: map,
+        body: body.to_string().into(),
+    }
+}
+
+async fn whole(response: Response<Body>) -> (u16, String) {
+    let status = response.status().as_u16();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
 const CLAUDE_CODE: [(&str, &str); 2] = [
@@ -256,7 +305,11 @@ fn refuses(status: u16, body: &Value) -> Reply {
 }
 
 fn is_used_up() -> Reply {
-    let until = crate::now() / 1_000 + 7_200;
+    is_used_up_for(7_200)
+}
+
+fn is_used_up_for(seconds: i64) -> Reply {
+    let until = crate::now() / 1_000 + seconds;
     Reply {
         headers: vec![
             ("anthropic-ratelimit-unified-status", "rejected".to_owned()),
@@ -287,7 +340,7 @@ async fn the_agents_own_bytes_reach_the_vendor_and_the_vendors_the_agent() {
     lab.script("A", vec![reply]);
     assert_eq!(lab.claude().await, (200, expected));
     let seen = lab.last_seen();
-    assert_eq!(seen.path, "/v1/messages");
+    assert_eq!(seen.path, "/v1/messages?beta=true");
     assert_eq!(seen.body, question("claude-x").to_string());
 }
 
@@ -387,12 +440,7 @@ async fn a_refused_sign_in_is_asked_once_more_before_it_counts() {
 async fn a_sign_in_about_to_end_is_renewed_once_for_everybody_and_kept() {
     let lab = Lab::new("renew", &[("C", Kind::ChatGptPlan)]).await;
     let id = lab.relay.book.view().accounts[0].account.id;
-    let soon = SignIn {
-        token: Secret::new("C"),
-        refresh: Some(Secret::new("first")),
-        expires_at: Some(crate::now() + 60_000),
-        identity: None,
-    };
+    let soon = renewable("C", crate::now() + 60_000);
     lab.relay.book.renew(id, soon).unwrap();
     let renewed = json!({ "access_token": "C2", "refresh_token": "second", "expires_in": 3_600 });
     lab.script("", vec![refuses(200, &renewed)]);
@@ -481,14 +529,8 @@ async fn a_limit_of_the_model_that_stepped_in_counts_for_the_question() {
         steps_in_with: "MiniMax-M4".to_owned(),
         reads: 1_000_000,
     };
-    let sign_in = SignIn {
-        token: Secret::new(OTHER),
-        refresh: None,
-        expires_at: None,
-        identity: None,
-    };
     let book = &lab.relay.book;
-    book.add_account("M", Kind::OtherPlan, sign_in, Some(other))
+    book.add_account("M", Kind::OtherPlan, key(OTHER), Some(other))
         .unwrap();
     lab.script("A", vec![is_used_up()]);
     lab.script(OTHER, vec![limited_model(), limited_model()]);
@@ -556,6 +598,11 @@ async fn a_model_list_that_fails_once_does_not_rule_the_account_out() {
     );
     let (_, text) = lab.claude().await;
     assert!(text.contains("from C"), "{text}");
+    let is_out = |event: &Event| {
+        matches!(event, Event::WentOut { account, reason, .. }
+            if account == "ChatGPT C" && reason.why == Why::Outage)
+    };
+    assert!(lab.happened().iter().any(is_out));
 }
 
 #[tokio::test]
@@ -630,10 +677,530 @@ async fn stopping_ends_running_answers_in_the_agents_error_form() {
     assert!(text.contains("event: error"), "{text}");
 }
 
+#[tokio::test]
+async fn what_a_translation_leaves_out_is_named_beside_the_answer() {
+    let lab = Lab::new("note", &[("C", Kind::ChatGptPlan)]).await;
+    lab.script("C", vec![gpt_says("hi")]);
+    let response = lab
+        .respond(Api::Messages, &CLAUDE_CODE, &question("gpt-x"))
+        .await;
+    let note = header(response.headers(), "x-opengateway-note");
+    assert_eq!(note, Some("dropped max_tokens"));
+}
+
+#[tokio::test]
+async fn codex_takes_no_state_of_a_turn_to_another_account() {
+    const STATE: &str = "x-codex-turn-state";
+    let lab = Lab::new(
+        "turn",
+        &[("C", Kind::ChatGptPlan), ("D", Kind::ChatGptPlan)],
+    )
+    .await;
+    let mut begun = gpt_says("one");
+    begun.headers.push((STATE, "of C".to_owned()));
+    lab.script(
+        "C",
+        vec![begun, gpt_says("two"), refuses(503, &Value::Null)],
+    );
+    lab.script("D", vec![gpt_says("three")]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let response = lab.respond(Api::Responses, &CODEX, &body).await;
+    assert_eq!(header(response.headers(), STATE), Some("of C"));
+    whole(response).await;
+    let within_the_turn = [CODEX[0], CODEX[1], (STATE, "of C")];
+    lab.ask(Api::Responses, &within_the_turn, &body).await;
+    lab.ask(Api::Responses, &within_the_turn, &body).await;
+    let seen = lab.vendor.seen.lock().unwrap();
+    let states: Vec<_> = seen
+        .iter()
+        .map(|s| (s.token(), header(&s.headers, STATE)))
+        .collect();
+    let of_c = Some("of C");
+    assert_eq!(states, [("C", None), ("C", of_c), ("C", of_c), ("D", None)]);
+}
+
+#[tokio::test]
+async fn only_codex_itself_reaches_a_chatgpt_plan_with_its_own_bytes() {
+    let lab = Lab::new("own", &[("C", Kind::ChatGptPlan)]).await;
+    lab.script("C", vec![gpt_says("one"), gpt_says("two")]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi", "shiny": 1 });
+    lab.ask(Api::Responses, &CODEX, &body).await;
+    assert_eq!(lab.last_seen().body, body.to_string());
+    let other = [("user-agent", "opencode/3.1")];
+    lab.ask(Api::Responses, &other, &body).await;
+    let seen = lab.last_seen();
+    assert_eq!(seen.json().get("shiny"), None);
+    let agent = header(&seen.headers, "user-agent").unwrap();
+    assert!(agent.starts_with("opengateway/"), "{agent}");
+}
+
+#[tokio::test]
+async fn anthropic_counts_for_its_own_models_and_everything_else_is_estimated() {
+    let lab = Lab::new("count", &[("A", Kind::ClaudePlan)]).await;
+    let counted = json!({ "input_tokens": 7 });
+    lab.script("A", vec![refuses(200, &counted), refuses(529, &counted)]);
+    let count = async |model| {
+        let arrived = arrived(Api::Messages, &CLAUDE_CODE, &question(model));
+        whole(lab.relay.count(arrived).await).await
+    };
+    let estimate = question("claude-x").to_string().len() / 4;
+    let estimated = (200, json!({ "input_tokens": estimate }).to_string());
+    assert_eq!(count("claude-x").await, (200, counted.to_string()));
+    assert_eq!(count("claude-x").await, estimated);
+    assert_eq!(count("gemini-x").await, estimated);
+    assert_eq!(lab.asked(), ["A", "A"]);
+    assert_eq!(lab.last_seen().path, "/v1/messages/count_tokens?beta=true");
+}
+
+#[tokio::test]
+async fn a_question_waits_for_an_account_that_is_soon_back() {
+    let lab = Lab::new("back", &[("A", Kind::ClaudePlan)]).await;
+    lab.script("A", vec![is_used_up_for(1), claude_says("back")]);
+    let (answered, ()) = tokio::join!(lab.claude(), lab.waits());
+    assert_eq!(answered.0, 200);
+    assert!(answered.1.contains("back"), "{}", answered.1);
+}
+
+#[tokio::test]
+async fn a_waiting_question_goes_to_an_account_that_is_added_meanwhile() {
+    let lab = Lab::new("added", &[("A", Kind::ClaudePlan)]).await;
+    lab.script("A", vec![is_used_up_for(120)]);
+    lab.script("B", vec![claude_says("from B")]);
+    let add = async {
+        lab.waits().await;
+        let book = &lab.relay.book;
+        book.add_account("B", Kind::ClaudePlan, key("B"), None)
+            .unwrap();
+    };
+    let body = question("claude-x");
+    let asked = lab.respond(Api::Messages, &CLAUDE_CODE, &body);
+    let (response, ()) = tokio::join!(asked, add);
+    assert_eq!(lab.doing(), [Doing::Asking]);
+    let (_, text) = whole(response).await;
+    assert!(text.contains("from B"), "{text}");
+    assert_eq!(lab.doing(), [Doing::Thinking]);
+}
+
+#[tokio::test]
+async fn stopping_sends_a_waiting_question_back_at_once() {
+    let lab = Lab::new("stopping-waiting", &[("A", Kind::ClaudePlan)]).await;
+    lab.script("A", vec![is_used_up_for(120)]);
+    let stop = async {
+        lab.waits().await;
+        lab.phase.send_replace(Phase::Stopping);
+    };
+    let ((status, text), ()) = tokio::join!(lab.claude(), stop);
+    assert_eq!(status, 503);
+    assert!(text.contains("OpenGateway is restarting."), "{text}");
+}
+
+#[tokio::test]
+async fn a_question_longer_than_the_free_account_reads_is_not_sent() {
+    let lab = Lab::new(
+        "too-long",
+        &[("A", Kind::ClaudePlan), ("C", Kind::ChatGptPlan)],
+    )
+    .await;
+    lab.script("A", vec![is_used_up()]);
+    let mut body = question("claude-x");
+    body["messages"][0]["content"] = json!("word ".repeat(400_000));
+    let (status, text) = lab.ask(Api::Messages, &CLAUDE_CODE, &body).await;
+    assert_eq!(status, 400);
+    assert!(
+        text.contains("prompt is too long: 5000") && text.contains("tokens > 400000 maximum"),
+        "{text}"
+    );
+    assert_eq!(lab.asked(), ["A"]);
+}
+
+#[tokio::test]
+async fn a_stand_in_the_vendor_no_longer_has_gives_way_to_the_next() {
+    let lab = Lab::new("gone", &[("C", Kind::ChatGptPlan)]).await;
+    let list = json!({ "models": [{ "slug": "gpt-old" }, { "slug": "gpt-x" }] });
+    let unknown = json!({ "error": { "code": "model_not_found", "message": "no such model" } });
+    lab.script(
+        "C",
+        vec![
+            refuses(200, &list),
+            refuses(404, &unknown),
+            gpt_says("one"),
+            gpt_says("two"),
+        ],
+    );
+    for expected in ["one", "two"] {
+        let (_, text) = lab.claude().await;
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(lab.last_seen().json()["model"], "gpt-x");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_sign_in_is_renewed_before_it_is_asked_once_more() {
+    let lab = Lab::new("renew-refused", &[("C", Kind::ChatGptPlan)]).await;
+    let id = lab.relay.book.view().accounts[0].account.id;
+    let later = renewable("C", crate::now() + 86_400_000);
+    lab.relay.book.renew(id, later).unwrap();
+    let renewed = json!({ "access_token": "C2", "expires_in": 3_600 });
+    lab.script("C", vec![refuses(401, &Value::Null)]);
+    lab.script("", vec![refuses(200, &renewed)]);
+    lab.script("C2", vec![gpt_says("again")]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let (_, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert!(text.contains("again"), "{text}");
+    assert_eq!(lab.asked(), ["C", "", "C2"]);
+}
+
+#[tokio::test]
+async fn a_renewal_that_fails_leaves_the_question_to_the_next_account() {
+    let passing = refuses(503, &Value::Null);
+    let last = refuses(400, &json!({ "error": "invalid_grant" }));
+    for (reply, why) in [(passing, Why::Outage), (last, Why::SignIn)] {
+        let lab = Lab::new(
+            "renew-fails",
+            &[("C", Kind::ChatGptPlan), ("D", Kind::ChatGptPlan)],
+        )
+        .await;
+        let id = lab.relay.book.view().accounts[0].account.id;
+        lab.relay.book.renew(id, renewable("C", 0)).unwrap();
+        lab.script("", vec![reply]);
+        lab.script("D", vec![gpt_says("from D")]);
+        let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+        let (_, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+        assert!(text.contains("from D"), "{text}");
+        assert_eq!(lab.asked(), ["", "D"]);
+        assert_eq!(lab.relay.book.view().accounts[0].outs[0].why, why);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_account_is_left_and_the_one_after_it_gets_longer() {
+    let lab = Lab::new("silent", &PLANS).await;
+    let hangs = || Reply {
+        status: HANGS,
+        ..claude_says("")
+    };
+    lab.script("A", vec![hangs()]);
+    lab.script("B", vec![hangs()]);
+    let list = json!({ "models": [{ "slug": "gpt-x" }] });
+    lab.script("C", vec![refuses(200, &list), gpt_says("from C")]);
+    let began = tokio::time::Instant::now();
+    let (status, text) = lab.claude().await;
+    assert_eq!(status, 200);
+    assert!(text.starts_with("event: ping"), "{text}");
+    assert!(text.contains("from C"), "{text}");
+    assert_eq!(began.elapsed().as_secs(), 90 + 240);
+}
+
+#[tokio::test]
+async fn an_agent_started_by_an_agent_has_a_conversation_of_its_own() {
+    let lab = Lab::new("started", &PLANS).await;
+    let invalid = json!({ "error": { "type": "invalid_request_error", "message": "ids" } });
+    lab.script("A", vec![refuses(400, &invalid), claude_says("from A")]);
+    lab.script("B", vec![claude_says("from B")]);
+    lab.claude().await;
+    let started = [
+        CLAUDE_CODE[0],
+        CLAUDE_CODE[1],
+        ("x-claude-code-agent-id", "started"),
+    ];
+    lab.ask(Api::Messages, &started, &question("claude-x"))
+        .await;
+    lab.claude().await;
+    assert_eq!(lab.asked(), ["A", "A", "B"]);
+}
+
+#[tokio::test]
+async fn the_page_learns_who_answered_instead_of_whom_and_why() {
+    let lab = Lab::new("learns", &[PLANS[0], PLANS[2]]).await;
+    lab.script("A", vec![is_used_up()]);
+    let list = json!({ "models": [{ "slug": "gpt-x" }] });
+    lab.script("C", vec![refuses(200, &list), gpt_says("from C")]);
+    lab.claude().await;
+    let working = lab.relay.book.view().working;
+    assert_eq!(working[0].doing, Doing::Thinking);
+    assert_eq!(working[0].account, Some(2));
+    lab.relay.book.close();
+    let reader = lab.relay.book.history.read().unwrap();
+    let answer = reader.answers(i64::MAX, 1, |_| true).unwrap().remove(0);
+    assert_eq!(answer.asked, "claude-x");
+    assert_eq!(answer.answered.as_deref(), Some("gpt-x"));
+    assert_eq!(answer.account, "ChatGPT C");
+    assert!((0..60_000).contains(&answer.ms), "{}", answer.ms);
+    let left = answer.left.unwrap();
+    assert_eq!(left.account, "Claude A");
+    let used_up = Reason {
+        why: Why::Limit,
+        window_minutes: Some(300),
+    };
+    assert_eq!(left.why, Some(used_up));
+}
+
+#[tokio::test]
+async fn the_page_learns_what_failed_in_the_vendors_words() {
+    let lab = Lab::new("failed", &[("A", Kind::ClaudePlan)]).await;
+    let invalid = json!({ "error": { "type": "invalid_request_error", "message": "ids" } });
+    let mut broken = claude_says("half");
+    let end = broken.body.find("event: content_block_stop").unwrap();
+    broken.body.truncate(end);
+    lab.script("A", vec![refuses(400, &invalid), broken]);
+    lab.claude().await;
+    lab.claude().await;
+    let failure = |status, words: &str| Failure {
+        computer: "macbook".to_owned(),
+        program: "Claude Code".to_owned(),
+        model: "claude-x".to_owned(),
+        account: "Claude A".to_owned(),
+        status,
+        words: words.to_owned(),
+        conversation: Some("session".to_owned()),
+    };
+    let happened = lab.happened();
+    assert!(happened.contains(&Event::Failed(failure(400, "ids"))));
+    assert!(happened.contains(&Event::BrokeOff(failure(200, ""))));
+}
+
+#[tokio::test]
+async fn an_agent_that_was_refused_counts_as_stopped() {
+    let lab = Lab::new("stopped", &[("A", Kind::ClaudePlan)]).await;
+    lab.script("A", vec![is_used_up()]);
+    lab.claude().await;
+    assert_eq!(lab.doing(), [Doing::Stopped]);
+}
+
+#[tokio::test]
+async fn reasoning_a_vendor_cannot_open_is_left_out_and_the_same_account_asked_again() {
+    let lab = Lab::new("foreign", &[("C", Kind::ChatGptPlan)]).await;
+    let user = json!({ "type": "message", "role": "user", "content": "hi" });
+    let sealed = json!({ "type": "reasoning", "encrypted_content": "?" });
+    let foreign = json!({ "error": { "code": "invalid_encrypted_content", "message": "no" } });
+    lab.script(
+        "C",
+        vec![
+            refuses(400, &foreign),
+            gpt_says("again"),
+            refuses(400, &foreign),
+            refuses(400, &foreign),
+        ],
+    );
+    let body = json!({ "model": "gpt-x", "stream": true, "input": [user, sealed, user] });
+    let (_, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert!(text.contains("again"), "{text}");
+    assert_eq!(lab.last_seen().json()["input"], json!([user, user]));
+    let (status, _) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert_eq!(status, 400);
+    assert_eq!(lab.asked().len(), 4);
+}
+
+#[tokio::test]
+async fn a_question_that_cannot_be_translated_says_why_when_nobody_else_can_read_it() {
+    let lab = Lab::new("unreadable", &[("C", Kind::ChatGptPlan)]).await;
+    let mut body = question("gpt-x");
+    body["messages"][0]["content"] = json!([{ "type": "hologram" }]);
+    let (status, text) = lab.ask(Api::Messages, &CLAUDE_CODE, &body).await;
+    assert_eq!(status, 400);
+    assert!(text.contains("cannot translate"), "{text}");
+    assert_eq!(lab.asked(), [] as [String; 0]);
+}
+
+#[tokio::test]
+async fn an_openai_key_answers_a_program_that_does_not_stream() {
+    let lab = Lab::new("key", &[("P", Kind::OpenAiKey)]).await;
+    let answer = json!({ "id": "r", "object": "response", "status": "completed", "output": [] });
+    lab.script("P", vec![refuses(200, &answer)]);
+    let body = json!({ "model": "gpt-x", "input": "hi" });
+    let answered = lab.ask(Api::Responses, &[], &body).await;
+    assert_eq!(answered, (200, answer.to_string()));
+}
+
+#[tokio::test]
+async fn an_answer_without_content_is_an_answer_all_the_same() {
+    let lab = Lab::new("empty", &PLANS).await;
+    let empty = events(&[
+        json!({ "type": "message_start", "message": { "id": "m", "model": "claude-x" } }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let expected = empty.body.clone();
+    lab.script("A", vec![empty]);
+    assert_eq!(lab.claude().await, (200, expected));
+    lab.relay.book.close();
+    let reader = lab.relay.book.history.read().unwrap();
+    assert_eq!(reader.day(0, i64::MAX).unwrap().questions, 1);
+}
+
+#[tokio::test]
+async fn an_error_in_the_middle_of_an_answer_ends_it_in_the_agents_form() {
+    let lab = Lab::new("middle", &[("C", Kind::ChatGptPlan)]).await;
+    let mut broken = gpt_says("half");
+    let end = broken
+        .body
+        .find("event: response.output_item.done")
+        .unwrap();
+    broken.body.truncate(end);
+    let failed = json!({ "type": "response.failed",
+        "response": { "error": { "code": "server_error", "message": "oops" } } });
+    broken.body += &events(&[failed]).body;
+    lab.script("C", vec![broken]);
+    let (_, text) = lab
+        .ask(Api::Messages, &CLAUDE_CODE, &question("gpt-x"))
+        .await;
+    let (_, end) = text.split_once("half").unwrap();
+    assert!(end.contains("event: error"), "{text}");
+    let view = lab.relay.book.view();
+    assert_eq!(view.accounts[0].outs[0].why, Why::Outage);
+}
+
+#[tokio::test]
+async fn what_a_plan_has_left_is_learned_from_its_answers() {
+    let lab = Lab::new("left", &[("A", Kind::ClaudePlan)]).await;
+    let mut answer = claude_says("hello");
+    let used = "anthropic-ratelimit-unified-5h-utilization";
+    answer.headers.push((used, "0.4".to_owned()));
+    lab.script("A", vec![answer]);
+    lab.claude().await;
+    let shares = lab.relay.book.view().accounts[0].shares.clone();
+    assert_eq!(shares.unwrap().windows[0].left, 60);
+}
+
+#[tokio::test]
+async fn a_refusal_keeps_the_number_the_vendor_knows_it_by() {
+    let lab = Lab::new("request-id", &[("A", Kind::ClaudePlan)]).await;
+    let invalid = json!({ "error": { "type": "invalid_request_error", "message": "ids" } });
+    let refused = Reply {
+        headers: vec![("request-id", "req_1".to_owned())],
+        ..refuses(400, &invalid)
+    };
+    lab.script("A", vec![refused]);
+    let body = question("claude-x");
+    let response = lab.respond(Api::Messages, &CLAUDE_CODE, &body).await;
+    assert_eq!(header(response.headers(), "request-id"), Some("req_1"));
+}
+
+#[tokio::test]
+async fn a_renewal_that_fails_is_not_repeated_by_those_who_waited_for_it() {
+    let lab = Lab::new("renew-once", &[("C", Kind::ChatGptPlan)]).await;
+    let id = lab.relay.book.view().accounts[0].account.id;
+    lab.relay.book.renew(id, renewable("C", 0)).unwrap();
+    let last = refuses(400, &json!({ "error": "invalid_grant" }));
+    lab.script("", vec![last]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let ask = || lab.ask(Api::Responses, &CODEX, &body);
+    let answers = tokio::join!(ask(), ask(), ask());
+    for (status, text) in [answers.0, answers.1, answers.2] {
+        assert_ne!(status, 200, "{text}");
+    }
+    assert_eq!(lab.asked(), [""]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewed_sign_in_that_the_disk_refuses_is_used_and_saved_later() {
+    let lab = Lab::new("disk", &[("C", Kind::ChatGptPlan)]).await;
+    let id = lab.relay.book.view().accounts[0].account.id;
+    lab.relay.book.renew(id, renewable("C", 0)).unwrap();
+    let disk = rusqlite::Connection::open(lab.folder.join("accounts.db")).unwrap();
+    disk.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE ON account BEGIN SELECT RAISE(FAIL, 'full'); END",
+    )
+    .unwrap();
+    let renewed = json!({ "access_token": "C2", "expires_in": 3_600 });
+    lab.script("", vec![refuses(200, &renewed)]);
+    lab.script("C2", vec![gpt_says("renewed")]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let (_, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert!(text.contains("renewed"), "{text}");
+    let saved = || {
+        let token = disk.query_row("SELECT token FROM account", [], |row| row.get(0));
+        token.unwrap()
+    };
+    let old: String = saved();
+    assert_eq!(old, "C");
+    disk.execute_batch("DROP TRIGGER full").unwrap();
+    for _ in 0..100 {
+        tokio::time::sleep(SAVED_AGAIN_EVERY).await;
+        if saved() != old {
+            break;
+        }
+    }
+    assert_eq!(saved(), "C2");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_waits_for_a_renewal_that_is_on_its_way() {
+    let lab = Lab::new("finish", &[]).await;
+    let turn = Arc::<tokio::sync::Mutex<()>>::default();
+    let renewing = Arc::clone(&turn).lock_owned().await;
+    lab.relay.renewals.lock().unwrap().insert(1, turn);
+    let mut finished = Box::pin(lab.relay.finish_renewals());
+    let waited = timeout(Duration::from_secs(5), &mut finished).await;
+    assert!(waited.is_err());
+    drop(renewing);
+    finished.await;
+}
+
+#[tokio::test]
+async fn the_newest_of_the_best_models_steps_in() {
+    let claude = json!({ "data": [
+        { "id": "claude-sonnet-6", "created_at": "2026-12-01" },
+        { "id": "claude-opus-5-5", "created_at": "2026-01-01" },
+        { "id": "claude-opus-5-7", "created_at": "2026-10-01" },
+    ] });
+    let gpt = json!({ "data": [
+        { "id": "gpt-5", "created": 1 },
+        { "id": "gpt-6", "created": 5 },
+        { "id": "gpt-6-image", "created": 9 },
+        { "id": "o9", "created": 8 },
+    ] });
+    let closed = refuses(403, &Value::Null);
+    for (kind, list, answer, expected) in [
+        (
+            Kind::AnthropicKey,
+            refuses(200, &claude),
+            claude_says("hi"),
+            "claude-opus-5-7",
+        ),
+        (Kind::OpenAiKey, refuses(200, &gpt), gpt_says("hi"), "gpt-6"),
+        (
+            Kind::ClaudePlan,
+            closed,
+            claude_says("hi"),
+            "claude-opus-5-6",
+        ),
+    ] {
+        let lab = Lab::new("best", &[("K", kind)]).await;
+        lab.script("K", vec![list, answer]);
+        lab.ask(Api::Messages, &CLAUDE_CODE, &question("glm-5"))
+            .await;
+        assert_eq!(lab.last_seen().json()["model"], expected);
+    }
+}
+
+#[tokio::test]
+async fn a_vendor_without_any_model_it_named_is_not_asked_for_ever() {
+    let lab = Lab::new("none", &[("C", Kind::ChatGptPlan)]).await;
+    let list = json!({ "models": [{ "slug": "gpt-old" }] });
+    let unknown = json!({ "error": { "message": "no such model" } });
+    lab.script("C", vec![refuses(200, &list), refuses(404, &unknown)]);
+    let (status, text) = lab.claude().await;
+    assert_eq!(status, 404);
+    assert!(text.contains("no such model"), "{text}");
+}
+
+#[tokio::test]
+async fn an_answer_without_the_last_blank_line_is_whole_and_half_an_event_is_not() {
+    for (cut, is_whole) in [(2, true), (4, false)] {
+        let lab = Lab::new("last-line", &[("A", Kind::ClaudePlan)]).await;
+        let mut answer = claude_says("hello");
+        answer.body.truncate(answer.body.len() - cut);
+        lab.script("A", vec![answer]);
+        let (_, text) = lab.claude().await;
+        assert_eq!(text.contains("message_stop"), is_whole, "{text}");
+        assert_eq!(text.contains("event: error"), !is_whole, "{text}");
+    }
+}
+
 #[test]
 fn pictures_count_as_pictures() {
     let picture = "A".repeat(4_000_000);
     let body = json!({ "messages": [{ "source": { "data": picture } }] }).to_string();
-    assert!(tokens(body.as_bytes()) < 2_000);
+    assert!((1_600..2_000).contains(&tokens(body.as_bytes())));
     assert_eq!(tokens(&[b'a'; 400]), 100);
 }
