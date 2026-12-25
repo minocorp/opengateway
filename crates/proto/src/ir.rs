@@ -153,13 +153,14 @@ pub(crate) enum Output {
     ToolCall(ToolCall),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StopReason {
     EndTurn,
     MaxTokens,
     ToolUse,
     StopSequence,
-    Refusal,
+    // With the vendor's explanation, where the answer itself does not hold it.
+    Refusal(Option<String>),
     ContentFilter,
     ContextWindow,
 }

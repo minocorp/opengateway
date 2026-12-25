@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use serde_json::value::RawValue;
 
 use crate::ir::{StopReason, Thinking, Usage};
@@ -141,8 +142,14 @@ pub(super) struct Answer {
     #[serde(default)]
     pub(super) content: Vec<AnswerBlock>,
     pub(super) stop_reason: Option<String>,
+    pub(super) stop_details: Option<StopDetails>,
     #[serde(default)]
     pub(super) usage: AnswerUsage,
+}
+
+#[derive(Deserialize)]
+pub(super) struct StopDetails {
+    explanation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,25 +196,45 @@ impl From<AnswerUsage> for Usage {
 }
 
 // A reason a later version of the API adds still ends the turn.
-pub(super) fn stop_reason(value: &str) -> StopReason {
+pub(super) fn stop_reason(value: &str, details: Option<StopDetails>) -> StopReason {
     match value {
         "max_tokens" => StopReason::MaxTokens,
         "tool_use" => StopReason::ToolUse,
         "stop_sequence" => StopReason::StopSequence,
-        "refusal" => StopReason::Refusal,
+        "refusal" => {
+            let explanation = details.and_then(|details| details.explanation);
+            let words = explanation.unwrap_or_else(|| "The model declined to answer.".to_owned());
+            StopReason::Refusal(Some(words))
+        }
         "model_context_window_exceeded" => StopReason::ContextWindow,
         _ => StopReason::EndTurn,
     }
 }
 
-pub(super) fn stop_reason_name(stop: StopReason) -> &'static str {
+pub(super) fn stop_reason_name(stop: &StopReason) -> &'static str {
     match stop {
         StopReason::EndTurn => "end_turn",
         StopReason::MaxTokens => "max_tokens",
         StopReason::ToolUse => "tool_use",
         StopReason::StopSequence => "stop_sequence",
-        StopReason::Refusal | StopReason::ContentFilter => "refusal",
+        StopReason::Refusal(_) | StopReason::ContentFilter => "refusal",
         StopReason::ContextWindow => "model_context_window_exceeded",
+    }
+}
+
+// https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
+pub(super) fn stop_details(stop: &StopReason) -> Option<serde_json::Value> {
+    match stop {
+        StopReason::Refusal(Some(words)) => {
+            Some(json!({ "type": "refusal", "category": null, "explanation": words }))
+        }
+        StopReason::Refusal(None)
+        | StopReason::EndTurn
+        | StopReason::MaxTokens
+        | StopReason::ToolUse
+        | StopReason::StopSequence
+        | StopReason::ContentFilter
+        | StopReason::ContextWindow => None,
     }
 }
 
@@ -233,6 +260,7 @@ pub(super) struct Delta {
     #[serde(default)]
     pub(super) partial_json: String,
     pub(super) stop_reason: Option<String>,
+    pub(super) stop_details: Option<StopDetails>,
 }
 
 #[derive(Deserialize)]

@@ -4,7 +4,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use super::encode::usage;
-use super::types::{Error, StreamEvent, stop_reason, stop_reason_name};
+use super::types::{Error, StreamEvent, stop_details, stop_reason, stop_reason_name};
 use crate::ir::{Event, StopReason, Usage, call_id};
 use crate::{
     Api,
@@ -91,8 +91,10 @@ impl Decoder {
                     wire.merge_into(&mut self.usage);
                     out.push(Event::Usage(self.usage));
                 }
-                if let Some(reason) = event.delta.and_then(|delta| delta.stop_reason) {
-                    out.push(Event::End(stop_reason(&reason)));
+                if let Some(delta) = event.delta
+                    && let Some(reason) = delta.stop_reason
+                {
+                    out.push(Event::End(stop_reason(&reason, delta.stop_details)));
                 }
             }
             "error" => {
@@ -182,13 +184,16 @@ impl Encoder {
         if self.finished {
             return;
         }
-        let Some(stop) = self.stop else {
+        let Some(stop) = self.stop.take() else {
             self.fail(&ErrorBody::broke_off(), out);
             return;
         };
         self.close(out);
         self.finished = true;
-        let delta = json!({ "stop_reason": stop_reason_name(stop), "stop_sequence": null });
+        let mut delta = json!({ "stop_reason": stop_reason_name(&stop), "stop_sequence": null });
+        if let (Some(details), Some(map)) = (stop_details(&stop), delta.as_object_mut()) {
+            map.insert("stop_details".to_owned(), details);
+        }
         emit(
             out,
             "message_delta",

@@ -422,7 +422,7 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
         id: answer.id,
         model: answer.model,
         output,
-        stop: stop_reason(&stop),
+        stop: stop_reason(&stop, answer.stop_details),
         usage: answer.usage.into(),
     })
 }

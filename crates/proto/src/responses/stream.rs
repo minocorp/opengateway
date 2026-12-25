@@ -326,15 +326,21 @@ impl Encoder {
         if self.finished {
             return;
         }
-        let Some(stop) = self.stop else {
+        let Some(stop) = self.stop.take() else {
             self.fail(&ErrorBody::broke_off(), out);
             return;
         };
         while let Some(index) = self.open.first().map(|open| open.index) {
             self.close(index, out);
         }
+        if let StopReason::Refusal(Some(words)) = &stop {
+            self.open_text(0, out);
+            self.delta(0, words, out);
+            self.close(0, out);
+        }
         self.finished = true;
-        let response = response_object(&self.id, &self.model, Some(stop), &self.output, self.usage);
+        let response =
+            response_object(&self.id, &self.model, Some(&stop), &self.output, self.usage);
         let name = response
             .get("status")
             .and_then(Value::as_str)

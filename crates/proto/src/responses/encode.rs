@@ -253,7 +253,7 @@ pub(super) fn call_item(id: &str, call: &ToolCall, status: &str, back: &Back) ->
 pub(super) fn response_object(
     id: &str,
     model: &str,
-    stop: Option<StopReason>,
+    stop: Option<&StopReason>,
     output: &[Value],
     usage: Option<Usage>,
 ) -> Value {
@@ -263,7 +263,7 @@ pub(super) fn response_object(
             StopReason::EndTurn
             | StopReason::ToolUse
             | StopReason::StopSequence
-            | StopReason::Refusal,
+            | StopReason::Refusal(_),
         ) => ("completed", None, None),
         Some(StopReason::MaxTokens) => ("incomplete", None, Some("max_output_tokens")),
         Some(StopReason::ContentFilter) => ("incomplete", None, Some("content_filter")),
@@ -298,7 +298,7 @@ pub(super) fn response_object(
 }
 
 pub(crate) fn response(response: &Response, back: &Back) -> Bytes {
-    let output: Vec<Value> = response
+    let mut output: Vec<Value> = response
         .output
         .iter()
         .enumerate()
@@ -322,10 +322,14 @@ pub(crate) fn response(response: &Response, back: &Back) -> Bytes {
             }
         })
         .collect();
+    if let StopReason::Refusal(Some(words)) = &response.stop {
+        let id = item_id("msg", &response.id, output.len());
+        output.push(message_item(&id, words, "completed"));
+    }
     let object = response_object(
         &response.id,
         &response.model,
-        Some(response.stop),
+        Some(&response.stop),
         &output,
         Some(response.usage),
     );

@@ -321,3 +321,40 @@ fn a_question_that_is_too_long_can_be_shortened_by_each_client() {
         "context_length_exceeded"
     );
 }
+
+#[test]
+fn a_refusal_of_claude_reaches_codex_with_its_explanation() {
+    let answer = |explanation: Value| {
+        json!({ "id": "msg_1", "model": "claude-opus-5-6", "content": [], "stop_reason": "refusal",
+            "stop_details": { "type": "refusal", "category": "cyber", "explanation": explanation } })
+    };
+    let declined = whole(
+        Api::Responses,
+        Vendor::Messages,
+        &answer(json!("could enable harm")),
+    );
+    assert_eq!(declined["status"], "completed");
+    assert_eq!(
+        declined["output"][0]["content"][0]["text"],
+        "could enable harm"
+    );
+    let unexplained = whole(Api::Responses, Vendor::Messages, &answer(Value::Null));
+    assert_eq!(
+        unexplained["output"][0]["content"][0]["text"],
+        "The model declined to answer."
+    );
+
+    let upstream = frames(&[
+        json!({ "type": "message_start", "message": { "id": "msg_1", "model": "claude-opus-5-6" } }),
+        json!({ "type": "message_delta", "delta": answer(json!("could enable harm")) }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let codex = events(&streamed(Api::Responses, Vendor::Messages, &upstream));
+    assert_eq!(
+        codex.last().unwrap()["response"]["output"],
+        declined["output"]
+    );
+    let claude = events(&streamed(Api::Messages, Vendor::OtherMessages, &upstream));
+    let ending = &claude[claude.len() - 2]["delta"];
+    assert_eq!(ending["stop_details"]["explanation"], "could enable harm");
+}

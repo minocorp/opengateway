@@ -6,7 +6,7 @@ use serde_json::{json, value::to_raw_value};
 
 use super::types::{
     Block, Body, CacheControl, Format, Message, OutputConfig, Request, Source, Tool, ToolChoice,
-    stop_reason_name,
+    stop_details, stop_reason_name,
 };
 use crate::fields::Dropped;
 use crate::ir::{self, Input, Item, Media, Output, Part, Response, ToolResult};
@@ -330,6 +330,8 @@ struct Answer<'a> {
     content: Vec<Block<'a>>,
     stop_reason: &'static str,
     stop_sequence: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_details: Option<serde_json::Value>,
     usage: serde_json::Value,
 }
 
@@ -363,8 +365,9 @@ pub(crate) fn response(response: &Response) -> serde_json::Result<Bytes> {
         role: "assistant",
         model: &response.model,
         content,
-        stop_reason: stop_reason_name(response.stop),
+        stop_reason: stop_reason_name(&response.stop),
         stop_sequence: None,
+        stop_details: stop_details(&response.stop),
         usage: usage(response.usage),
     })
     .map(Bytes::from)

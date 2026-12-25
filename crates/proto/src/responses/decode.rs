@@ -366,7 +366,7 @@ pub(super) fn stop(incomplete: Option<String>, refused: bool, called: bool) -> S
     match incomplete {
         Some(reason) if reason == "content_filter" => StopReason::ContentFilter,
         Some(_) => StopReason::MaxTokens,
-        None if refused => StopReason::Refusal,
+        None if refused => StopReason::Refusal(None),
         None if called => StopReason::ToolUse,
         None => StopReason::EndTurn,
     }
