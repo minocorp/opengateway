@@ -539,7 +539,7 @@ impl Relay {
                         if let Some(said) = last_words
                             && (said.is_about_length || back.is_none())
                         {
-                            return said.response;
+                            return *said.response;
                         }
                         self.book.stopped(&ask.asked(), back);
                         let zone = ask.zone.as_deref();
@@ -624,11 +624,11 @@ impl Relay {
                     last_words.get_or_insert_with(|| Said {
                         status: 400,
                         is_about_length: false,
-                        response: ask.fail(&ErrorBody::new(
+                        response: Box::new(ask.fail(&ErrorBody::new(
                             400,
                             ErrorKind::InvalidRequest,
                             reason.as_str(),
-                        )),
+                        ))),
                         words: reason,
                     });
                     continue;
@@ -703,11 +703,11 @@ impl Relay {
             Said {
                 status: 400,
                 is_about_length: false,
-                response: ask.fail(&ErrorBody::new(
+                response: Box::new(ask.fail(&ErrorBody::new(
                     400,
                     ErrorKind::InvalidRequest,
                     words.as_str(),
-                )),
+                ))),
                 words,
             }
         });
@@ -726,7 +726,7 @@ impl Relay {
             words: said.words,
             conversation: ask.asker.agent.clone(),
         }));
-        said.response
+        *said.response
     }
 }
 

@@ -39,7 +39,7 @@ pub(super) struct Said {
     pub(super) status: u16,
     pub(super) words: String,
     pub(super) is_about_length: bool,
-    pub(super) response: Response<Body>,
+    pub(super) response: Box<Response<Body>>,
 }
 
 pub(super) struct Sending<'a> {
@@ -187,7 +187,7 @@ impl Reading {
                     let mut said = said_in_stream(self.client, &raw);
                     if self.translation.is_none() {
                         let whole: Vec<u8> = held.iter().flatten().copied().collect();
-                        said.response = event_stream(Body::from(whole));
+                        *said.response = event_stream(Body::from(whole));
                     }
                     return Err((Cut::Vendor(verdict), Some(said)));
                 }
@@ -332,7 +332,7 @@ fn in_the_clients_form(client: Api, status: u16, body: &[u8]) -> Said {
         status,
         words,
         is_about_length,
-        response: json_response(status, error.json(client)),
+        response: Box::new(json_response(status, error.json(client))),
     }
 }
 
@@ -344,7 +344,7 @@ fn said_in_stream(client: Api, raw: &Bytes) -> Said {
 fn said(ask: &Ask, translated: bool, status: u16, headers: &HeaderMap, body: Bytes) -> Said {
     let mut said = in_the_clients_form(ask.api, status, &body);
     if !translated {
-        said.response = json_response(status, body);
+        *said.response = json_response(status, body);
         for name in ["request-id", "x-request-id", "x-should-retry"] {
             if let Some(value) = headers.get(name) {
                 said.response.headers_mut().insert(name, value.clone());
