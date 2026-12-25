@@ -2,13 +2,13 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::extract::{Form, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Redirect, Response};
 use qrcodegen::{QrCode, QrCodeEcc};
 use serde::Deserialize;
 
 use super::html::{Html, fixed, html};
-use super::{Owner, Renews, command, heading, in_query, now_link, page as document};
+use super::{Owner, Renews, command, heading, home_link, in_query, page as document};
 use crate::book::{Computer, Role, View};
 use crate::door::session::{Opens, new_key};
 use crate::door::{Broken, Door, LONGEST_COMPUTER_NAME, join_line};
@@ -27,7 +27,7 @@ struct Made {
 }
 
 // Shutting out asks once, where the computer stands in the list.
-fn row(view: &View, computer: &Computer) -> Html {
+fn row(view: &View, computer: &Computer, reader: i64) -> Html {
     html(
         "<li id=\"c{}\"><b>{}</b><span>{}</span><details>\
          <summary class=\"btn quiet\" aria-label=\"Shut out {}\">Shut out</summary>\
@@ -38,10 +38,10 @@ fn row(view: &View, computer: &Computer) -> Html {
         &[
             &computer.id,
             &computer.name,
-            &doing(computer, &view.working),
+            &doing(computer, &view.working, reader),
             &computer.name,
             &computer.name,
-            &before_shutting_out(computer, &view.working),
+            &before_shutting_out(computer, &view.working, reader),
             &computer.id,
             &computer.name,
         ],
@@ -72,14 +72,9 @@ fn qr(link: &str) -> Html {
     )
 }
 
-fn body(
-    door: &Door,
-    headers: &HeaderMap,
-    shown: &Shown,
-    made: Option<&Made>,
-) -> Result<Html, Broken> {
+fn body(door: &Door, owner: &Owner, shown: &Shown, made: Option<&Made>) -> Result<Html, Broken> {
     let view = door.book().view();
-    let address = door.address_for(headers);
+    let address = door.address_for(&owner.headers);
     let now = crate::now();
     let notice = shown.gone.as_ref().map(|name| {
         html(
@@ -93,7 +88,7 @@ fn body(
         let rows: Html = view
             .computers
             .iter()
-            .map(|computer| row(&view, computer))
+            .map(|computer| row(&view, computer, owner.browser))
             .collect();
         html("<ul class=\"machines\">{}</ul>", &[&rows])
     };
@@ -130,7 +125,8 @@ fn body(
         fixed(
             "<form method=\"post\" action=\"/admin/computers/key#program\" class=\"fields\">\
              <label for=\"name\">Name of the program</label><div class=\"row\">\
-             <input id=\"name\" name=\"name\" maxlength=\"30\" required autofocus>\
+             <input id=\"name\" name=\"name\" maxlength=\"30\" required autofocus \
+             autocapitalize=\"none\">\
              <button>Make the key</button></div></form>",
         )
     });
@@ -154,7 +150,7 @@ fn body(
          </section>",
         &[
             &notice,
-            &now_link(),
+            &home_link(),
             &heading("Computers"),
             &list,
             &another,
@@ -173,7 +169,7 @@ pub(super) async fn page(
     owner: Owner,
     Query(shown): Query<Shown>,
 ) -> Result<Response, Broken> {
-    let body = body(&door, &owner.headers, &shown, None)?;
+    let body = body(&door, &owner, &shown, None)?;
     let renews = if shown.make.is_some() {
         Renews::Never
     } else {
@@ -231,6 +227,6 @@ pub(super) async fn key(
         name: computer.name,
         key,
     };
-    let body = body(&door, &owner.headers, &Shown::default(), Some(&made))?;
+    let body = body(&door, &owner, &Shown::default(), Some(&made))?;
     Ok(document(StatusCode::OK, "Computers", Renews::Never, &body))
 }

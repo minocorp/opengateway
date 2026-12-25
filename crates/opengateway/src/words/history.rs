@@ -21,8 +21,6 @@ pub(crate) struct Entry {
     // Who said it, and their words.
     pub(crate) said: Option<(String, String)>,
     pub(crate) meta: Option<Text>,
-    // Said only among the failures.
-    pub(crate) because: Option<&'static str>,
 }
 
 // The company that speaks: "Anthropic" of "Claude B" and of "Anthropic key P".
@@ -143,7 +141,6 @@ fn failed(facts: &Facts, happened: &Happened, failure: &Failure) -> Entry {
         .into(),
         said,
         meta: Some(meta),
-        because: Some("No other account was tried, because the request itself was at fault."),
     }
 }
 
@@ -222,7 +219,6 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
         text,
         said,
         meta: None,
-        because: None,
     }
 }
 
@@ -263,6 +259,18 @@ fn together(facts: &Facts, group: &[Happened]) -> Option<Entry> {
             .say(format!(" It was asked {} times.", group.len()))
     };
     Some(entry)
+}
+
+// Said once above the failures.
+pub(crate) fn why_no_other_account(facts: &Facts) -> Option<&'static str> {
+    facts
+        .happened
+        .iter()
+        .any(|happened| matches!(happened.event, Event::Failed(_)))
+        .then_some(
+            "A request refused as invalid is not tried with another account, because the request \
+             itself is at fault.",
+        )
 }
 
 // The newest first.

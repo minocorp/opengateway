@@ -5,14 +5,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Redirect, Response};
 use serde::Deserialize;
 
-use super::add::{choice_list, name_problem};
+use super::add::{alert, choice_list, marks_a_wrong_field, name_problem};
 use super::html::{Html, fixed, html};
 use super::{Owner, Renews, command, in_query, missing, page as document};
 use crate::book::product;
 use crate::door::session::Opens;
 use crate::door::{Broken, Door, join_line};
 use crate::words::Facts;
-use crate::words::home::{self, Action, Headline, Tone};
+use crate::words::home::{self, Action, Headline, Tone, has_a_key};
 use crate::words::rows::{self, Row};
 
 const UP: &str = "curl -fsSL https://raw.githubusercontent.com/minocorp/opengateway/main/up | sh";
@@ -69,7 +69,7 @@ fn header(door: &Door, facts: &Facts, headline: &Headline, address: &str) -> any
         }
         Action::Choices => choice_list(),
         Action::Update => html(
-            "<div class=\"update\"><p>To update, on the server run the install line again:</p>\
+            "<div class=\"update\"><p>Update OpenGateway. With Docker, run the install line again:</p>\
              {}</div>",
             &[&command(UP)],
         ),
@@ -80,7 +80,7 @@ fn header(door: &Door, facts: &Facts, headline: &Headline, address: &str) -> any
         Html::default()
     };
     Ok(html(
-        "<header class=\"{}\"><h1{}>{}</h1><div class=\"lead\">{}</div>{}</header>",
+        "<header class=\"{}\"><h1{} aria-live=\"polite\">{}</h1><div class=\"lead\">{}</div>{}</header>",
         &[&tone(headline.tone), &plain, &title, &lines, &action],
     ))
 }
@@ -99,11 +99,10 @@ fn button(id: i64, what: &'static str, words: &str, quiet: bool) -> Html {
 
 fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
     let is_open = shown.open == Some(row.id);
-    let here = html("/admin?open={}", &[&row.id]);
     let seen = facts.view.accounts.iter().find(|s| s.account.id == row.id);
     if is_open && shown.doing == "remove" {
         let vendor = seen.map_or_default(|s| s.account.company());
-        let ends = if row.kind.is_paid() {
+        let ends = if has_a_key(row.kind) {
             html("This does not end the key at {}.", &[&vendor])
         } else {
             let account = product(row.kind).unwrap_or(vendor);
@@ -114,12 +113,13 @@ fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
         };
         return html(
             "<p class=\"ask\">Remove {} from OpenGateway?</p><p>{}</p>{}\
-             <a class=\"btn quiet\" href=\"{}\">Keep it</a>",
+             <a class=\"btn quiet\" href=\"/admin?open={}#a{}\">Keep it</a>",
             &[
                 &row.label,
                 &ends,
                 &button(row.id, "remove", &format!("Remove {}", row.label), false),
-                &here,
+                &row.id,
+                &row.id,
             ],
         );
     }
@@ -130,30 +130,28 @@ fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
         .collect();
     let name = seen.map_or_default(|s| s.account.name.as_str());
     if is_open && shown.doing == "rename" {
-        let wrong = (!shown.wrong.is_empty()).then(|| {
-            html(
-                "<p class=\"error\" role=\"alert\">{}</p>",
-                &[&name_problem(&shown.wrong)],
-            )
-        });
+        let wrong = (!shown.wrong.is_empty()).then(|| alert(name_problem(&shown.wrong)));
+        let mark = wrong.as_ref().map(|_| marks_a_wrong_field());
         return html(
             "<form method=\"post\" action=\"/admin/account/{}/rename\" class=\"row\">\
              <input id=\"name{}\" name=\"name\" value=\"{}\" maxlength=\"12\" required \
-             aria-label=\"New name\"><button>Rename</button></form>{}",
-            &[&row.id, &row.id, &name, &wrong],
+             aria-label=\"New name\"{}><button>Rename</button></form>{}",
+            &[&row.id, &row.id, &name, &mark, &wrong],
         );
     }
     let pause = (!row.paused).then(|| button(row.id, "pause", "Pause", true));
-    let again = if row.kind.is_paid() {
+    let again = if has_a_key(row.kind) {
         "New key"
     } else {
         "Sign in again"
     };
     html(
-        "{}<a class=\"btn quiet\" href=\"{}&amp;do=rename\">Rename</a>{}\
-         <a class=\"btn quiet\" href=\"{}&amp;do=remove\">Remove</a>\
+        "{}<a class=\"btn quiet\" href=\"/admin?open={}&amp;do=rename#name{}\">Rename</a>{}\
+         <a class=\"btn quiet\" href=\"/admin?open={}&amp;do=remove#a{}\">Remove</a>\
          <a class=\"btn quiet\" href=\"/admin/signin/{}\">{}</a>",
-        &[&about, &here, &pause, &here, &row.id, &again],
+        &[
+            &about, &row.id, &row.id, &pause, &row.id, &row.id, &row.id, &again,
+        ],
     )
 }
 
@@ -194,9 +192,14 @@ fn account(facts: &Facts, row: &Row, shown: &Shown) -> Html {
             &[&button(row.id, "resume", "Resume", true)],
         )
     });
+    // Here a long name may have a line of its own. In a sentence it stays beside its vendor.
+    let (vendor, name) = row
+        .label
+        .rsplit_once(' ')
+        .unwrap_or(("", row.label.as_str()));
     html(
         "<li class=\"item {}{}\" id=\"a{}\"><details{}><summary class=\"acc\">\
-         <span class=\"who\">{}</span><div class=\"state\">{}{}</div>\
+         <span class=\"who\">{} <b>{}</b></span><div class=\"state\">{}{}</div>\
          <div class=\"side\">{}</div></summary>\
          <div class=\"actions\">{}</div></details>{}</li>",
         &[
@@ -204,7 +207,8 @@ fn account(facts: &Facts, row: &Row, shown: &Shown) -> Html {
             &shape,
             &row.id,
             &open,
-            &crate::words::Text::default().account(&row.label),
+            &vendor,
+            &name,
             &status,
             &note,
             &meters(row),
@@ -220,10 +224,14 @@ fn notice(facts: &Facts, shown: &Shown) -> Option<Html> {
     } else {
         let id = shown.restored?;
         let seen = facts.view.accounts.iter().find(|s| s.account.id == id)?;
-        if !seen.outs.is_empty() {
-            return None;
+        let label = seen.account.label();
+        if seen.outs.is_empty() {
+            html("{} can answer again.", &[&label])
+        } else if has_a_key(seen.account.kind) {
+            html("{} has the new key now.", &[&label])
+        } else {
+            html("{} has the new sign-in now.", &[&label])
         }
-        html("{} can answer again.", &[&seen.account.label()])
     };
     Some(html("<p class=\"done\" role=\"status\">{}</p>", &[&said]))
 }
@@ -244,12 +252,12 @@ fn body(
         .map(|row| row.label.chars().count())
         .max()
         .unwrap_or(0)
-        .clamp(9, 26);
+        .clamp(9, 20);
     let list = |rows: &[Row]| -> Html { rows.iter().map(|r| account(facts, r, shown)).collect() };
     let plans = (!accounts.plans.is_empty()).then(|| {
         let heading = accounts.heading.map(|h| html("<h2>{}</h2>", &[&h]));
         html(
-            "<section class=\"plans\">{}<ul>{}</ul></section>",
+            "<section class=\"plans\">{}<ul id=\"plans\">{}</ul></section>",
             &[&heading, &list(&accounts.plans)],
         )
     });
@@ -318,7 +326,7 @@ pub(super) async fn change(
     let to = match what.as_str() {
         "pause" | "resume" => {
             book.pause(id, what == "pause")?;
-            "/admin".to_owned()
+            format!("/admin#a{id}")
         }
         "remove" => {
             book.remove_account(id)?;
@@ -329,10 +337,14 @@ pub(super) async fn change(
             match super::add::check_name(&book.view(), name, Some(id)) {
                 Ok(()) => {
                     book.rename(id, name)?;
-                    "/admin".to_owned()
+                    if change.from == "added" {
+                        "/admin".to_owned()
+                    } else {
+                        format!("/admin#a{id}")
+                    }
                 }
                 Err(wrong) if change.from == "added" => format!("/admin/added/{id}?wrong={wrong}"),
-                Err(wrong) => format!("/admin?open={id}&do=rename&wrong={wrong}"),
+                Err(wrong) => format!("/admin?open={id}&do=rename&wrong={wrong}#name{id}"),
             }
         }
         _ => return Ok(missing()),

@@ -79,7 +79,8 @@ fn page(status: StatusCode, title: &str, renews: Renews, body: &Html) -> Respons
     let headers = [
         (header::CONTENT_TYPE, "text/html; charset=utf-8"),
         (header::CONTENT_SECURITY_POLICY, ALLOWED.as_str()),
-        (header::CACHE_CONTROL, "no-store"),
+        // A proxy that rewrites the page would change the style and the script that `ALLOWED` names.
+        (header::CACHE_CONTROL, "no-store, no-transform"),
         (header::REFERRER_POLICY, "same-origin"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
@@ -106,8 +107,8 @@ fn in_query(value: &str) -> String {
     out
 }
 
-fn now_link() -> Html {
-    back("/admin", "Now")
+fn home_link() -> Html {
+    back("/admin", "Home")
 }
 
 fn heading(title: &str) -> Html {
@@ -127,12 +128,12 @@ fn command(line: &str) -> Html {
     )
 }
 
-fn locked() -> Response {
+fn locked(said: &str) -> Response {
     let body = html(
-        "<header class=\"act\"><h1>This page opens with a link from your server.\
-         </h1><div class=\"lead\"><p>Run this on the machine where OpenGateway runs, then open the \
-         link it prints:</p></div>{}</header>",
-        &[&command("docker exec opengateway opengateway")],
+        "<header class=\"act\"><h1>{}</h1><div class=\"lead\"><p>Run this on the machine where \
+         OpenGateway runs, then open the link it prints (it works once, for 10 minutes):</p></div>{}\
+         <p class=\"hint\">Without Docker the command is <code>opengateway</code>.</p></header>",
+        &[&said, &command("docker exec opengateway opengateway")],
     );
     page(
         StatusCode::UNAUTHORIZED,
@@ -224,7 +225,7 @@ async fn enter(
         return Ok(Redirect::to("/admin").into_response());
     }
     if !is_open {
-        return Ok(locked());
+        return Ok(locked("That link no longer works."));
     }
     let key = new_key()?;
     let zone = zone_of(&headers);
@@ -237,6 +238,8 @@ async fn enter(
 
 // Somebody who holds the cookie of the page, and for a form, sent it from the page.
 struct Owner {
+    // The browser it is, in the list of computers.
+    browser: i64,
     headers: HeaderMap,
     zone: Option<String>,
 }
@@ -250,7 +253,7 @@ impl FromRequestParts<Arc<Door>> for Owner {
     ) -> impl Future<Output = Result<Self, Response>> + Send {
         let owner = Self::of(parts, door).map_err(|no| match no {
             No::Foreign => refused(),
-            No::Locked => locked(),
+            No::Locked => locked("This page opens with a link from your server."),
             No::Broken(error) => Broken(error).into_response(),
         });
         std::future::ready(owner)
@@ -276,6 +279,7 @@ impl Owner {
         });
         kept.map_err(No::Broken)?;
         Ok(Self {
+            browser: computer.id,
             headers: parts.headers.clone(),
             zone: zone.or(computer.zone),
         })
