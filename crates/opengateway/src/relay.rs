@@ -745,13 +745,9 @@ impl Relay {
                     no_such_model.get_or_insert((account, failed.said));
                     continue;
                 }
-                Verdict::TooMuch => {
-                    cannot_read.push(id);
-                    last_words = failed.said.or(last_words);
-                    continue;
-                }
-                // About what OpenGateway made of the question, not about the agent's own bytes.
-                Verdict::Invalid | Verdict::Sealed => {
+                // About what OpenGateway made of the question or about its length, so that another
+                // account may still read it.
+                Verdict::Invalid | Verdict::Sealed | Verdict::TooMuch => {
                     cannot_read.push(id);
                     last_words = failed.said.or(last_words);
                     continue;
