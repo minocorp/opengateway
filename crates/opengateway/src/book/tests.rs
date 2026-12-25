@@ -95,6 +95,40 @@ fn everything_that_matters_survives_a_restart() {
 }
 
 #[test]
+fn a_new_key_or_resume_tries_an_account_again_but_no_named_limit() {
+    let folder = Folder::new("again");
+    let book = Book::open(&folder.0).unwrap();
+    let id = book
+        .add_account("P", Kind::AnthropicKey, sign_in("one"), None)
+        .unwrap()
+        .id;
+    let is_out = |trouble| {
+        book.failed(&call(id, crate::now()), trouble, None);
+        book.why_out(id, "claude-x").is_some()
+    };
+    assert!(is_out(Trouble::NoMoney));
+    book.sign_in_again(id, sign_in("two")).unwrap();
+    assert_eq!(book.why_out(id, "claude-x"), None);
+
+    assert!(is_out(Trouble::Refused));
+    book.pause(id, true).unwrap();
+    book.pause(id, false).unwrap();
+    assert_eq!(book.why_out(id, "claude-x"), None);
+
+    assert_eq!(book.view().accounts[0].outs[0].why, Why::Refused);
+
+    book.sign_in_again(id, sign_in("three")).unwrap();
+    assert!(is_out(Trouble::Limit {
+        until: Some(crate::now() + 3_600_000),
+        window_minutes: Some(300),
+        this_model: false,
+    }));
+    book.pause(id, true).unwrap();
+    book.pause(id, false).unwrap();
+    assert_eq!(book.why_out(id, "claude-x"), Some(FIVE_HOURS));
+}
+
+#[test]
 fn only_one_process_may_use_a_folder() {
     let folder = Folder::new("lock");
     let _first = Book::open(&folder.0).unwrap();
