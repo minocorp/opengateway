@@ -57,7 +57,9 @@ pub(crate) fn nothing_left(
     address: &str,
 ) -> ErrorBody {
     if view.accounts.is_empty() {
-        let message = format!("No plan yet. Open {address}/admin and add one.");
+        let message = format!(
+            "OpenGateway has no plan to answer with yet. Add your Claude or ChatGPT plan at {address}/admin"
+        );
         return ErrorBody::new(403, ErrorKind::Permission, message);
     }
     if view
@@ -67,16 +69,24 @@ pub(crate) fn nothing_left(
     {
         return ErrorBody::new(529, ErrorKind::Overloaded, "No account answers right now.");
     }
-    let signed_out: Vec<String> = view
-        .accounts
-        .iter()
-        .filter(|seen| is_out_only_by(seen, |why| matches!(why, Why::SignIn | Why::Refused)))
-        .map(|seen| seen.account.label())
-        .collect();
+    let out_by = |is_why: fn(Why) -> bool| -> Vec<String> {
+        view.accounts
+            .iter()
+            .filter(|seen| is_out_only_by(seen, is_why))
+            .map(|seen| seen.account.label())
+            .collect()
+    };
+    let signed_out = out_by(|why| matches!(why, Why::SignIn | Why::Refused));
     let sign_in = match signed_out.as_slice() {
         [] => String::new(),
         [one] => format!(" {one} needs a new sign-in: {address}/admin"),
         several => format!(" {} need a new sign-in: {address}/admin", list(several)),
+    };
+    let empty = out_by(|why| why == Why::NoMoney);
+    let no_money = match empty.as_slice() {
+        [] => String::new(),
+        [one] => format!(" {one} has no money left."),
+        several => format!(" {} have no money left.", list(several)),
     };
     let clock = Clock::new(view.now, zone);
     if let Some((until, id)) = back {
@@ -84,7 +94,7 @@ pub(crate) fn nothing_left(
             429,
             ErrorKind::UsageLimit,
             format!(
-                "Every plan is used up. {} is free first, at {} ({}). Then type \"continue\".{sign_in}",
+                "Every plan is used up. {} is free first, at {} ({}). Then type \"continue\".{no_money}{sign_in}",
                 view.label(id).unwrap_or_default(),
                 clock.when(until),
                 clock.distance(until),
@@ -99,21 +109,21 @@ pub(crate) fn nothing_left(
         .any(|seen| is_out_only_by(seen, |why| why == Why::Limit))
     {
         let message = format!(
-            "Every plan is used up, and none says until when. Type \"continue\" in a while.{sign_in}"
+            "Every plan is used up, and none says until when. Type \"continue\" in a while.{no_money}{sign_in}"
         );
         return ErrorBody::new(429, ErrorKind::UsageLimit, message);
     }
     let message = if sign_in.is_empty() {
         format!("No account can answer this. See {address}/admin")
     } else {
-        format!("No account can answer.{sign_in}")
+        format!("No account can answer.{no_money}{sign_in}")
     };
     ErrorBody::new(403, ErrorKind::Permission, message)
 }
 
 pub(crate) fn unknown_key(address: &str) -> ErrorBody {
     let message = format!(
-        "OpenGateway does not know this computer. Open {address}/admin/computers and paste its line into a terminal on this computer."
+        "OpenGateway does not know this computer. Copy the command shown at {address}/admin/computers and run it here, in a terminal."
     );
     ErrorBody::new(401, ErrorKind::Authentication, message)
 }
