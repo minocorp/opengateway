@@ -572,11 +572,6 @@ impl Reader {
         })
     }
 
-    pub(crate) fn last_answer_at(&self) -> rusqlite::Result<Option<i64>> {
-        self.0
-            .query_row("SELECT max(at) FROM answer", [], |row| row.get(0))
-    }
-
     pub(crate) fn paid_use(&self, account: &str, from: i64) -> rusqlite::Result<Option<PaidUse>> {
         let last_at: Option<i64> = self.0.query_row(
             "SELECT max(at) FROM answer WHERE account = ?1",

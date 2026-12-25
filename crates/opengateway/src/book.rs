@@ -56,8 +56,6 @@ struct State {
     shares: HashMap<AccountId, Shares>,
     shares_saved_at: HashMap<AccountId, i64>,
     outs: Vec<Out>,
-    // The vendor's own sentence for an account it refuses.
-    words: HashMap<AccountId, String>,
     computers: Vec<Computer>,
     conversations: HashMap<String, Conversation>,
     working: HashMap<String, Working>,
@@ -94,7 +92,6 @@ pub(crate) struct Seen {
     pub(crate) account: Arc<Account>,
     pub(crate) shares: Option<Shares>,
     pub(crate) outs: Vec<Out>,
-    pub(crate) words: Option<String>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -192,7 +189,6 @@ impl Book {
                 shares: learned.shares,
                 shares_saved_at: HashMap::new(),
                 outs: learned.outs,
-                words: HashMap::new(),
                 computers: loaded.computers,
                 conversations: learned.conversations,
                 working: HashMap::new(),
@@ -276,9 +272,6 @@ impl Book {
         let Some(out) = record(&mut state.outs, call, trouble, crate::now()) else {
             return;
         };
-        if let (Why::Refused | Why::SignIn, Some(words)) = (out.why, &words) {
-            state.words.insert(call.account, words.clone());
-        }
         if out.times == 0
             && let Some(account) = state.label(call.account)
         {
@@ -417,7 +410,6 @@ impl Book {
     pub(crate) fn answered(&self, call: &Call<'_>, answer: Answer) {
         let mut state = locked(&self.state);
         if !answered(&mut state.outs, call).is_empty() {
-            state.words.remove(&call.account);
             self.save_outs(&state);
         }
         drop(state);
@@ -469,7 +461,6 @@ impl Book {
                         .filter(|out| out.account == account.id && still_stands(out, now))
                         .cloned()
                         .collect(),
-                    words: state.words.get(&account.id).cloned(),
                     account: Arc::clone(account),
                 })
                 .collect(),
@@ -529,7 +520,6 @@ impl Book {
         state
             .outs
             .retain(|out| out.account != id || !matches!(out.why, Why::SignIn | Why::Refused));
-        state.words.remove(&id);
         self.save_outs(&state);
         let label = state.label(id);
         drop(state);
