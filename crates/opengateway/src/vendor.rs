@@ -357,6 +357,9 @@ pub(crate) fn said_in(body: &Value) -> Option<&str> {
 }
 
 pub(crate) const TOO_LONG: &str = "prompt is too long";
+// Claude Code shortens the conversation when it reads this.
+// https://github.com/anthropics/claude-code/issues/61869
+const LONG_CONTEXT: &str = "required for long context";
 
 fn error_of(data: &Value) -> &Value {
     data.pointer("/response/error")
@@ -369,6 +372,7 @@ pub(crate) fn is_about_length(body: &[u8]) -> bool {
     let error = error_of(&body);
     field(error, "/code") == "context_length_exceeded"
         || field(error, "/message").starts_with(TOO_LONG)
+        || field(error, "/message").contains(LONG_CONTEXT)
 }
 
 // https://github.com/openai/codex/issues/56164
@@ -398,8 +402,7 @@ pub(crate) fn refusal(
     if status == 404 || is_without_model(code, message) {
         return Verdict::NoSuchModel;
     }
-    // https://github.com/anthropics/claude-code/issues/61869
-    if message.contains("required for long context") {
+    if message.contains(LONG_CONTEXT) {
         return Verdict::TooMuch;
     }
     if let Some(limit) = limit(kind, status, headers, body, now) {

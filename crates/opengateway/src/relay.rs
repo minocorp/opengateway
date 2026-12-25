@@ -738,7 +738,8 @@ impl Relay {
                     cannot_read.push(id);
                     // Where nobody of the vendor knows the model its name is wrong, and a stand-in
                     // would hide that.
-                    if !account.kind.is_other() && !self.book.has_another_with(&model, &cannot_read)
+                    if !account.kind.is_other()
+                        && !self.book.may_know(&model, ask.claude_code, &cannot_read)
                     {
                         cannot_read.extend(self.book.without_model(&model));
                     }

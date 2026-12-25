@@ -309,7 +309,8 @@ impl Book {
             knocked(&mut state.outs, account, now);
         }
         // One question asks, and the others stay where they are until it is answered.
-        if let Choice::Send { account, .. } = choice
+        if may_knock
+            && let Choice::Send { account, .. } = choice
             && state
                 .shares
                 .get(&account)
@@ -329,11 +330,15 @@ impl Book {
             .is_some_and(|a| decide::has_model(a, model, &accounts))
     }
 
-    pub(crate) fn has_another_with(&self, model: &str, but: &[AccountId]) -> bool {
+    // Whether an account that has not refused yet knows the model.
+    pub(crate) fn may_know(&self, model: &str, claude_code: bool, refused: &[AccountId]) -> bool {
         let accounts = locked(&self.state).for_the_rule();
-        accounts
-            .iter()
-            .any(|a| !a.paused && !but.contains(&a.id) && decide::has_model(a, model, &accounts))
+        accounts.iter().any(|a| {
+            !a.paused
+                && !refused.contains(&a.id)
+                && decide::may_serve(a.kind, claude_code)
+                && decide::has_model(a, model, &accounts)
+        })
     }
 
     pub(crate) fn without_model(&self, model: &str) -> Vec<AccountId> {
