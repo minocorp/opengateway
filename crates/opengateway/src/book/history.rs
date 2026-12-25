@@ -14,7 +14,8 @@ const CONVERSATIONS_KEPT: i64 = 30 * DAY;
 const EVENTS_KEPT: i64 = 90 * DAY;
 const ANSWERS_KEPT: i64 = 100_000;
 const TIDY_EVERY: u32 = 2_000;
-const WAITING_WRITES: usize = 65_536;
+// Several seconds of them at full load. The queue takes the room for all at once, so it holds boxes.
+const WAITING_WRITES: usize = 16_384;
 const ONE_TROUBLE: i64 = 600_000;
 const ONE_STOP: i64 = 3_600_000;
 
@@ -190,7 +191,7 @@ fn parsed<T: serde::de::DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
 
 #[derive(Debug)]
 pub(super) struct Writer {
-    queue: SyncSender<Write>,
+    queue: SyncSender<Box<Write>>,
     thread: JoinHandle<()>,
 }
 
@@ -198,7 +199,7 @@ impl Writer {
     // History may be deleted at any time, so a full queue or a full disk costs a line of it and
     // never a question.
     pub(super) fn send(&self, write: Write) {
-        match self.queue.try_send(write) {
+        match self.queue.try_send(Box::new(write)) {
             Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
         }
     }
@@ -310,7 +311,7 @@ fn learned(db: &Connection, now: i64) -> rusqlite::Result<Learned> {
     })
 }
 
-fn keep_writing(mut db: Connection, path: &Path, writes: &Receiver<Write>) {
+fn keep_writing(mut db: Connection, path: &Path, writes: &Receiver<Box<Write>>) {
     if let Err(error) = tidy(&db, crate::now()) {
         crate::note(format_args!("cannot tidy the history: {error}"));
     }
@@ -338,10 +339,10 @@ fn keep_writing(mut db: Connection, path: &Path, writes: &Receiver<Write>) {
     }
 }
 
-fn apply(db: &mut Connection, batch: &[Write]) -> rusqlite::Result<()> {
+fn apply(db: &mut Connection, batch: &[Box<Write>]) -> rusqlite::Result<()> {
     let db = db.transaction()?;
     for write in batch {
-        match write {
+        match write.as_ref() {
             Write::Conversation(id, c) => {
                 db.prepare_cached(
                     "INSERT OR REPLACE INTO conversation VALUES (?1, ?2, ?3, ?4, ?5)",
