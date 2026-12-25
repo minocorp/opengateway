@@ -312,13 +312,16 @@ pub(crate) fn record(
     // What was written down before the clock was set back says nothing about now.
     outs.retain(|out| out.since <= now);
     let is_known = outs
-        .iter()
-        .filter(|out| out.covers(call.account, call.model))
+        .iter_mut()
+        .filter(|out| out.covers(call.account, call.model) && out.holds(now))
         .any(|out| {
-            out.holds(now)
-                && (call.sent_at < out.since
-                    || (matches!(out.why, Why::Limit | Why::NoMoney)
-                        && matches!(why, Why::Outage | Why::Silent)))
+            let is_a_failed_knock = matches!(out.why, Why::Limit | Why::NoMoney)
+                && matches!(why, Why::Outage | Why::Silent);
+            if is_a_failed_knock {
+                // It may have taken minutes, and the same question must not knock again.
+                out.knocked_at = now;
+            }
+            is_a_failed_knock || call.sent_at < out.since
         });
     if is_known {
         return None;

@@ -83,9 +83,10 @@ pub(crate) struct Book {
     _lock: File,
 }
 
-// A refused sign-in stays true after its time is up, until an answer or a new sign-in.
+// A refused sign-in and an empty key stay true after their time is up, until an answer or a new
+// sign-in.
 fn still_stands(out: &Out, now: i64) -> bool {
-    out.holds(now) || matches!(out.why, Why::SignIn | Why::Refused)
+    out.holds(now) || matches!(out.why, Why::SignIn | Why::Refused | Why::NoMoney)
 }
 
 // Everything the pages and the agents' messages are made from.
