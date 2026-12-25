@@ -8,12 +8,12 @@ use futures_util::Stream;
 use proto::error::{ErrorBody, ErrorKind};
 use proto::translate::{self, Collector, To};
 use proto::{Api, sealed, sse};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::time::timeout;
 
 use super::alive::{event_stream, is_event_stream};
 use super::frames::{Cut, Frames, Meaning, meaning};
-use super::{Ask, Asker, Relay, json_response, refusal};
+use super::{Ask, Asker, Relay, json_response, millis, refusal};
 use crate::book::{Account, Answer, Book, Event, Failure, Left};
 use crate::decide::{Call, Kind, Trouble};
 use crate::vendor::{self, Vendors, Verdict};
@@ -84,16 +84,15 @@ impl Pending {
     }
 
     fn whole(self) {
-        let now = crate::now();
         let answer = Answer {
-            at: now,
+            at: crate::now(),
             computer: self.asker.computer.clone(),
             program: self.asker.program.clone(),
             conversation: self.asker.agent.clone(),
             asked: self.asker.model.clone(),
             answered: (self.model != self.asker.model).then(|| self.model.clone()),
             account: self.account.label(),
-            ms: now - self.asker.asked_at,
+            ms: millis(self.asker.asked.elapsed()),
             left: self.left.clone(),
         };
         self.book.answered(&self.call(), answer);
@@ -323,6 +322,8 @@ fn in_the_clients_form(client: Api, status: u16, body: &[u8]) -> Said {
     // https://platform.claude.com/docs/en/api/errors
     let message = if is_about_length && !words.starts_with(vendor::TOO_LONG) {
         format!("{}: {words}", vendor::TOO_LONG)
+    } else if words.is_empty() {
+        format!("The vendor refused this question with status {status} and no words.")
     } else {
         words.clone()
     };
@@ -342,7 +343,9 @@ fn said_in_stream(client: Api, raw: &Bytes) -> Said {
 
 fn said(ask: &Ask, translated: bool, status: u16, headers: &HeaderMap, body: Bytes) -> Said {
     let mut said = in_the_clients_form(ask.api, status, &body);
-    if !translated {
+    // What is no JSON was not said by the vendor's API but by something in between.
+    let is_the_vendors = serde_json::from_slice::<Map<String, Value>>(&body).is_ok();
+    if !translated && is_the_vendors {
         *said.response = json_response(status, body);
         for name in ["request-id", "x-request-id", "x-should-retry"] {
             if let Some(value) = headers.get(name) {
