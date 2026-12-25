@@ -112,6 +112,9 @@ fn a_new_key_or_resume_tries_an_account_again_but_no_named_limit() {
     book.pause(id, false).unwrap();
     assert_eq!(book.why_out(id, "claude-x"), None);
 
+    assert_eq!(book.view().accounts[0].outs[0].why, Why::Refused);
+
+    book.sign_in_again(id, sign_in("three")).unwrap();
     assert!(is_out(Trouble::Limit {
         until: Some(crate::now() + 3_600_000),
         window_minutes: Some(300),

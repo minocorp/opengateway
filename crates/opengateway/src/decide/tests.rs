@@ -383,6 +383,8 @@ fn an_empty_key_is_tried_again_where_it_would_be_asked() {
     assert_eq!(decide(&claude(), &all, &known, 45 * SECOND), knock(P));
     fail(&mut known, P, Trouble::Outage, 45 * SECOND, 46 * SECOND);
     assert!(known.iter().any(|out| out.why == Why::NoMoney));
+    assert_eq!(decide(&claude(), &all, &known, 90 * SECOND), back);
+    assert_eq!(decide(&claude(), &all, &known, 91 * SECOND), knock(P));
     all.push(account(C, Kind::ChatGptPlan));
     assert_eq!(decide(&claude(), &all, &known, 80 * SECOND), send(C));
 }

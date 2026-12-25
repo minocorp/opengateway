@@ -626,9 +626,9 @@ impl Book {
     pub(crate) fn sign_in_again(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<()> {
         self.renew(id, sign_in)?;
         let mut state = locked(&self.state);
-        state.outs.retain(|out| {
-            out.account != id || matches!(out.why, Why::Limit | Why::Outage | Why::Silent)
-        });
+        state
+            .outs
+            .retain(|out| out.account != id || out.time_is_named);
         self.save_outs(&state);
         let label = state.label(id);
         drop(state);
@@ -665,11 +665,15 @@ impl Book {
             accounts::save_account(&locked(&self.db), &account)?;
             self.settle()?;
             if !paused {
-                // The owner wants it tried again. Only what the vendor named an end for stands.
+                // The owner wants it tried again. What the vendor named an end for stands, and
+                // what is refused stays on the page until it answers.
+                let now = crate::now();
                 let mut state = locked(&self.state);
-                state
-                    .outs
-                    .retain(|out| out.account != id || out.time_is_named);
+                for out in &mut state.outs {
+                    if out.account == id && !out.time_is_named {
+                        out.until = out.until.min(now);
+                    }
+                }
                 self.save_outs(&state);
             }
             let account = account.label();
