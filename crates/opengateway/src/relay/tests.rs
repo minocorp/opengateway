@@ -1252,16 +1252,24 @@ async fn the_newest_of_the_best_models_steps_in() {
         { "id": "o9", "created": 8 },
     ] });
     let closed = refuses(403, &Value::Null);
-    for (kind, list, answer, expected) in [
+    for (kind, asked, list, answer, expected) in [
         (
             Kind::AnthropicKey,
+            "gpt-x",
             refuses(200, &claude),
             claude_says("hi"),
             "claude-opus-5-7",
         ),
-        (Kind::OpenAiKey, refuses(200, &gpt), gpt_says("hi"), "gpt-6"),
+        (
+            Kind::OpenAiKey,
+            "claude-x",
+            refuses(200, &gpt),
+            gpt_says("hi"),
+            "gpt-6",
+        ),
         (
             Kind::ClaudePlan,
+            "gpt-x",
             closed,
             claude_says("hi"),
             "claude-opus-5-6",
@@ -1269,8 +1277,7 @@ async fn the_newest_of_the_best_models_steps_in() {
     ] {
         let lab = Lab::new("best", &[("K", kind)]).await;
         lab.script("K", vec![list, answer]);
-        lab.ask(Api::Messages, &CLAUDE_CODE, &question("glm-5"))
-            .await;
+        lab.ask(Api::Messages, &CLAUDE_CODE, &question(asked)).await;
         assert_eq!(lab.last_seen().json()["model"], expected);
     }
 }
