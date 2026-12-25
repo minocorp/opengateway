@@ -1,0 +1,97 @@
+#!/bin/sh
+# Starts OpenGateway in Docker, or replaces the running one by the newest, keeping its data.
+# https://github.com/minocorp/opengateway
+main() {
+  set -eu
+  image=${OPENGATEWAY_IMAGE:-ghcr.io/minocorp/opengateway}
+  command -v docker >/dev/null 2>&1 || stop "Docker is needed: https://docs.docker.com/get-docker/"
+  docker info >/dev/null 2>&1 || stop "Docker does not answer. Start it, or run this line with sudo sh."
+  # A local build that no registry has will do.
+  docker pull "$image" || docker image inspect "$image" >/dev/null 2>&1 || stop "Cannot get $image."
+
+  address=$(own_address)
+  if [ -n "$address" ]; then
+    publish=$address:8787:8787
+    tell="OPENGATEWAY_ADDRESS=http://$address:8787"
+  else
+    publish=127.0.0.1:8787:8787
+    tell=OPENGATEWAY_ADDRESS=
+  fi
+
+  # The old one is kept until the new one runs.
+  old=
+  if docker container inspect opengateway >/dev/null 2>&1; then
+    old=opengateway-old
+    docker rm -f "$old" >/dev/null 2>&1 || true
+    docker stop opengateway >/dev/null
+    docker rename opengateway "$old"
+  fi
+  # shellcheck disable=SC2086 # several arguments are meant to be several words
+  if ! docker run -d --name opengateway --restart unless-stopped -v opengateway:/data \
+    -p "$publish" -e "$tell" ${OPENGATEWAY_DOCKER_ARGS:-} "$image" >/dev/null; then
+    if [ -n "$old" ]; then
+      docker rm -f opengateway >/dev/null 2>&1 || true
+      docker rename "$old" opengateway
+      docker start opengateway >/dev/null
+      stop "The new one did not start. The old one runs again."
+    fi
+    stop "OpenGateway did not start."
+  fi
+
+  tries=0
+  until said=$(docker exec opengateway opengateway 2>/dev/null); do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 30 ]; then
+      docker logs --tail 20 opengateway >&2 || true
+      if [ -n "$old" ]; then
+        docker rm -f opengateway >/dev/null
+        docker rename "$old" opengateway
+        docker start opengateway >/dev/null
+        stop "The new one did not come up. The old one runs again."
+      fi
+      stop "OpenGateway did not come up."
+    fi
+    sleep 1
+  done
+  [ -z "$old" ] || docker rm "$old" >/dev/null
+
+  printf '\n%s\n' "$said"
+  if [ -z "$address" ]; then
+    printf '\n%s\n' "This machine has only a public address, so OpenGateway listens on 127.0.0.1 only. Put an HTTPS proxy in front of port 8787."
+  fi
+}
+
+stop() {
+  printf '%s\n' "$1" >&2
+  exit 1
+}
+
+# An address your other computers can reach and the internet cannot: of Tailscale, else of the
+# network this machine is in. Nothing if there is only a public one.
+own_address() {
+  for tailscale in tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
+    if command -v "$tailscale" >/dev/null 2>&1; then
+      found=$("$tailscale" ip -4 2>/dev/null | head -n 1) || true
+      case $found in
+        100.*)
+          echo "$found"
+          return
+          ;;
+      esac
+    fi
+  done
+  case $(uname) in
+    Darwin)
+      through=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')
+      found=$(ipconfig getifaddr "$through" 2>/dev/null) || true
+      ;;
+    *)
+      found=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+      ;;
+  esac
+  case $found in
+    10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) echo "$found" ;;
+  esac
+}
+
+main
