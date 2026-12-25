@@ -185,13 +185,25 @@ fn item(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
             }));
         }
         "function_call_output" | "custom_tool_call_output" => {
-            let result = ToolResult {
-                id: item.need("call_id")?,
-                parts: content(item.need("output")?, &mut out.dropped)?,
-                is_error: false,
-                custom: kind == "custom_tool_call_output",
-            };
-            out.request.items.push(Item::ToolResult(result));
+            let mut parts = content(item.need("output")?, &mut out.dropped)?;
+            if let Some(id) = item.take("call_id")? {
+                out.request.items.push(Item::ToolResult(ToolResult {
+                    id,
+                    parts,
+                    is_error: false,
+                    custom: kind == "custom_tool_call_output",
+                }));
+            } else {
+                // Codex brings goals and what an editor shows as results of calls never made.
+                // https://github.com/openai/codex/blob/main/codex-rs/core/src/context/world_state/additional_context.rs
+                let name: String = item.need("name")?;
+                let name = match item.take::<String>("namespace")? {
+                    Some(space) => format!("{space}.{name}"),
+                    None => name,
+                };
+                parts.insert(0, Part::Text(format!("Output of {name}:")));
+                out.request.items.push(Item::User(parts));
+            }
         }
         "additional_tools" => {
             item.ignore(&["role"]);

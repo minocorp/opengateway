@@ -486,3 +486,18 @@ fn tools_reach_a_responses_vendor_in_a_form_it_accepts() {
     assert_eq!(body["tools"][1]["strict"], false);
     assert_eq!(notes, ["dropped max_tokens, tools.strict"]);
 }
+
+#[test]
+fn an_output_without_a_call_is_told_as_one() {
+    let body = codex(&json!([
+        { "type": "function_call_output", "namespace": "agent", "name": "goal_objective",
+          "output": "ship it" },
+        { "role": "user", "content": "go on" },
+    ]));
+    let (body, notes) = sent(Api::Responses, Vendor::Messages, &body);
+    let content = &body["messages"][0]["content"];
+    assert_eq!(content[0]["text"], "Output of agent.goal_objective:");
+    assert_eq!(content[1]["text"], "ship it");
+    assert_eq!(content[2]["text"], "go on");
+    assert_eq!(notes, [] as [String; 0]);
+}
