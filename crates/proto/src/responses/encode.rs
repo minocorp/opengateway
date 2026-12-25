@@ -1,4 +1,8 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 
 use super::types::{Format, Item, Part, Reasoning, Request, Text, Tool};
@@ -43,7 +47,11 @@ pub(crate) fn request(
     if instructions.is_empty() && chatgpt {
         "You are a helpful coding assistant.".clone_into(&mut instructions);
     }
-    let tools = request.tools.iter().map(tool).collect::<Vec<_>>();
+    let tools = request
+        .tools
+        .iter()
+        .map(tool)
+        .collect::<serde_json::Result<Vec<_>>>()?;
     let tool_choice = request
         .tool_choice
         .as_ref()
@@ -74,14 +82,27 @@ pub(crate) fn request(
     })
 }
 
-fn tool(tool: &ir::Tool) -> Tool<'_> {
+// OpenAI refuses an object that does not say its properties, as MCP lets a tool without any.
+// https://github.com/openai/codex/blob/main/codex-rs/tools/src/mcp_tool.rs
+fn with_properties(schema: &RawValue) -> serde_json::Result<Cow<'_, RawValue>> {
+    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(schema.get())?;
+    let is_said = |raw: &&RawValue| raw.get() != "null";
+    if fields.get("properties").is_some_and(is_said) {
+        return Ok(Cow::Borrowed(schema));
+    }
+    let none = to_raw_value(&json!({}))?;
+    fields.insert("properties".to_owned(), &none);
+    to_raw_value(&fields).map(Cow::Owned)
+}
+
+fn tool(tool: &ir::Tool) -> serde_json::Result<Tool<'_>> {
     let name = &tool.name;
     let description = tool.description.as_deref();
-    match &tool.input {
+    Ok(match &tool.input {
         Input::Json { schema, strict } => Tool::Function {
             name,
             description,
-            parameters: schema.as_deref(),
+            parameters: schema.as_deref().map(with_properties).transpose()?,
             // Left out it means true here, and false in the Messages API.
             // https://platform.openai.com/docs/api-reference/responses/create
             strict: *strict,
@@ -91,7 +112,7 @@ fn tool(tool: &ir::Tool) -> Tool<'_> {
             description,
             format: format.as_deref(),
         },
-    }
+    })
 }
 
 fn tool_choice(choice: &ir::ToolChoice, tools: &[ir::Tool]) -> Option<Value> {

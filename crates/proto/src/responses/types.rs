@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -53,7 +55,7 @@ pub(super) enum Tool<'a> {
         name: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<&'a str>,
-        parameters: Option<&'a RawValue>,
+        parameters: Option<Cow<'a, RawValue>>,
         strict: bool,
     },
     Custom {

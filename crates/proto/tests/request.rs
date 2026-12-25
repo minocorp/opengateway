@@ -469,3 +469,20 @@ fn a_conversation_that_asked_an_advisor_goes_on_without_it() {
         ["dropped content.advisor_tool_result, content.server_tool_use, tools.advisor_20260301"]
     );
 }
+
+#[test]
+fn tools_reach_a_responses_vendor_in_a_form_it_accepts() {
+    let mut body = claude(&hello());
+    body["tools"] = json!([
+        { "name": "a", "input_schema": { "type": "object", "additionalProperties": false } },
+        { "name": "b", "strict": true, "input_schema": { "type": "object",
+            "properties": { "x": { "type": "string" } }, "additionalProperties": false } },
+    ]);
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+    assert_eq!(
+        body["tools"][0]["parameters"],
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    );
+    assert_eq!(body["tools"][1]["strict"], false);
+    assert_eq!(notes, ["dropped max_tokens, tools.strict"]);
+}

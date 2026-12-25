@@ -362,12 +362,17 @@ fn tool(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
         }
         return Err(DecodeError::unsupported(format!("tool type `{kind}`")));
     }
+    // Anthropic lets a strict schema leave properties optional, which OpenAI refuses.
+    // https://developers.openai.com/api/docs/guides/function-calling
+    if tool.take("strict")? == Some(true) {
+        out.dropped.insert("tools.strict".to_owned());
+    }
     let declared = Tool {
         name: tool.need("name")?,
         description: tool.take("description")?,
         input: Input::Json {
             schema: Some(tool.need("input_schema")?),
-            strict: tool.take("strict")?.unwrap_or(false),
+            strict: false,
         },
     };
     tool.finish(&mut out.dropped);
