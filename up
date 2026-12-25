@@ -14,10 +14,9 @@ main() {
     docker rename opengateway-old opengateway >/dev/null 2>&1 || true
 
   address=$(own_address)
-  reach=${address:-127.0.0.1}
-  listen=$reach
-  # Without a public address nobody outside gets in, so every private one will do.
-  [ -z "$address" ] || [ -n "$(public_addresses)" ] || listen=0.0.0.0
+  # Only this one, also because OrbStack does not answer at that of Tailscale when it is to listen
+  # everywhere.
+  listen=${address:-127.0.0.1}
   case "$(uname) $(docker info --format '{{.OperatingSystem}} {{.SecurityOptions}}')" in
     Darwin* | *Desktop* | *rootless*)
       # Docker has a network of its own here.
@@ -46,12 +45,12 @@ main() {
     "$image" $command >/dev/null || stop "OpenGateway did not start."
 
   tries=0
-  until curl -fsS -m 5 "http://$reach:8787/healthz" >/dev/null 2>&1 &&
+  until curl -fsS -m 5 "http://$listen:8787/healthz" >/dev/null 2>&1 &&
     said=$(docker exec opengateway opengateway 2>/dev/null); do
     tries=$((tries + 1))
     if [ "$tries" -ge 30 ]; then
       docker logs --tail 20 opengateway >&2 || true
-      stop "OpenGateway does not answer at http://$reach:8787."
+      stop "OpenGateway does not answer at http://$listen:8787."
     fi
     sleep 1
   done
@@ -126,10 +125,6 @@ is_public() {
 
 addresses() {
   { ip -4 -o addr 2>/dev/null || ifconfig; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p'
-}
-
-public_addresses() {
-  addresses | while read -r found; do ! is_public "$found" || echo "$found"; done
 }
 
 main
