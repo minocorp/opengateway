@@ -8,7 +8,7 @@ use proto::{Api, translate};
 use serde_json::Value;
 
 use crate::book::{Account, Share, Shares};
-use crate::decide::{Kind, Trouble};
+use crate::decide::{AccountId, Kind, Trouble};
 use sign_in::Problem;
 
 const USER_AGENT: &str = concat!("opengateway/", env!("CARGO_PKG_VERSION"));
@@ -72,6 +72,9 @@ impl Vendors {
         Ok(Self {
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
+                // All accounts of a vendor share a connection. Answers nobody reads, of a laptop
+                // that sleeps, must not hold up the others.
+                .http2_initial_connection_window_size(1 << 30)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             anthropic: "https://api.anthropic.com".to_owned(),
@@ -125,7 +128,7 @@ impl Vendors {
         }
         let mut listed = match self.models(account).await {
             // The list may be closed to a plan.
-            Err(Problem::Unreachable) if account.kind == Kind::ClaudePlan => {
+            Err(_) if account.kind == Kind::ClaudePlan => {
                 vec![NEWEST_OPUS.to_owned()]
             }
             listed => listed?,
@@ -205,7 +208,16 @@ pub(crate) fn relayed_headers(account: &Account, from: &HeaderMap) -> HeaderMap 
                 name.as_str(),
                 "x-real-ip" | "forwarded" | "via" | "cookie" | "cdn-loop"
             );
-        if !OF_THIS_CONNECTION.contains(&name.as_str()) && !is_from_a_proxy {
+        if name.as_str() == TURN_STATE {
+            let of_this_account = format!("{}.", account.id);
+            if let Some(state) = value
+                .to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix(&of_this_account))
+            {
+                set(&mut headers, TURN_STATE, state);
+            }
+        } else if !OF_THIS_CONNECTION.contains(&name.as_str()) && !is_from_a_proxy {
             headers.append(name, value.clone());
         }
     }
@@ -242,8 +254,12 @@ pub(crate) fn own_headers(account: &Account, conversation: Option<&str>) -> Head
     headers
 }
 
+// Codex keeps for a whole turn what named the server at its start, and sends it on after a move.
+// https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+const TURN_STATE: &str = "x-codex-turn-state";
+
 // What describes one account or one connection does not belong to the agent.
-pub(crate) fn answer_headers(from: &HeaderMap) -> HeaderMap {
+pub(crate) fn answer_headers(account: AccountId, from: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in from {
         let name_text = name.as_str();
@@ -262,9 +278,12 @@ pub(crate) fn answer_headers(from: &HeaderMap) -> HeaderMap {
             || ["anthropic-ratelimit-", "x-codex-", "x-ratelimit-", "cf-"]
                 .iter()
                 .any(|prefix| name_text.starts_with(prefix));
-        // Codex sends this one back within the turn.
-        if !is_private || name_text == "x-codex-turn-state" {
+        if !is_private {
             headers.append(name, value.clone());
+        } else if name_text == TURN_STATE
+            && let Ok(state) = value.to_str()
+        {
+            set(&mut headers, TURN_STATE, &format!("{account}.{state}"));
         }
     }
     headers
@@ -276,6 +295,10 @@ pub(crate) enum Verdict {
     SignInRefused,
     // The account cannot read reasoning that another one sealed.
     Sealed,
+    // The account has no such model. Another of the same vendor may have it.
+    NoSuchModel,
+    // More context than this plan has. Nothing is wrong with the account.
+    TooMuch,
     Invalid,
 }
 
@@ -334,6 +357,18 @@ pub(crate) fn said_in(body: &Value) -> Option<&str> {
 }
 
 pub(crate) const TOO_LONG: &str = "prompt is too long";
+// Claude Code shortens the conversation when it reads this.
+// https://github.com/anthropics/claude-code/issues/61869
+const LONG_CONTEXT: &str = "required for long context";
+// Of Anthropic's plans, of Kimi and of Z.ai.
+// https://platform.kimi.ai/docs/api/errors
+// https://docs.z.ai/api-reference/api-code
+const TOO_LONG_ELSEWHERE: [&str; 4] = [
+    LONG_CONTEXT,
+    "token length too long",
+    "exceeded model token limit",
+    "Prompt too long",
+];
 
 fn error_of(data: &Value) -> &Value {
     data.pointer("/response/error")
@@ -346,6 +381,14 @@ pub(crate) fn is_about_length(body: &[u8]) -> bool {
     let error = error_of(&body);
     field(error, "/code") == "context_length_exceeded"
         || field(error, "/message").starts_with(TOO_LONG)
+        || TOO_LONG_ELSEWHERE
+            .iter()
+            .any(|words| field(error, "/message").contains(words))
+}
+
+// https://github.com/openai/codex/issues/56164
+fn is_without_model(code: &str, message: &str) -> bool {
+    code == "model_not_found" || message.contains("model is not supported")
 }
 
 pub(crate) fn refusal(
@@ -363,9 +406,15 @@ pub(crate) fn refusal(
     .into_iter()
     .find(|code| !code.is_empty())
     .unwrap_or_default();
-    let message = field(body, "/error/message");
+    let message = said_in(body).unwrap_or_default();
     if is_about_sealed_parts(code, message) {
         return Verdict::Sealed;
+    }
+    if status == 404 || is_without_model(code, message) {
+        return Verdict::NoSuchModel;
+    }
+    if message.contains(LONG_CONTEXT) {
+        return Verdict::TooMuch;
     }
     if let Some(limit) = limit(kind, status, headers, body, now) {
         return Verdict::Out(limit);
@@ -410,6 +459,12 @@ fn limit(kind: Kind, status: u16, headers: &HeaderMap, body: &Value, now: i64) -
             })
         }
         Kind::ChatGptPlan => (field(body, "/error/type") == "usage_limit_reached").then(|| {
+            // The limit that was reached: "codex", or that of one model, which has a name.
+            // https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/api_bridge.rs
+            let limit = text(headers, "x-codex-active-limit")
+                .to_ascii_lowercase()
+                .replace('_', "-");
+            let name = text(headers, &format!("x-{limit}-limit-name")).to_ascii_lowercase();
             let until = body
                 .pointer("/error/resets_at")
                 .and_then(Value::as_i64)
@@ -420,7 +475,7 @@ fn limit(kind: Kind, status: u16, headers: &HeaderMap, body: &Value, now: i64) -
                 window_minutes: shares(kind, headers, now)
                     .and_then(|s| s.windows.into_iter().find(|w| w.left == 0))
                     .map(|w| w.window_minutes),
-                this_model: false,
+                this_model: !matches!(name.as_str(), "" | "codex" | "gpt-reserve"),
             }
         }),
         Kind::OtherPlan | Kind::OtherKey | Kind::AnthropicKey | Kind::OpenAiKey => None,
@@ -436,6 +491,9 @@ pub(crate) fn stream_refusal(kind: Kind, data: &Value, now: i64) -> Verdict {
     let message = field(error, "/message");
     if is_about_sealed_parts(code, message) {
         return Verdict::Sealed;
+    }
+    if code == "not_found_error" || is_without_model(code, message) {
+        return Verdict::NoSuchModel;
     }
     if is_about_money(code, message) {
         return Verdict::Out(Trouble::NoMoney);
@@ -459,8 +517,6 @@ pub(crate) fn stream_refusal(kind: Kind, data: &Value, now: i64) -> Verdict {
         "context_length_exceeded"
         | "invalid_request_error"
         | "invalid_prompt"
-        | "model_not_found"
-        | "not_found_error"
         | "cyber_policy"
         | "bio_policy"
         | "misalignment_policy_violation"
@@ -509,7 +565,15 @@ pub(crate) fn shares(kind: Kind, headers: &HeaderMap, now: i64) -> Option<Shares
     if windows.is_empty() {
         return None;
     }
-    let bills_extra = text(headers, "anthropic-ratelimit-unified-overage-in-use") == "true";
+    // ChatGPT goes on with credits the owner has bought once a window is empty.
+    // https://developers.openai.com/codex/pricing
+    let spends_credits = windows.iter().any(|w| w.left == 0)
+        && matches!(
+            text(headers, "x-codex-credits-has-credits"),
+            "true" | "True" | "1"
+        );
+    let bills_extra =
+        spends_credits || text(headers, "anthropic-ratelimit-unified-overage-in-use") == "true";
     let extra_until = bills_extra
         .then(|| {
             windows

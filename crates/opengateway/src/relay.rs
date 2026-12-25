@@ -365,7 +365,7 @@ impl Relay {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn stand_in(&self, account: &Account) -> Result<String, Trouble> {
+    async fn stand_in(&self, account: &Account) -> Result<String, Problem> {
         let known = self
             .stand_ins()
             .get(&account.id)
@@ -373,10 +373,27 @@ impl Relay {
         if let Some(model) = known {
             return Ok(model);
         }
-        let listed = self.vendors.stand_ins(account).await.unwrap_or_default();
-        let first = listed.first().cloned().ok_or(Trouble::Outage)?;
+        let listed = self.vendors.stand_ins(account).await?;
+        let first = listed.first().cloned().ok_or(Problem::Unreachable)?;
         self.stand_ins().insert(account.id, listed.into());
         Ok(first)
+    }
+
+    // An account can lose a model after its list was read. Without another one the list is read
+    // anew the next time.
+    fn has_another_stand_in(&self, account: AccountId, refused: &str) -> bool {
+        let mut stand_ins = self.stand_ins();
+        let Some(models) = stand_ins.get_mut(&account) else {
+            return false;
+        };
+        if models.front().is_some_and(|model| model == refused) {
+            models.pop_front();
+        }
+        let has_another = !models.is_empty();
+        if !has_another {
+            stand_ins.remove(&account);
+        }
+        has_another
     }
 
     // One renewal for everybody. It is a task of its own, so that a client that hangs up cannot
@@ -425,6 +442,15 @@ impl Relay {
             Err(trouble)
         });
         renewal.await.unwrap_or(Err(Trouble::Outage))
+    }
+
+    // A refused sign-in is tried once more before the owner is told: renewed where that is possible,
+    // else as it is.
+    async fn once_more(self: &Arc<Self>, account: &Account, model: &str) -> Result<(), Trouble> {
+        if account.sign_in.refresh.is_some() {
+            self.renew(account, model).await?;
+        }
+        Ok(())
     }
 
     async fn keep(self: Arc<Self>, id: AccountId, fresh: SignIn) -> Option<Arc<Account>> {
@@ -490,6 +516,7 @@ impl Relay {
         let whole_history = || sealed::len(ask.api, &ask.body);
         let mut cannot_read = Vec::new();
         let mut last_words: Option<Said> = None;
+        let mut no_such_model: Option<(Arc<Account>, Option<Said>)> = None;
         let mut unsealed = Vec::new();
         let mut sign_in_refused = Vec::new();
         let mut was_silent = false;
@@ -529,6 +556,15 @@ impl Relay {
                         return ask.fail(&ErrorBody::new(400, ErrorKind::TooLong, message));
                     }
                     Choice::Refuse(back) => {
+                        let mut also = String::new();
+                        if let Some((account, said)) = no_such_model {
+                            if back.is_none() {
+                                return self.invalid(ask, &account, said);
+                            }
+                            also = said.map_or_default(|said| {
+                                format!(" {} says: {}", account.label(), said.words)
+                            });
+                        }
                         // A question that is too long can be shortened now, by the agent itself.
                         if let Some(said) = last_words
                             && (said.is_about_length || back.is_none())
@@ -537,7 +573,9 @@ impl Relay {
                         }
                         let view = self.book.view();
                         let zone = ask.zone.as_deref();
-                        let error = words::nothing_left(&view, back, zone, &ask.address);
+                        let mut error =
+                            words::nothing_left(&view, &ask.asker.model, back, zone, &ask.address);
+                        error.message.push_str(&also);
                         // An agent that is told of an outage tries again by itself.
                         if !view.accounts.is_empty() && error.kind != ErrorKind::Overloaded {
                             self.book.stopped(&ask.asked(), back);
@@ -564,7 +602,27 @@ impl Relay {
                 let asked_at = crate::now();
                 match self.stand_in(&account).await {
                     Ok(model) => model,
-                    Err(trouble) => {
+                    Err(Problem::Refused | Problem::CodesSwitchedOff | Problem::Expired)
+                        if !sign_in_refused.contains(&id) =>
+                    {
+                        match self.once_more(&account, &ask.asker.model).await {
+                            Ok(()) => {
+                                sign_in_refused.push(id);
+                                same_again = Some(id);
+                            }
+                            Err(trouble) => {
+                                left.get_or_insert_with(|| left_by(&account, trouble));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(problem) => {
+                        let trouble = match problem {
+                            Problem::Unreachable => Trouble::Outage,
+                            Problem::Refused | Problem::CodesSwitchedOff | Problem::Expired => {
+                                Trouble::SignIn
+                            }
+                        };
                         let call = Call {
                             account: id,
                             model: &ask.asker.model,
@@ -592,7 +650,6 @@ impl Relay {
                 }
                 _ => 0,
             };
-            let is_new_here = conversation.as_ref().is_some_and(|c| c.account != id);
             let moved = match conversation {
                 Some(c) if c.account == id => None,
                 Some(c) => self.book.account(c.account).map(|from| Left {
@@ -606,7 +663,6 @@ impl Relay {
                 translated: !native,
                 model: model.clone(),
                 sealed_from,
-                is_new_here,
                 silence: if was_silent {
                     SILENCE_AFTER_SILENCE
                 } else {
@@ -634,19 +690,25 @@ impl Relay {
                 sent_at: failed.sent_at,
             };
             let trouble = match failed.verdict {
+                // Of the model that stepped in, not of the one the agent asked for.
+                Verdict::Out(Trouble::Limit {
+                    this_model: true, ..
+                }) if model != ask.asker.model && self.has_another_stand_in(id, &model) => {
+                    same_again = Some(id);
+                    continue;
+                }
                 Verdict::Out(trouble) => trouble,
                 Verdict::SignInRefused if sign_in_refused.contains(&id) => Trouble::SignIn,
                 Verdict::SignInRefused => {
-                    // Asked once more before the owner is told: with a renewed sign-in where there
-                    // is one, else as it is.
-                    if account.sign_in.refresh.is_some()
-                        && let Err(trouble) = self.renew(&account, &ask.asker.model).await
-                    {
-                        left.get_or_insert_with(|| left_by(&account, trouble));
-                        continue;
+                    match self.once_more(&account, &ask.asker.model).await {
+                        Ok(()) => {
+                            sign_in_refused.push(id);
+                            same_again = Some(id);
+                        }
+                        Err(trouble) => {
+                            left.get_or_insert_with(|| left_by(&account, trouble));
+                        }
                     }
-                    sign_in_refused.push(id);
-                    same_again = Some(id);
                     continue;
                 }
                 Verdict::Sealed if !unsealed.contains(&id) => {
@@ -655,21 +717,39 @@ impl Relay {
                     continue;
                 }
                 Verdict::Invalid if native => {
-                    return self.invalid(ask, &account, sealed_from, failed.said);
-                }
-                // About what OpenGateway made of the question, not about the agent's own bytes.
-                Verdict::Invalid | Verdict::Sealed => {
-                    let is_unknown = failed.said.as_ref().is_some_and(|said| said.status == 404);
-                    let next = self.stand_ins().get_mut(&id).map(|models| {
-                        if is_unknown && models.front() == Some(&model) {
-                            models.pop_front();
-                        }
-                        models.front().cloned()
-                    });
-                    if is_unknown && !native && next.flatten().is_some_and(|next| next != model) {
-                        same_again = Some(id);
-                        continue;
+                    let is_to_blame = failed.said.as_ref().is_none_or(|s| !s.is_about_length);
+                    if let Some(id) = &ask.conversation
+                        && is_to_blame
+                    {
+                        self.book.called_invalid(id, account.id, sealed_from);
                     }
+                    return self.invalid(ask, &account, failed.said);
+                }
+                // The list is old: this account has lost the model that stepped in.
+                Verdict::NoSuchModel if model != ask.asker.model => {
+                    if self.has_another_stand_in(id, &model) {
+                        same_again = Some(id);
+                    } else {
+                        cannot_read.push(id);
+                        last_words = failed.said.or(last_words);
+                    }
+                    continue;
+                }
+                Verdict::NoSuchModel => {
+                    cannot_read.push(id);
+                    // Where nobody of the vendor knows the model its name is wrong, and a stand-in
+                    // would hide that.
+                    if !account.kind.is_other()
+                        && !self.book.may_know(&model, ask.claude_code, &cannot_read)
+                    {
+                        cannot_read.extend(self.book.without_model(&model));
+                    }
+                    no_such_model.get_or_insert((account, failed.said));
+                    continue;
+                }
+                // About what OpenGateway made of the question or about its length, so that another
+                // account may still read it.
+                Verdict::Invalid | Verdict::Sealed | Verdict::TooMuch => {
                     cannot_read.push(id);
                     last_words = failed.said.or(last_words);
                     continue;
@@ -684,25 +764,13 @@ impl Relay {
 
     // The vendor's words go to the agent at once, after one call. What this account may lack must
     // not hold the conversation for ever, so its next question goes elsewhere if it can.
-    fn invalid(
-        &self,
-        ask: &Ask,
-        account: &Account,
-        sealed_from: usize,
-        said: Option<Said>,
-    ) -> Response<Body> {
+    fn invalid(&self, ask: &Ask, account: &Account, said: Option<Said>) -> Response<Body> {
         let said = said.unwrap_or_else(|| {
             Said::own(
                 ask.api,
                 "The vendor called this question invalid.".to_owned(),
             )
         });
-        // An account is not to blame for the length of a question.
-        if let Some(id) = &ask.conversation
-            && !said.is_about_length
-        {
-            self.book.called_invalid(id, account.id, sealed_from);
-        }
         self.book.happened(Event::Failed(Failure {
             computer: ask.asker.computer.clone(),
             program: ask.asker.program.clone(),
