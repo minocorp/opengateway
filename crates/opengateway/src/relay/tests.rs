@@ -6,6 +6,7 @@ use axum::body::to_bytes;
 use axum::extract::State;
 use axum::http::Uri;
 use axum::routing::any;
+use futures_util::{StreamExt as _, stream};
 use serde_json::{Value, json};
 
 use super::*;
@@ -13,6 +14,8 @@ use crate::book::{Other, Secret, SignIn};
 use crate::decide::Kind;
 
 const HANGS: u16 = 0;
+// A header of the fake vendor alone: after what is scripted, the answer neither goes on nor ends.
+const STAYS_OPEN: &str = "x-stays-open";
 
 struct Reply {
     status: u16,
@@ -72,11 +75,18 @@ async fn vendor(
         headers: Vec::new(),
         body: "nothing was scripted".to_owned(),
     });
+    let is_open = reply.headers.iter().any(|(name, _)| *name == STAYS_OPEN);
     let mut response = Response::builder().status(reply.status);
     for (name, value) in reply.headers {
         response = response.header(name, value);
     }
-    response.body(Body::from(reply.body)).unwrap()
+    let body = if is_open {
+        let said = stream::iter([Ok::<_, std::io::Error>(Bytes::from(reply.body))]);
+        Body::from_stream(said.chain(stream::pending()))
+    } else {
+        Body::from(reply.body)
+    };
+    response.body(body).unwrap()
 }
 
 struct Lab {
@@ -605,10 +615,19 @@ async fn stopping_reaches_a_question_the_vendor_has_not_answered() {
 #[tokio::test]
 async fn stopping_ends_running_answers_in_the_agents_error_form() {
     let lab = Lab::new("stopping", &[("A", Kind::ClaudePlan)]).await;
-    lab.phase.send_replace(Phase::Over);
-    lab.script("A", vec![claude_says("late")]);
-    let (status, text) = lab.claude().await;
-    assert!(status == 503 || text.contains("late"), "{status} {text}");
+    let mut begun = claude_says("begun");
+    let end = begun.body.find("event: content_block_stop").unwrap();
+    begun.body.truncate(end);
+    begun.headers.push((STAYS_OPEN, String::new()));
+    lab.script("A", vec![begun]);
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        lab.phase.send_replace(Phase::Over);
+    };
+    let ((status, text), ()) = tokio::join!(lab.claude(), stop);
+    assert_eq!(status, 200);
+    assert!(text.contains("begun"), "{text}");
+    assert!(text.contains("event: error"), "{text}");
 }
 
 #[test]

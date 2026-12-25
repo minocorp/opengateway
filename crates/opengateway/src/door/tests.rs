@@ -207,6 +207,16 @@ impl Lab {
         self.get(path).await.has(words);
     }
 
+    async fn eventually_goes_to(&self, path: &str, to: &str) {
+        for _ in 0..500 {
+            if self.get(path).await.to == to {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.get(path).await.goes_to(to);
+    }
+
     async fn asks_with(&self, key: &str) -> u16 {
         let request = self
             .http
@@ -410,7 +420,7 @@ async fn accounts_are_added_renamed_paused_and_removed() {
     lab.vendor.is_approved.store(true, Ordering::SeqCst);
     // Nobody looks at the page that waits.
     lab.eventually("/admin", "ChatGPT <b>B</b>").await;
-    lab.get(&waiting).await.goes_to("/admin/added/2");
+    lab.eventually_goes_to(&waiting, "/admin/added/2").await;
 
     lab.post("/admin/add/anthropic", &[("key", "sk-paid"), ("name", "")])
         .await
@@ -492,8 +502,7 @@ async fn the_pasted_line_sets_both_agents_up_and_shutting_out_ends_it() {
         .goes_to("/admin/added/1");
     let asked = lab.get("/admin/add/chatgpt").await;
     lab.vendor.is_approved.store(true, Ordering::SeqCst);
-    lab.eventually("/admin", "ChatGPT <b>B</b>").await;
-    lab.get(&asked.to).await.goes_to("/admin/added/2");
+    lab.eventually_goes_to(&asked.to, "/admin/added/2").await;
     lab.stand_ins();
 
     let home = lab.folder.join("home");
