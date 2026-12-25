@@ -93,13 +93,17 @@ impl Clock {
         }
     }
 
-    // "in 2 hours"
+    // "in 2 hours", and "in 1 h 30 min" while the difference counts
     pub(crate) fn distance(&self, at: i64) -> String {
         let minutes = (at - self.now).max(0).saturating_add(MINUTE - 1) / MINUTE;
         let minutes = usize::try_from(minutes).unwrap_or(0).max(1);
         let rounded = |of: usize| (minutes + of / 2) / of;
         match minutes {
             0..60 => format!("in {}", plural(minutes, "minute")),
+            60..180 if !rounded(5).is_multiple_of(12) => {
+                let fives = rounded(5);
+                format!("in {} h {} min", fives / 12, fives % 12 * 5)
+            }
             60..2_880 => format!("in {}", plural(rounded(60), "hour")),
             _ => format!("in {}", plural(rounded(1_440), "day")),
         }
@@ -142,7 +146,11 @@ mod tests {
     fn distances_are_rounded_like_a_person_would() {
         let clock = Clock::new(NOW, None);
         assert_eq!(clock.distance(NOW + 30_000), "in 1 minute");
+        assert_eq!(clock.distance(NOW + 61 * MINUTE), "in 1 hour");
+        assert_eq!(clock.distance(NOW + 90 * MINUTE), "in 1 h 30 min");
         assert_eq!(clock.distance(NOW + 119 * MINUTE), "in 2 hours");
+        assert_eq!(clock.distance(NOW + 170 * MINUTE), "in 2 h 50 min");
+        assert_eq!(clock.distance(NOW + 200 * MINUTE), "in 3 hours");
         assert_eq!(clock.distance(NOW + 71 * HOUR), "in 3 days");
     }
 }
