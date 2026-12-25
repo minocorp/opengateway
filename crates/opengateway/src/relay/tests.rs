@@ -372,7 +372,7 @@ async fn a_refused_sign_in_is_asked_once_more_before_it_counts() {
     let (_, text) = lab.claude().await;
     assert!(text.contains("from B"), "{text}");
     let view = lab.relay.book.view();
-    assert_eq!(view.accounts[0].outs[0].why, crate::decide::Why::SignIn);
+    assert_eq!(view.accounts[0].outs[0].why, Why::SignIn);
 }
 
 #[tokio::test]
