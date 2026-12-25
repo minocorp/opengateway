@@ -226,34 +226,42 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
     }
 }
 
-// Accounts added one after the other are one piece of news, and so is an agent that repeats itself.
+// Several accounts that were added, or browsers that signed in, in a row.
+fn one_of_several(event: &Event) -> Option<(&str, &'static str)> {
+    if let Event::AccountAdded { account } = event {
+        Some((account, " were added."))
+    } else if let Event::MayLook { computer } = event {
+        Some((computer, " signed in to this page."))
+    } else {
+        None
+    }
+}
+
+// They are one piece of news, and so is an agent that repeats itself.
 fn is_more_of(newer: &Happened, older: &Happened) -> bool {
-    let is_added = |of: &Happened| matches!(of.event, Event::AccountAdded { .. });
-    (is_added(newer) && is_added(older))
+    let did = |of: &Happened| one_of_several(&of.event).map(|(_, did)| did);
+    (did(newer).is_some() && did(newer) == did(older))
         || (matches!(newer.event, Event::Failed(_)) && newer.event == older.event)
 }
 
 fn together(facts: &Facts, group: &[Happened]) -> Option<Entry> {
     let newest = group.first()?;
     let mut entry = entry(facts, newest);
-    let mut added: Vec<&str> = group
-        .iter()
-        .filter_map(|happened| {
-            if let Event::AccountAdded { account } = &happened.event {
-                Some(account.as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-    added.reverse();
-    if added.len() > 1 {
-        entry.text = Text::default().accounts(&added).say(" were added.");
-    } else if group.len() > 1 {
-        entry.text = entry
-            .text
-            .say(format!(" It was asked {} times.", group.len()));
+    if group.len() == 1 {
+        return Some(entry);
     }
+    entry.text = if let Some((_, did)) = one_of_several(&newest.event) {
+        let names: Vec<&str> = group
+            .iter()
+            .rev()
+            .filter_map(|happened| one_of_several(&happened.event).map(|(name, _)| name))
+            .collect();
+        Text::default().accounts(&names).say(did)
+    } else {
+        entry
+            .text
+            .say(format!(" It was asked {} times.", group.len()))
+    };
     Some(entry)
 }
 
