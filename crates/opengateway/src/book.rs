@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context as _;
 use rusqlite::Connection;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
-pub(crate) use accounts::{Account, Computer, Other, Role, Secret, Share, Shares, SignIn};
+pub(crate) use accounts::{Account, Computer, Other, Role, Secret, Share, Shares, SignIn, product};
 pub(crate) use history::{
     Agent, Answer, Conversation, Day, Event, Failure, Happened, History, Left, PaidUse, Reason,
 };
@@ -21,13 +23,12 @@ use crate::decide::{
     self, AccountId, Call, Choice, Kind, Out, Question, Trouble, Why, answered, decide, knocked,
     record,
 };
-use history::{Write, Writer};
+use history::{CONVERSATIONS_KEPT, Write, Writer};
 
 const AN_AGENT_IS_WORKING: i64 = 5 * 60_000;
 const A_STOPPED_AGENT_WAITS: i64 = 12 * 3_600_000;
 const SHARES_SAVED_EVERY: i64 = 10_000;
 const CONVERSATION_TOUCHED_EVERY: i64 = 86_400_000;
-const CONVERSATION_KEPT: i64 = 30 * 86_400_000;
 const FORGOTTEN_EVERY: usize = 1_000;
 const CLAUDE_READS: u64 = 1_000_000;
 const GPT_READS: u64 = 400_000;
@@ -35,7 +36,7 @@ const GPT_READS: u64 = 400_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Doing {
     Asking,
-    Waiting { until: i64 },
+    Waiting,
     Stopped,
     Thinking,
 }
@@ -48,6 +49,12 @@ pub(crate) struct Working {
     pub(crate) account: Option<AccountId>,
     pub(crate) doing: Doing,
     pub(crate) at: i64,
+}
+
+impl Working {
+    pub(crate) fn is_working(&self) -> bool {
+        self.doing != Doing::Stopped
+    }
 }
 
 #[derive(Debug)]
@@ -87,6 +94,19 @@ pub(crate) struct View {
     pub(crate) address: Option<String>,
 }
 
+impl View {
+    pub(crate) fn label(&self, id: AccountId) -> Option<String> {
+        self.accounts
+            .iter()
+            .find(|seen| seen.account.id == id)
+            .map(|seen| seen.account.label())
+    }
+
+    pub(crate) fn has_stopped_agents(&self) -> bool {
+        self.working.iter().any(|w| !w.is_working())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Seen {
     pub(crate) account: Arc<Account>,
@@ -94,11 +114,32 @@ pub(crate) struct Seen {
     pub(crate) outs: Vec<Out>,
 }
 
+fn connect(path: &Path, schema: &str) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    db.execute_batch(schema)?;
+    Ok(db)
+}
+
+fn json<T: Serialize>(value: &T) -> rusqlite::Result<String> {
+    serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn parsed<T: DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(text).map_err(unreadable)
+}
+
+fn unreadable(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) fn hashed(key: &str) -> [u8; 32] {
+fn hashed(key: &str) -> [u8; 32] {
     Sha256::digest(key.as_bytes()).into()
 }
 
@@ -133,7 +174,7 @@ impl State {
     fn forget_finished_agents(&mut self, now: i64) {
         self.working.retain(|_, w| {
             let kept = match w.doing {
-                Doing::Asking | Doing::Waiting { .. } | Doing::Stopped => A_STOPPED_AGENT_WAITS,
+                Doing::Asking | Doing::Waiting | Doing::Stopped => A_STOPPED_AGENT_WAITS,
                 Doing::Thinking => AN_AGENT_IS_WORKING,
             };
             now - w.at < kept
@@ -391,7 +432,7 @@ impl Book {
             if state.conversations.len() % FORGOTTEN_EVERY == FORGOTTEN_EVERY - 1 {
                 state
                     .conversations
-                    .retain(|_, c| next.used_at - c.used_at < CONVERSATION_KEPT);
+                    .retain(|_, c| next.used_at - c.used_at < CONVERSATIONS_KEPT);
             }
             state.conversations.insert(id.to_owned(), next.clone());
             self.write(Write::Conversation(id.to_owned(), next));

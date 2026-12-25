@@ -2,7 +2,10 @@ use std::fmt;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use super::{connect, json, parsed, unreadable};
 
 use crate::decide::{AccountId, Kind};
 
@@ -55,17 +58,35 @@ pub(crate) struct Other {
 
 impl Account {
     pub(crate) fn label(&self) -> String {
-        let vendor = match self.kind {
-            Kind::ClaudePlan => "Claude",
-            Kind::ChatGptPlan => "ChatGPT",
-            Kind::AnthropicKey => "Anthropic key",
-            Kind::OpenAiKey => "OpenAI key",
-            Kind::OtherPlan | Kind::OtherKey => self
-                .other
-                .as_ref()
-                .map_or("Another plan", |other| other.vendor.as_str()),
-        };
-        format!("{vendor} {}", self.name)
+        format!("{} {}", self.product(), self.name)
+    }
+
+    pub(crate) fn product(&self) -> &str {
+        product(self.kind).unwrap_or_else(|| self.vendor())
+    }
+
+    pub(crate) fn company(&self) -> &str {
+        match self.kind {
+            Kind::ClaudePlan | Kind::AnthropicKey => "Anthropic",
+            Kind::ChatGptPlan | Kind::OpenAiKey => "OpenAI",
+            Kind::OtherPlan | Kind::OtherKey => self.vendor(),
+        }
+    }
+
+    fn vendor(&self) -> &str {
+        self.other
+            .as_ref()
+            .map_or("Another plan", |other| other.vendor.as_str())
+    }
+}
+
+pub(crate) fn product(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::ClaudePlan => Some("Claude"),
+        Kind::ChatGptPlan => Some("ChatGPT"),
+        Kind::AnthropicKey => Some("Anthropic key"),
+        Kind::OpenAiKey => Some("OpenAI key"),
+        Kind::OtherPlan | Kind::OtherKey => None,
     }
 }
 
@@ -100,7 +121,7 @@ pub(crate) struct Shares {
     pub(crate) seen_at: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Loaded {
     pub(super) accounts: Vec<Account>,
     pub(super) computers: Vec<Computer>,
@@ -126,40 +147,12 @@ fn word<T: Serialize>(value: T) -> rusqlite::Result<String> {
     }
 }
 
-fn json<T: Serialize>(value: &T) -> rusqlite::Result<String> {
-    serde_json::to_string(value)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
-fn parsed<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
-    let text: String = row.get(column)?;
-    serde_json::from_str(&text)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(text)))
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })
-}
-
-fn parsed_if_any<T: serde::de::DeserializeOwned>(
-    row: &Row<'_>,
-    column: &str,
-) -> rusqlite::Result<Option<T>> {
-    match row.get::<_, Option<String>>(column)? {
-        Some(_) => parsed(row, column).map(Some),
-        None => Ok(None),
-    }
+fn named<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    serde_json::from_value(row.get::<_, String>(column)?.into()).map_err(unreadable)
 }
 
 pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open(path)?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "synchronous", "NORMAL")?;
-    db.execute_batch(SCHEMA)?;
-    Ok(db)
+    connect(path, SCHEMA)
 }
 
 // A commit reaches the system within microseconds and survives the end of this process. This makes
@@ -182,14 +175,17 @@ pub(super) fn load(db: &Connection) -> rusqlite::Result<Loaded> {
             Ok(Account {
                 id: row.get("id")?,
                 name: row.get("name")?,
-                kind: parsed(row, "kind")?,
+                kind: named(row, "kind")?,
                 sign_in: SignIn {
                     token: Secret(row.get("token")?),
                     refresh: row.get::<_, Option<String>>("refresh")?.map(Secret),
                     expires_at: row.get("expires_at")?,
                     identity: row.get("identity")?,
                 },
-                other: parsed_if_any(row, "other")?,
+                other: row
+                    .get::<_, Option<String>>("other")?
+                    .map(|other| parsed(&other))
+                    .transpose()?,
                 paused: row.get("paused")?,
             })
         })?,
@@ -197,7 +193,7 @@ pub(super) fn load(db: &Connection) -> rusqlite::Result<Loaded> {
             Ok(Computer {
                 id: row.get("id")?,
                 name: row.get("name")?,
-                role: parsed(row, "role")?,
+                role: named(row, "role")?,
                 key_hash: row.get("key_hash")?,
                 zone: row.get("zone")?,
             })

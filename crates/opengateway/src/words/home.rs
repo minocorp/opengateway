@@ -1,11 +1,10 @@
 use super::time::{Clock, plural};
-use super::{Facts, Text};
+use super::{CLAUDE_CODE, CODEX, Facts, Text, after_a_move};
 use crate::book::{Doing, Event, Happened, Seen, Working};
 use crate::decide::{AccountId, Kind, Out, Why, may_serve};
 
 const SOON: i64 = 14 * 86_400_000;
 const AT_ABOUT_THE_SAME_TIME: i64 = 600_000;
-const CLAUDE_CODE: &str = "Claude Code";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
@@ -44,6 +43,11 @@ impl Headline {
             lines: Vec::new(),
             action: Action::None,
         }
+    }
+
+    pub(crate) fn said(&self) -> String {
+        let sentences: Vec<String> = self.title.iter().map(ToString::to_string).collect();
+        sentences.join(" ")
     }
 
     fn line(mut self, line: impl Into<Text>) -> Self {
@@ -157,28 +161,12 @@ fn can_serve(seen: &Seen, program: &str, model: &str) -> bool {
             .any(|out| out.covers(seen.account.id, model))
 }
 
-pub(crate) fn vendor_of(seen: &Seen) -> &str {
-    match seen.account.kind {
-        Kind::ClaudePlan | Kind::AnthropicKey => "Anthropic",
-        Kind::ChatGptPlan | Kind::OpenAiKey => "OpenAI",
-        Kind::OtherPlan | Kind::OtherKey => seen
-            .account
-            .other
-            .as_ref()
-            .map_or("The vendor", |other| other.vendor.as_str()),
-    }
-}
-
 pub(super) fn limit_name(window: Option<u32>) -> &'static str {
     match window {
         Some(300) => "5-hour limit",
         Some(10_080) => "weekly limit",
         _ => "limit",
     }
-}
-
-pub(super) fn is_working(working: &Working) -> bool {
-    working.doing != Doing::Stopped
 }
 
 pub(super) struct Home<'a> {
@@ -206,7 +194,7 @@ impl<'a> Home<'a> {
             .view
             .working
             .iter()
-            .any(|w| matches!(w.doing, Doing::Waiting { .. }))
+            .any(|w| w.doing == Doing::Waiting)
     }
 
     // A hiccup that no agent is waiting for is not worth a headline.
@@ -323,7 +311,7 @@ impl<'a> Home<'a> {
             .view
             .working
             .iter()
-            .filter(|w| w.doing == Doing::Stopped)
+            .filter(|w| !w.is_working())
             .collect();
         let since = stopped.iter().map(|w| w.at).min()?;
         let freed: Vec<(&Working, &Seen)> = stopped
@@ -441,7 +429,7 @@ impl<'a> Home<'a> {
             return Some(Headline::new(Tone::Out, "Your agents are waiting.").line(line));
         }
         let sign_in = self.sign_in_button();
-        if let Some(line) = self.can_go_on(&[CLAUDE_CODE, "Codex"])
+        if let Some(line) = self.can_go_on(&[CLAUDE_CODE, CODEX])
             && let Some((until, _)) = back
         {
             let title = format!("Nothing can answer until {}.", self.clock().when(until));
@@ -529,7 +517,7 @@ impl<'a> Home<'a> {
             .view
             .working
             .iter()
-            .filter(|w| is_working(w))
+            .filter(|w| w.is_working())
             .count();
         let are = if agents == 1 { "is" } else { "are" };
         (agents > 0).then(|| format!("{} {are} working.", plural(agents, "agent")))
@@ -555,7 +543,7 @@ impl<'a> Home<'a> {
         };
         let mut line = Text::from(format!(
             "{} refused its {what} at {}.",
-            vendor_of(seen),
+            seen.account.company(),
             self.clock().when(since)
         ));
         let label = seen.account.label();
@@ -624,7 +612,7 @@ impl<'a> Home<'a> {
     fn on_another_vendor(&self) -> Option<Headline> {
         [
             (Kind::ClaudePlan, "Claude", "ChatGPT", CLAUDE_CODE),
-            (Kind::ChatGptPlan, "ChatGPT", "Claude", "Codex"),
+            (Kind::ChatGptPlan, "ChatGPT", "Claude", CODEX),
         ]
         .into_iter()
         .find_map(|(kind, vendor, other, program)| {
@@ -715,15 +703,10 @@ pub(crate) fn today(facts: &Facts) -> Option<String> {
     }
     let requests = usize::try_from(day.questions).unwrap_or(0);
     let were = if requests == 1 { "was" } else { "were" };
-    let moved = if day.moved > 0 {
-        format!(", {} of them after a change of account", day.moved)
-    } else {
-        String::new()
-    };
+    let moved = after_a_move(day);
     // While agents stand still, a count of failures would argue with the headline.
-    let stopped = facts.view.working.iter().any(|w| w.doing == Doing::Stopped);
     let failed = match day.failed {
-        _ if stopped => String::new(),
+        _ if facts.view.has_stopped_agents() => String::new(),
         0 => " None failed.".to_owned(),
         n => format!(" {n} failed."),
     };

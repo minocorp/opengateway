@@ -35,6 +35,7 @@ const LARGEST_QUESTION: usize = 64 << 20;
 const ANSWERS_MAY_FINISH: Duration = Duration::from_secs(8);
 const LAST_WORDS: Duration = Duration::from_millis(500);
 const RECENT: usize = 200;
+const LONGEST_COMPUTER_NAME: usize = 30;
 
 pub(crate) struct Door {
     relay: Arc<Relay>,
@@ -95,13 +96,6 @@ impl Door {
             Some(address) if !session::is_loopback(&address) => self.book().is_reached_at(&address),
             _ => Ok(()),
         }
-    }
-
-    fn page_address(&self) -> String {
-        self.address().map_or_else(
-            || "/admin, behind this server's address".to_owned(),
-            |address| format!("{address}/admin"),
-        )
     }
 
     async fn facts(&self, zone: Option<String>) -> anyhow::Result<Facts> {
@@ -179,11 +173,12 @@ pub(crate) fn command(words: &[String]) -> anyhow::Result<String> {
         ["serve", "--listen", listen] => serve(listen),
         [] | ["log", ..] => terminal::ask(&home()?, &words),
         [unknown, ..] => {
-            let address = home().and_then(|home| terminal::ask(&home, &["address"]));
-            let at = address.map_or_default(|at| format!(": {at}"));
+            let link = home()
+                .and_then(|home| terminal::ask(&home, &["link"]))
+                .unwrap_or_else(|error| error.to_string());
             anyhow::bail!(
-                "There is no command \"{unknown}\". Plans are added on the page{at}\n\
-                 For a link that opens it, run: opengateway"
+                "There is no command \"{unknown}\". Plans are added on the page.\n{}",
+                link.trim_end()
             )
         }
     }
@@ -258,14 +253,6 @@ struct Asker {
     computer: Computer,
 }
 
-fn api_of(uri: &Uri) -> Api {
-    if uri.path().starts_with("/v1/messages") {
-        Api::Messages
-    } else {
-        Api::Responses
-    }
-}
-
 impl FromRequestParts<Arc<Door>> for Asker {
     type Rejection = Response;
 
@@ -273,16 +260,21 @@ impl FromRequestParts<Arc<Door>> for Asker {
         parts: &mut Parts,
         door: &Arc<Door>,
     ) -> impl Future<Output = Result<Self, Response>> + Send {
-        let api = api_of(&parts.uri);
-        let text = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
-        let bearer = text("authorization").and_then(|value| value.strip_prefix("Bearer "));
+        let api = if parts.uri.path().starts_with("/v1/messages") {
+            Api::Messages
+        } else {
+            Api::Responses
+        };
         // An agent may also send a key of its own that its shell has.
-        let computer = [bearer, text("x-api-key")]
-            .into_iter()
-            .flatten()
-            .filter_map(|key| door.book().whose_key(key))
-            // What a browser was given only opens the page.
-            .find(|computer| computer.role != Role::Page);
+        let computer = [
+            session::bearer(&parts.headers),
+            crate::header(&parts.headers, "x-api-key"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|key| door.book().whose_key(key))
+        // What a browser was given only opens the page.
+        .find(|computer| computer.role != Role::Page);
         let asker = computer
             .map(|computer| Self { api, computer })
             .ok_or_else(|| {

@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use toml_edit::{DocumentMut, Item, Table, value};
@@ -50,13 +48,10 @@ impl<'de> Visitor<'de> for InOrder {
 }
 
 // Where each member's value stands in the text.
-fn members<'a>(
-    text: &'a str,
-    name: &'static str,
-) -> Result<Vec<(String, std::ops::Range<usize>)>, Unreadable> {
-    let whole: &'a RawValue = serde_json::from_str(text).map_err(Unreadable::Json)?;
+fn members(text: &str) -> Result<Vec<(String, std::ops::Range<usize>)>, Unreadable> {
+    let whole: &RawValue = serde_json::from_str(text).map_err(Unreadable::Json)?;
     if !whole.get().starts_with('{') {
-        return Err(Unreadable::NotAnObject(name));
+        return Err(Unreadable::NotAnObject("settings"));
     }
     let found = serde_json::Deserializer::from_str(text)
         .deserialize_map(InOrder)
@@ -84,14 +79,14 @@ fn indent(object: &str) -> Option<&str> {
 }
 
 fn get<'a>(object: &'a str, key: &str) -> Result<Option<&'a str>, Unreadable> {
-    let found = members(object, "settings")?;
+    let found = members(object)?;
     let last = found.into_iter().rev().find(|(name, _)| name == key);
     Ok(last.and_then(|(_, at)| object.get(at)))
 }
 
 // Everything else stays as it was, byte for byte.
 fn set(object: &str, key: &str, new: &str, outer: &str) -> Result<String, Unreadable> {
-    let found = members(object, "settings")?;
+    let found = members(object)?;
     let mut text = object.to_owned();
     let mut is_there = false;
     for (name, at) in found.iter().rev() {
@@ -118,7 +113,7 @@ fn set(object: &str, key: &str, new: &str, outer: &str) -> Result<String, Unread
 fn remove(object: &str, key: &str) -> Result<String, Unreadable> {
     let mut text = object.to_owned();
     loop {
-        let found = members(&text, "settings")?;
+        let found = members(&text)?;
         let Some(at) = found.iter().position(|(name, _)| name == key) else {
             return Ok(text);
         };
@@ -176,7 +171,7 @@ pub(crate) fn claude(present: &str, origin: &str, key: &str) -> Result<String, U
     settings = set(&settings, "env", &env, "")?;
     let mut merged = format!("{mark}{settings}");
     if !merged.ends_with('\n') {
-        merged.write_char('\n').ok();
+        merged.push('\n');
     }
     Ok(merged)
 }

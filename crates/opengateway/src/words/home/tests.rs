@@ -134,9 +134,8 @@ fn moved(facts: &mut Facts, from: &str, why: Why, to: &str) {
 }
 
 fn said(headline: &Headline) -> (String, Vec<String>) {
-    let title: Vec<String> = headline.title.iter().map(ToString::to_string).collect();
     let lines = headline.lines.iter().map(ToString::to_string).collect();
-    (title.join(" "), lines)
+    (headline.said(), lines)
 }
 
 fn assert_says(facts: &Facts, title: &str, lines: &[&str]) {
@@ -271,13 +270,7 @@ fn agents_wait_for_the_first_account_back() {
         use_up(&mut facts, id, NOW + (i64::from(id == 2) + 1) * 2 * MINUTE);
     }
     keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
-    facts.view.working = vec![agent(
-        "Claude Code",
-        1,
-        Doing::Waiting {
-            until: NOW + 2 * MINUTE,
-        },
-    )];
+    facts.view.working = vec![agent("Claude Code", 1, Doing::Waiting)];
     assert_says(
         &facts,
         "Your agents are waiting.",

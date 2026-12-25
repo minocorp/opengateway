@@ -1,5 +1,6 @@
+use super::home::limit_name;
 use super::time::plural;
-use super::{Facts, Text};
+use super::{CLAUDE_CODE, Facts, Text, after_a_move};
 use crate::book::{Agent, Answer, Event, Failure, Happened, Reason};
 use crate::decide::Why;
 
@@ -22,14 +23,6 @@ pub(crate) struct Entry {
     pub(crate) meta: Option<Text>,
     // Said only among the failures.
     pub(crate) because: Option<&'static str>,
-}
-
-fn limit_of(window: Option<u32>) -> &'static str {
-    match window {
-        Some(300) => "5-hour limit",
-        Some(10_080) => "weekly limit",
-        _ => "limit",
-    }
 }
 
 // The company that speaks: "Anthropic" of "Claude B" and of "Anthropic key P".
@@ -61,7 +54,7 @@ fn went_out(account: &str, reason: Reason, model: Option<&str>, until: Option<St
     match reason.why {
         Why::Limit => name().say(format!(
             " reached its {}{of}{until}.",
-            limit_of(reason.window_minutes)
+            limit_name(reason.window_minutes)
         )),
         Why::NoMoney => name().say(" has no money left."),
         Why::Outage => name().say(" did not answer."),
@@ -80,7 +73,7 @@ pub(crate) fn why_moved(answer: &Answer) -> Option<Text> {
     let left = answer.left.as_ref()?;
     let reason = left.why?;
     let what = match reason.why {
-        Why::Limit => format!(" had reached its {}", limit_of(reason.window_minutes)),
+        Why::Limit => format!(" had reached its {}", limit_name(reason.window_minutes)),
         Why::NoMoney => " had no money left".to_owned(),
         Why::Outage => " did not answer".to_owned(),
         Why::Silent => " had fallen silent".to_owned(),
@@ -100,7 +93,7 @@ fn stopped(facts: &Facts, happened: &Happened, until: Option<i64>) -> Text {
             told.push((&agent.program, until));
         }
     }
-    told.sort_by_key(|(program, _)| (*program != "Claude Code", *program));
+    told.sort_by_key(|(program, _)| (*program != CLAUDE_CODE, *program));
     if until.is_none() && told.is_empty() {
         return format!("Nothing could answer. {agents} stopped.").into();
     }
@@ -173,7 +166,11 @@ fn is_routine(event: &Event) -> bool {
 
 fn entry(facts: &Facts, happened: &Happened) -> Entry {
     let mut said = None;
-    let mut weight = Weight::Told;
+    let mut weight = if is_routine(&happened.event) {
+        Weight::Routine
+    } else {
+        Weight::Told
+    };
     let owner = |account: &str, did: &str| Text::default().account(account).say(did);
     let text =
         match &happened.event {
@@ -219,9 +216,6 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
             Event::KeyMade { computer } => format!("A key was made for {computer}.").into(),
             Event::ShutOut { computer } => format!("{computer} was shut out.").into(),
         };
-    if is_routine(&happened.event) {
-        weight = Weight::Routine;
-    }
     Entry {
         at: happened.at,
         weight,
@@ -277,11 +271,7 @@ pub(crate) fn summary(facts: &Facts) -> Option<String> {
     let mut sentences = Vec::new();
     if today.questions > 0 || today.failed > 0 {
         let requests = plural(usize::try_from(today.questions).unwrap_or(0), "request");
-        let moved = if today.moved > 0 {
-            format!(", {} of them after a change of account", today.moved)
-        } else {
-            String::new()
-        };
+        let moved = after_a_move(today);
         sentences.push(if today.failed == 0 {
             format!("Today {requests}, all answered{moved}.")
         } else {

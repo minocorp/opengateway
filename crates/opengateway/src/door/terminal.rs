@@ -82,7 +82,7 @@ async fn answer(door: &Arc<Door>, words: &[String]) -> anyhow::Result<String> {
             let facts = door.facts(zone).await?;
             log(door, &facts, &rest.join(" "))
         }
-        Some(_) => Ok(door.page_address()),
+        Some(_) => link(door),
     }?;
     // The words of a vendor or a program could give orders to the terminal.
     said.retain(|c| c == '\n' || !c.is_control());
@@ -121,11 +121,21 @@ fn table(out: &mut String, rows: &[Row]) -> std::fmt::Result {
     Ok(())
 }
 
+fn link(door: &Door) -> anyhow::Result<String> {
+    let code = door.codes.fresh(Opens::Page, crate::now())?;
+    let at = match door.address() {
+        Some(address) => format!("{address}/admin/in/{code}"),
+        None => format!("/admin/in/{code}\nPut that behind this server's address."),
+    };
+    Ok(format!(
+        "Open the page (the link works once, for 10 minutes):\n{at}"
+    ))
+}
+
 fn summary(door: &Door, facts: &Facts) -> anyhow::Result<String> {
     let headline = home::headline(facts);
     let mut out = String::new();
-    let title: Vec<String> = headline.title.iter().map(ToString::to_string).collect();
-    writeln!(out, "{}", title.join(" "))?;
+    writeln!(out, "{}", headline.said())?;
     for line in &headline.lines {
         writeln!(out, "{line}")?;
     }
@@ -150,25 +160,14 @@ fn summary(door: &Door, facts: &Facts) -> anyhow::Result<String> {
         table(&mut out, &accounts.paid)?;
     }
     for computer in &facts.view.computers {
-        if computers::doing(computer, &facts.view.working).ends_with("waiting") {
+        if computers::is_waiting(computer, &facts.view.working) {
             writeln!(out, "\n{}: waiting", computer.name)?;
         }
     }
     if let Some(today) = home::today(facts) {
         writeln!(out, "\n{today}")?;
     }
-    let code = door.codes.fresh(Opens::Page, crate::now())?;
-    writeln!(
-        out,
-        "\nOpen the page (the link works once, for 10 minutes):"
-    )?;
-    match door.address() {
-        Some(address) => writeln!(out, "{address}/admin/in/{code}")?,
-        None => writeln!(
-            out,
-            "/admin/in/{code}\nPut that behind this server's address."
-        )?,
-    }
+    writeln!(out, "\n{}", link(door)?)?;
     Ok(out)
 }
 

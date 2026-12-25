@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
+use futures_util::StreamExt as _;
 use proto::error::{ErrorBody, ErrorKind};
 use proto::{Api, sealed};
 use tokio::sync::watch;
@@ -17,9 +18,10 @@ use crate::book::{
     Account, Asked, Book, Computer, Doing, Event, Failure, Left, Reason, Role, SignIn,
 };
 use crate::decide::{AccountId, Call, Choice, Kind, Question, Trouble, Why};
+use crate::header;
 use crate::vendor::sign_in::{self, Problem};
 use crate::vendor::{self, Vendors, Verdict};
-use crate::words;
+use crate::words::{self, CLAUDE_CODE, CODEX};
 use attempt::{Outcome, Said, Sending, attempt};
 
 const PATIENCE: i64 = 240_000;
@@ -138,7 +140,6 @@ pub(crate) fn refusal(api: Api, error: &ErrorBody) -> Response<Body> {
         ErrorKind::InvalidRequest
         | ErrorKind::Authentication
         | ErrorKind::Permission
-        | ErrorKind::NotFound
         | ErrorKind::RateLimit
         | ErrorKind::UsageLimit
         | ErrorKind::Server => ("x-should-retry", "false"),
@@ -167,16 +168,10 @@ fn tokens(body: &[u8]) -> u64 {
     text / 4 + pictures * A_PICTURE
 }
 
-fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
-}
-
-const CODEX: &str = "Codex";
-
 fn program(headers: &HeaderMap, computer: &Computer) -> String {
-    let agent = header_text(headers, "user-agent").unwrap_or_default();
+    let agent = header(headers, "user-agent").unwrap_or_default();
     if agent.starts_with("claude-cli") {
-        "Claude Code".to_owned()
+        CLAUDE_CODE.to_owned()
     } else if agent.starts_with("codex") || agent.starts_with("Codex") {
         CODEX.to_owned()
     } else {
@@ -193,14 +188,14 @@ fn read(arrived: Arrived) -> Result<Ask, ErrorBody> {
         headers,
         body,
     } = arrived;
-    let encoding = header_text(&headers, "content-encoding").unwrap_or("identity");
+    let encoding = header(&headers, "content-encoding").unwrap_or("identity");
     if encoding != "identity" {
         let message = format!("OpenGateway cannot read a question compressed with {encoding}.");
         return Err(ErrorBody::new(415, ErrorKind::InvalidRequest, message));
     }
     let peeked = proto::peek(api, &body)
         .map_err(|error| ErrorBody::new(400, ErrorKind::InvalidRequest, error.to_string()))?;
-    let of = |name| header_text(&headers, name).map(str::to_owned);
+    let of = |name| header(&headers, name).map(str::to_owned);
     let claude_code_session = of("x-claude-code-session-id");
     let agent = claude_code_session
         .clone()
@@ -249,13 +244,10 @@ impl Drop for Asking {
 
 fn with_guard(response: Response<Body>, asking: Asking) -> Response<Body> {
     let (parts, body) = response.into_parts();
-    let stream = futures_util::stream::unfold(
-        (body.into_data_stream(), asking),
-        |(mut body, asking)| async move {
-            let chunk = futures_util::StreamExt::next(&mut body).await?;
-            Some((chunk, (body, asking)))
-        },
-    );
+    let stream = body.into_data_stream().map(move |chunk| {
+        let _held = &asking;
+        chunk
+    });
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
@@ -517,7 +509,7 @@ impl Relay {
                     }
                     Choice::Wait(until) => {
                         is_waiting = true;
-                        self.book.asks(&ask.asked(), Doing::Waiting { until });
+                        self.book.asks(&ask.asked(), Doing::Waiting);
                         let pause = u64::try_from(until - crate::now()).unwrap_or(0).max(50);
                         tokio::select! {
                             () = tokio::time::sleep(Duration::from_millis(pause)) => {}
@@ -624,16 +616,7 @@ impl Relay {
                 Outcome::Stopping => return restarting(ask),
                 Outcome::CannotRead(reason) => {
                     cannot_read.push(id);
-                    last_words.get_or_insert_with(|| Said {
-                        status: 400,
-                        is_about_length: false,
-                        response: Box::new(ask.fail(&ErrorBody::new(
-                            400,
-                            ErrorKind::InvalidRequest,
-                            reason.as_str(),
-                        ))),
-                        words: reason,
-                    });
+                    last_words.get_or_insert_with(|| Said::own(ask.api, reason));
                     continue;
                 }
                 Outcome::Failed(failed) => failed,
@@ -702,17 +685,10 @@ impl Relay {
         said: Option<Said>,
     ) -> Response<Body> {
         let said = said.unwrap_or_else(|| {
-            let words = "The vendor called this question invalid.".to_owned();
-            Said {
-                status: 400,
-                is_about_length: false,
-                response: Box::new(ask.fail(&ErrorBody::new(
-                    400,
-                    ErrorKind::InvalidRequest,
-                    words.as_str(),
-                ))),
-                words,
-            }
+            Said::own(
+                ask.api,
+                "The vendor called this question invalid.".to_owned(),
+            )
         });
         // An account is not to blame for the length of a question.
         if let Some(id) = &ask.conversation

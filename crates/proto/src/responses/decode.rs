@@ -23,7 +23,7 @@ pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
     // https://platform.openai.com/docs/api-reference/responses/create
     for key in ["previous_response_id", "conversation", "prompt"] {
         if top.take::<&RawValue>(key)?.is_some() {
-            return Err(unsupported(format!("`{key}`")));
+            return Err(DecodeError::unsupported(format!("`{key}`")));
         }
     }
     out.request.model = top.need("model")?;
@@ -64,10 +64,6 @@ pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
     Ok(out)
 }
 
-fn unsupported(what: impl Into<String>) -> DecodeError {
-    DecodeError::Unsupported(what.into())
-}
-
 fn text_config(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
     let mut text = Fields::new(raw.get(), "text.")?;
     if let Some(raw) = text.take::<&RawValue>("format")? {
@@ -82,7 +78,7 @@ fn text_config(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
                     strict: format.take("strict")?,
                 });
             }
-            other => return Err(unsupported(format!("output format `{other}`"))),
+            other => return Err(DecodeError::unsupported(format!("output format `{other}`"))),
         }
         format.finish(&mut out.dropped);
     }
@@ -116,7 +112,7 @@ fn tool(raw: &RawValue, space: Option<&str>, out: &mut Decoded) -> Result<(), De
             out.dropped.insert(format!("tools.{kind}"));
             return Ok(());
         }
-        other => return Err(unsupported(format!("tool type `{other}`"))),
+        other => return Err(DecodeError::unsupported(format!("tool type `{other}`"))),
     };
     let mut name: String = tool.need("name")?;
     if let Some(space) = space {
@@ -216,7 +212,7 @@ fn item(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
                 .items
                 .push(Item::Assistant(format!("(searched the web: {what})")));
         }
-        other => return Err(unsupported(format!("input item `{other}`"))),
+        other => return Err(DecodeError::unsupported(format!("input item `{other}`"))),
     }
     item.finish(&mut out.dropped);
     Ok(())
@@ -232,11 +228,13 @@ fn message(item: &mut Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> 
     let wrap = match role.as_str() {
         "assistant" => Item::Assistant,
         "developer" | "system" => Item::System,
-        other => return Err(unsupported(format!("role `{other}`"))),
+        other => return Err(DecodeError::unsupported(format!("role `{other}`"))),
     };
     for part in parts {
         let Part::Text(text) = part else {
-            return Err(unsupported(format!("media in a {role} message")));
+            return Err(DecodeError::unsupported(format!(
+                "media in a {role} message"
+            )));
         };
         out.request.items.push(wrap(text));
     }
@@ -261,13 +259,14 @@ fn content(raw: &RawValue, dropped: &mut Dropped) -> Result<Vec<Part>, DecodeErr
                     Some(data) => Some(data),
                     None => part.take("file_url")?,
                 };
-                let url = url.ok_or_else(|| unsupported("a file held by the vendor"))?;
+                let url =
+                    url.ok_or_else(|| DecodeError::unsupported("a file held by the vendor"))?;
                 Part::Document {
                     media: media(&url)?,
                     title: part.take("filename")?,
                 }
             }
-            other => return Err(unsupported(format!("content part `{other}`"))),
+            other => return Err(DecodeError::unsupported(format!("content part `{other}`"))),
         });
         part.finish(dropped);
     }
@@ -286,13 +285,15 @@ fn media(url: &str) -> Result<Media, DecodeError> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return Ok(Media::Url(url.to_owned()));
     }
-    Err(unsupported("a media url that is neither data nor http"))
+    Err(DecodeError::unsupported(
+        "a media url that is neither data nor http",
+    ))
 }
 
 pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
     let answer: Answer = serde_json::from_slice(body)?;
     if answer.status.as_deref() == Some("failed") {
-        return Err(unsupported("a failed answer"));
+        return Err(DecodeError::unsupported("a failed answer"));
     }
     let mut output = Vec::new();
     let mut refused = false;
@@ -310,7 +311,7 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
                 output.push(Output::ToolCall(tool_call(item)));
             }
             "reasoning" => {}
-            other => return Err(unsupported(format!("answer item `{other}`"))),
+            other => return Err(DecodeError::unsupported(format!("answer item `{other}`"))),
         }
     }
     let incomplete = (answer.status.as_deref() == Some("incomplete")).then(|| {

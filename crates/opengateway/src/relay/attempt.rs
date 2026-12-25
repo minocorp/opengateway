@@ -3,23 +3,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::http::{HeaderMap, HeaderValue, Response, header};
+use axum::http::{HeaderMap, HeaderValue, Response};
 use futures_util::Stream;
 use proto::error::{ErrorBody, ErrorKind};
 use proto::translate::{self, Collector, To};
-use proto::{Api, sealed};
+use proto::{Api, sealed, sse};
 use serde_json::Value;
 use tokio::time::timeout;
 
-use super::alive::event_stream;
-use super::frames::{Cut, Frames, Meaning, meaning, parse};
-use super::{Ask, Asker, Relay, json_response};
+use super::alive::{event_stream, is_event_stream};
+use super::frames::{Cut, Frames, Meaning, meaning};
+use super::{Ask, Asker, Relay, json_response, refusal};
 use crate::book::{Account, Answer, Book, Event, Failure, Left};
 use crate::decide::{Call, Kind, Trouble};
 use crate::vendor::{self, Vendors, Verdict};
 
 const A_WHOLE_ANSWER: Duration = Duration::from_secs(600);
-const VENDOR_WORDS: usize = 300;
 
 pub(super) enum Outcome {
     Answered(Response<Body>),
@@ -42,6 +41,18 @@ pub(super) struct Said {
     pub(super) response: Box<Response<Body>>,
 }
 
+impl Said {
+    pub(super) fn own(client: Api, words: String) -> Self {
+        let error = ErrorBody::new(400, ErrorKind::InvalidRequest, words.as_str());
+        Self {
+            status: 400,
+            is_about_length: false,
+            response: Box::new(refusal(client, &error)),
+            words,
+        }
+    }
+}
+
 pub(super) struct Sending<'a> {
     pub(super) account: &'a Arc<Account>,
     pub(super) translated: bool,
@@ -51,23 +62,6 @@ pub(super) struct Sending<'a> {
     pub(super) is_new_here: bool,
     pub(super) silence: Duration,
     pub(super) left: Option<Left>,
-}
-
-pub(super) fn words_of(body: &[u8]) -> String {
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    [
-        "/response/error/message",
-        "/error/message",
-        "/detail",
-        "/message",
-        "/base_resp/status_msg",
-    ]
-    .iter()
-    .find_map(|pointer| parsed.pointer(pointer)?.as_str().map(str::to_owned))
-    .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
-    .chars()
-    .take(VENDOR_WORDS)
-    .collect()
 }
 
 // What is still to be written down once the end of an answer is known.
@@ -137,7 +131,7 @@ struct Reading {
 impl Reading {
     // The bytes for the client, and what the vendor's event meant.
     fn shape(&mut self, raw: Bytes) -> (Vec<Bytes>, Meaning) {
-        let Some(frame) = parse(&raw) else {
+        let Some(frame) = sse::parse(&raw) else {
             let bytes = if self.translation.is_some() {
                 Vec::new()
             } else {
@@ -164,7 +158,7 @@ impl Reading {
     }
 
     fn broken_off(&mut self) -> Vec<Bytes> {
-        let error = ErrorBody::new(502, ErrorKind::Server, "The answer broke off.");
+        let error = ErrorBody::broke_off();
         match &mut self.translation {
             Some(translation) => translation.fail(&error),
             None => vec![error.sse(self.client)],
@@ -257,7 +251,7 @@ async fn collected(
     loop {
         let next = frames.next().await.map_err(|cut| (cut, None))?;
         let raw = next.ok_or_else(broken)?;
-        let Some(frame) = parse(&raw) else {
+        let Some(frame) = sse::parse(&raw) else {
             continue;
         };
         let meaning = meaning(kind, &frame);
@@ -318,7 +312,12 @@ fn outgoing(vendors: &Vendors, ask: &Ask, sending: &Sending<'_>) -> Result<Outgo
 // The vendor's words about a question that OpenGateway wrote, or about an answer that ended before
 // it began.
 fn in_the_clients_form(client: Api, status: u16, body: &[u8]) -> Said {
-    let words = words_of(body);
+    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let words: String = vendor::said_in(&parsed)
+        .map_or_else(|| String::from_utf8_lossy(body), Into::into)
+        .chars()
+        .take(vendor::WORDS_KEPT)
+        .collect();
     let is_about_length = vendor::is_about_length(body);
     // Claude Code shortens the conversation by itself when the message opens like this.
     // https://platform.claude.com/docs/en/api/errors
@@ -337,7 +336,7 @@ fn in_the_clients_form(client: Api, status: u16, body: &[u8]) -> Said {
 }
 
 fn said_in_stream(client: Api, raw: &Bytes) -> Said {
-    let data = parse(raw).map_or_default(|frame| frame.data);
+    let data = sse::parse(raw).map_or_default(|frame| frame.data);
     in_the_clients_form(client, 400, data.as_bytes())
 }
 
@@ -422,10 +421,7 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
         return failed(Cut::Vendor(verdict), Some(said));
     }
 
-    let is_stream = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("text/event-stream"));
+    let is_stream = is_event_stream(&headers);
     if ask.stream && !is_stream {
         return failed(Trouble::Outage.into(), None);
     }

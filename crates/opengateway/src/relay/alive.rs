@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes, to_bytes};
-use axum::http::{HeaderValue, Response, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use futures_util::StreamExt as _;
 use proto::error::{ErrorBody, ErrorKind};
 use proto::{Api, sse};
@@ -33,13 +33,12 @@ pub(super) fn event_stream(body: Body) -> Response<Body> {
     response
 }
 
+pub(super) fn is_event_stream(headers: &HeaderMap) -> bool {
+    crate::header(headers, header::CONTENT_TYPE).is_some_and(|v| v.starts_with("text/event-stream"))
+}
+
 fn is_stream(response: &Response<Body>) -> bool {
-    response.status() == StatusCode::OK
-        && response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/event-stream"))
+    response.status() == StatusCode::OK && is_event_stream(response.headers())
 }
 
 // It is too late for a status. The client's own error form ends the stream, and its retry is

@@ -909,7 +909,6 @@ dependencies = [
  "anyhow",
  "axum",
  "base64",
- "bytes",
  "futures-util",
  "getrandom 0.4.3",
  "jiff",

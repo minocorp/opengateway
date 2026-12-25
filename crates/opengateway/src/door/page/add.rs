@@ -6,27 +6,23 @@ use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Redirect, Response};
 use serde::Deserialize;
-use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep};
 
 use super::html::{Html, fixed, html};
 use super::{Owner, Renews, back, command, heading, missing, now_link, page as document};
-use crate::book::{Account, Event, Other, SignIn, View};
+use crate::book::{Account, Event, Other, SignIn, View, product};
 use crate::decide::{AccountId, Kind};
 use crate::door::session::new_id;
 use crate::door::{Broken, Door};
-use crate::vendor::others::{OFFERED, Offered, READS, UNKNOWN_READS};
+use crate::vendor::others::{OFFERED, READS, UNKNOWN_READS};
 use crate::vendor::sign_in::{DEVICE_PAGE, DeviceCode, Problem, pasted};
 use crate::words::Text;
 
-pub(super) const UP: &str =
-    "curl -fsSL https://raw.githubusercontent.com/minocorp/opengateway/main/up | sh";
 const LONGEST_NAME: usize = 12;
 const PLAN_NAMES: std::ops::RangeInclusive<char> = 'A'..='O';
 const PAID_NAMES: std::ops::RangeInclusive<char> = 'P'..='Z';
 // A code of OpenAI is good for fifteen minutes.
 const A_SIGN_IN_LASTS: Duration = Duration::from_mins(20);
-const AN_ANSWER_IS_QUICK: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -94,17 +90,6 @@ impl Way {
             Self::Anthropic => Kind::AnthropicKey,
             Self::OpenAi => Kind::OpenAiKey,
             Self::Other => Kind::OtherPlan,
-        }
-    }
-
-    // What stands before the name of an account.
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude",
-            Self::ChatGpt => "ChatGPT",
-            Self::Anthropic => "Anthropic key",
-            Self::OpenAi => "OpenAI key",
-            Self::Other => "",
         }
     }
 }
@@ -216,7 +201,7 @@ fn named(door: &Door, way: Way, typed: &Typed, wrong: bool) -> anyhow::Result<Ht
         "<details class=\"named\"{}><summary>It will be called <span>{} <b>{}</b></span>\
          <u>Change</u></summary><input name=\"name\" value=\"{}\" maxlength=\"12\" \
          aria-label=\"Name\"></details>",
-        &[&open, &way.prefix(), &name, &name],
+        &[&open, &product(way.kind()), &name, &name],
     ))
 }
 
@@ -276,6 +261,24 @@ fn other_fields(typed: &Typed) -> Html {
     )
 }
 
+fn title(way: Way, again: Option<&Account>) -> String {
+    match again {
+        Some(account) if matches!(way, Way::Claude | Way::ChatGpt) => {
+            format!("Sign in to {} again", account.label())
+        }
+        Some(account) => format!("A new key for {}", account.label()),
+        None => way.title().to_owned(),
+    }
+}
+
+fn way_back(again: Option<&Account>) -> Html {
+    if again.is_some() {
+        now_link()
+    } else {
+        back("/admin/add", "Add a plan or key")
+    }
+}
+
 // The page on which one way of adding, or of signing in again, is done.
 fn render(
     door: &Door,
@@ -284,23 +287,11 @@ fn render(
     typed: &Typed,
     wrong: Option<&str>,
 ) -> Result<Response, Broken> {
-    let label = again.map(Account::label);
-    let title = match &label {
-        Some(label) if way == Way::Claude || way == Way::ChatGpt => {
-            format!("Sign in to {label} again")
-        }
-        Some(label) => format!("A new key for {label}"),
-        None => way.title().to_owned(),
-    };
+    let title = title(way, again);
     let action = again.map_or_else(
         || format!("/admin/add/{}", way.path()),
         |account| format!("/admin/signin/{}", account.id),
     );
-    let up = if again.is_some() {
-        now_link()
-    } else {
-        back("/admin/add", "Add a plan or key")
-    };
     let alert = wrong.map(alert);
     let name = again
         .is_none()
@@ -309,8 +300,8 @@ fn render(
     let submit = if again.is_some() { "Sign in" } else { "Add" };
     let form = match way {
         Way::Claude => {
-            let which = match &label {
-                Some(label) => html("that is {}", &[&Text::default().account(label)]),
+            let which = match again {
+                Some(account) => html("that is {}", &[&Text::default().account(&account.label())]),
                 None => fixed("you want to add"),
             };
             html(
@@ -379,7 +370,7 @@ fn render(
             )
         }
     };
-    let body = html("{}{}{}", &[&up, &heading(&title), &form]);
+    let body = html("{}{}{}", &[&way_back(again), &heading(&title), &form]);
     Ok(document(StatusCode::OK, &title, Renews::Never, &body))
 }
 
@@ -434,11 +425,6 @@ async fn tried(door: &Door, account: &mut Account) -> Result<(), String> {
             .map(|()| None),
         None => vendors.check(account).await,
     };
-    let vendor = match &account.other {
-        Some(other) => other.vendor.as_str(),
-        None if matches!(account.kind, Kind::ClaudePlan | Kind::AnthropicKey) => "Anthropic",
-        None => "OpenAI",
-    };
     match checked {
         Ok(identity) => {
             account.sign_in.identity = identity;
@@ -450,9 +436,12 @@ async fn tried(door: &Door, account: &mut Account) -> Result<(), String> {
             } else {
                 format!(" It said: {}", unfit.words)
             };
-            Err(format!("{vendor} cannot be reached. Try again.{said}"))
+            Err(format!(
+                "{} cannot be reached. Try again.{said}",
+                account.company()
+            ))
         }
-        Err(unfit) => Err(format!("{vendor} refused it: {}", unfit.words)),
+        Err(unfit) => Err(format!("{} refused it: {}", account.company(), unfit.words)),
     }
 }
 
@@ -505,17 +494,14 @@ fn replace(
     Ok(Ok(format!("/admin?restored={}", account.id)))
 }
 
-fn offered(id: &str) -> Option<&'static Offered> {
-    OFFERED.iter().find(|offered| offered.id == id)
-}
-
 // Another plan as the form describes it, with the kind it is.
 async fn described(
     door: &Door,
     typed: &Typed,
     sign_in: &SignIn,
 ) -> Result<(Kind, Other), &'static str> {
-    if let Some(offered) = offered(typed.get("vendor")) {
+    let vendor = typed.get("vendor");
+    if let Some(offered) = OFFERED.iter().find(|offered| offered.id == vendor) {
         let chosen = typed.get("model");
         let model = offered
             .models
@@ -696,11 +682,8 @@ enum Progress {
 #[derive(Debug)]
 struct Pending {
     code: DeviceCode,
-    again: Option<AccountId>,
     progress: Arc<Mutex<Progress>>,
     made: Instant,
-    asked: Instant,
-    asking: Option<JoinHandle<()>>,
 }
 
 // Sign-ins of ChatGPT that wait for their code to be entered.
@@ -711,18 +694,13 @@ fn read<T: Clone>(mutex: &Mutex<T>) -> T {
     mutex.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-async fn ask_once(door: Arc<Door>, code: DeviceCode, again: Option<AccountId>) -> Progress {
-    match door
-        .relay
-        .vendors
-        .is_code_entered(&code, crate::now())
-        .await
-    {
+async fn ask_once(door: &Door, code: &DeviceCode, again: Option<AccountId>) -> Progress {
+    match door.relay.vendors.is_code_entered(code, crate::now()).await {
         Ok(None) => Progress::Waiting(None),
         Ok(Some(sign_in)) => {
             let kept = match again.and_then(|id| door.book().account(id)) {
-                Some(account) => replace(&door, &account, sign_in),
-                None => keep(&door, account_to_try(Kind::ChatGptPlan, sign_in, None), "").map(Ok),
+                Some(account) => replace(door, &account, sign_in),
+                None => keep(door, account_to_try(Kind::ChatGptPlan, sign_in, None), "").map(Ok),
             };
             match kept {
                 Ok(Ok(to)) => Progress::Done(to),
@@ -743,45 +721,27 @@ async fn ask_once(door: Arc<Door>, code: DeviceCode, again: Option<AccountId>) -
     }
 }
 
-// OpenAI is asked only while somebody has the code in front of them.
-async fn go_on(door: &Arc<Door>, id: &str) -> Option<(DeviceCode, Progress)> {
-    let (code, progress, asking) = {
-        let mut pending = door
-            .sign_ins
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let found = pending.get_mut(id)?;
-        let is_asking = found
-            .asking
-            .as_ref()
-            .is_some_and(|task| !task.is_finished());
-        let is_due = found.asked.elapsed() >= found.code.every
-            && matches!(read(&found.progress), Progress::Waiting(_));
-        let asking = (is_due && !is_asking).then(|| {
-            found.asked = Instant::now();
-            let (door, code, again) = (Arc::clone(door), found.code.clone(), found.again);
-            let progress = Arc::clone(&found.progress);
-            tokio::spawn(async move {
-                let next = ask_once(door, code, again).await;
-                *progress.lock().unwrap_or_else(PoisonError::into_inner) = next;
-            })
-        });
-        (found.code.clone(), Arc::clone(&found.progress), asking)
-    };
-    if let Some(mut asking) = asking
-        && timeout(AN_ANSWER_IS_QUICK, &mut asking).await.is_err()
-        && let Some(found) = door
-            .sign_ins
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(id)
-    {
-        // The browser may give up before OpenAI answers: the question goes on without it.
-        found.asking = Some(asking);
+// It goes on when the page is closed: the owner may only come back to see the plan added.
+async fn until_entered(
+    door: Arc<Door>,
+    code: DeviceCode,
+    again: Option<AccountId>,
+    progress: Arc<Mutex<Progress>>,
+) {
+    let began = Instant::now();
+    loop {
+        sleep(code.every).await;
+        let next = if began.elapsed() < A_SIGN_IN_LASTS {
+            ask_once(&door, &code, again).await
+        } else {
+            Progress::Failed("The code has expired.".into())
+        };
+        let is_over = !matches!(next, Progress::Waiting(_));
+        *progress.lock().unwrap_or_else(PoisonError::into_inner) = next;
+        if is_over {
+            return;
+        }
     }
-    Some((code, read(&progress)))
 }
 
 async fn chatgpt(
@@ -817,6 +777,7 @@ async fn chatgpt(
             }
         };
         let id = new_id()?;
+        let progress = Arc::new(Mutex::new(Progress::Waiting(None)));
         let mut pending = door
             .sign_ins
             .0
@@ -826,17 +787,24 @@ async fn chatgpt(
         pending.insert(
             id.clone(),
             Pending {
-                code,
-                again: again.map(|account| account.id),
-                progress: Arc::new(Mutex::new(Progress::Waiting(None))),
+                code: code.clone(),
+                progress: Arc::clone(&progress),
                 made: Instant::now(),
-                asked: Instant::now(),
-                asking: None,
             },
         );
+        drop(pending);
+        let again = again.map(|account| account.id);
+        tokio::spawn(until_entered(Arc::clone(door), code, again, progress));
         return Ok(Redirect::to(&format!("{here}?s={id}")).into_response());
     };
-    let Some((code, progress)) = go_on(door, &session).await else {
+    let found = door
+        .sign_ins
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&session)
+        .map(|pending| (pending.code.user_code.clone(), read(&pending.progress)));
+    let Some((user_code, progress)) = found else {
         return Ok(Redirect::to(&here).into_response());
     };
     let trouble = match progress {
@@ -846,15 +814,7 @@ async fn chatgpt(
         }
         Progress::Waiting(trouble) => trouble.map(alert),
     };
-    let title = again.map_or_else(
-        || Way::ChatGpt.title().to_owned(),
-        |account| format!("Sign in to {} again", account.label()),
-    );
-    let up = if again.is_some() {
-        now_link()
-    } else {
-        back("/admin/add", "Add a plan or key")
-    };
+    let title = title(Way::ChatGpt, again);
     let body = html(
         "{}{}{}<ol class=\"steps\"><li><p>Open OpenAI’s page.</p><a class=\"btn quiet\" \
          href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open</a></li>\
@@ -864,11 +824,11 @@ async fn chatgpt(
          </noscript></li></ol><p class=\"hint\">Is another ChatGPT plan signed in in that \
          browser? Open the page in a private window.</p>",
         &[
-            &up,
+            &way_back(again),
             &heading(&title),
             &trouble,
             &DEVICE_PAGE,
-            &code.user_code,
+            &user_code,
         ],
     );
     Ok(document(StatusCode::OK, &title, Renews::Itself, &body))

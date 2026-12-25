@@ -7,10 +7,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, params};
 use serde::{Deserialize, Serialize};
 
 use super::accounts::Shares;
+use super::{connect, json, parsed};
 use crate::decide::{AccountId, Out, Why};
 
 const DAY: i64 = 86_400_000;
-const CONVERSATIONS_KEPT: i64 = 30 * DAY;
+pub(super) const CONVERSATIONS_KEPT: i64 = 30 * DAY;
 const EVENTS_KEPT: i64 = 90 * DAY;
 const ANSWERS_KEPT: i64 = 100_000;
 const TIDY_EVERY: u32 = 2_000;
@@ -178,17 +179,6 @@ CREATE TABLE IF NOT EXISTS agent (
   PRIMARY KEY (event, conversation)) WITHOUT ROWID;
 ";
 
-fn json<T: Serialize>(value: &T) -> rusqlite::Result<String> {
-    serde_json::to_string(value)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
-fn parsed<T: serde::de::DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
-    serde_json::from_str(text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
-}
-
 #[derive(Debug)]
 pub(super) struct Writer {
     queue: SyncSender<Box<Write>>,
@@ -220,16 +210,8 @@ pub(super) struct Learned {
     pub(super) conversations: HashMap<String, Conversation>,
 }
 
-fn connect(path: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open(path)?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "synchronous", "NORMAL")?;
-    db.execute_batch(SCHEMA)?;
-    Ok(db)
-}
-
 fn load(path: &Path, now: i64) -> rusqlite::Result<(Connection, Learned)> {
-    let db = connect(path)?;
+    let db = connect(path, SCHEMA)?;
     let learned = learned(&db, now)?;
     Ok((db, learned))
 }
@@ -322,7 +304,7 @@ fn keep_writing(mut db: Connection, path: &Path, writes: &Receiver<Box<Write>>) 
         since_tidy += u32::try_from(batch.len()).unwrap_or(u32::MAX);
         // Somebody deleted it, which is allowed at any time.
         if !path.exists()
-            && let Ok(new) = connect(path)
+            && let Ok(new) = connect(path, SCHEMA)
         {
             db = new;
         }

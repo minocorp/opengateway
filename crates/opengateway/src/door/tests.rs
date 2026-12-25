@@ -198,7 +198,7 @@ impl Lab {
 
     // The history is written behind what happens.
     async fn eventually(&self, path: &str, words: &str) {
-        for _ in 0..100 {
+        for _ in 0..500 {
             if self.get(path).await.body.contains(words) {
                 return;
             }
@@ -408,7 +408,8 @@ async fn accounts_are_added_renamed_paused_and_removed() {
     let waiting = asked.to;
     lab.get(&waiting).await.has("ABCD-EFGH");
     lab.vendor.is_approved.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // Nobody looks at the page that waits.
+    lab.eventually("/admin", "ChatGPT <b>B</b>").await;
     lab.get(&waiting).await.goes_to("/admin/added/2");
 
     lab.post("/admin/add/anthropic", &[("key", "sk-paid"), ("name", "")])
@@ -491,7 +492,7 @@ async fn the_pasted_line_sets_both_agents_up_and_shutting_out_ends_it() {
         .goes_to("/admin/added/1");
     let asked = lab.get("/admin/add/chatgpt").await;
     lab.vendor.is_approved.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    lab.eventually("/admin", "ChatGPT <b>B</b>").await;
     lab.get(&asked.to).await.goes_to("/admin/added/2");
     lab.stand_ins();
 
@@ -640,6 +641,20 @@ async fn other_programs_get_a_key_and_a_phone_a_code() {
     assert_eq!(lab.door.book().whose_key(&key).unwrap().role, Role::Program);
     let shown = lab.post("/admin/computers/phone", &[]).await;
     lab.get(&shown.to).await.has("<svg class=\"qr\"");
+}
+
+#[tokio::test]
+async fn a_program_is_named_whole_when_it_is_shut_out() {
+    let mut lab = Lab::new("shut-named").await;
+    lab.sign_in().await;
+    lab.post("/admin/computers/key", &[("name", "R&D #2")])
+        .await
+        .has("has a key.");
+    let computers = lab.door.book().view().computers;
+    let program = computers.iter().find(|c| c.role == Role::Program).unwrap();
+    let id = program.id.to_string();
+    let said = lab.post("/admin/computers/shut", &[("id", &id)]).await;
+    lab.get(&said.to).await.has("R&amp;D #2 is shut out.");
 }
 
 #[tokio::test]

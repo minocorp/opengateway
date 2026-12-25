@@ -34,7 +34,15 @@ fn fixture(name: &str) -> Vec<sse::Frame> {
         "{}/tests/fixtures/upstream/{name}.sse",
         env!("CARGO_MANIFEST_DIR")
     );
-    sse::Parser::default().push(&std::fs::read(path).unwrap())
+    parsed(&std::fs::read(path).unwrap())
+}
+
+fn parsed(stream: &[u8]) -> Vec<sse::Frame> {
+    let mut events = sse::Events::default();
+    events.push(stream);
+    std::iter::from_fn(|| events.take())
+        .filter_map(|raw| sse::parse(&raw))
+        .collect()
 }
 
 fn frames(events: &[Value]) -> Vec<sse::Frame> {
@@ -58,8 +66,7 @@ fn streamed(client: Api, vendor: Vendor, upstream: &[sse::Frame]) -> String {
 }
 
 fn events(stream: &str) -> Vec<Value> {
-    sse::Parser::default()
-        .push(stream.as_bytes())
+    parsed(stream.as_bytes())
         .iter()
         .map(|frame| serde_json::from_str(&frame.data).unwrap())
         .collect()

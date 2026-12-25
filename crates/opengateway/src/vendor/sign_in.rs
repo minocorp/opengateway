@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
-use super::{Vendors, Verdict, field, own_headers, refusal};
+use super::{Vendors, Verdict, WORDS_KEPT, field, own_headers, refusal, said_in};
 use crate::book::{Account, Secret, SignIn};
 use crate::decide::{Kind, Trouble};
 
@@ -36,16 +36,7 @@ impl From<reqwest::Error> for Unfit {
 }
 
 fn unfit(status: StatusCode, body: &Value) -> Unfit {
-    let words = [
-        "/error/message",
-        "/detail",
-        "/message",
-        "/base_resp/status_msg",
-    ]
-    .iter()
-    .map(|pointer| field(body, pointer))
-    .find(|words| !words.is_empty())
-    .unwrap_or_else(|| status.canonical_reason().unwrap_or_default());
+    let words = said_in(body).unwrap_or_else(|| status.canonical_reason().unwrap_or_default());
     let is_passing = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
     Unfit {
         problem: if is_passing {
@@ -55,7 +46,7 @@ fn unfit(status: StatusCode, body: &Value) -> Unfit {
         },
         words: format!("{} {words}", status.as_u16())
             .chars()
-            .take(300)
+            .take(WORDS_KEPT)
             .collect(),
     }
 }
@@ -71,15 +62,11 @@ fn is_only_closed(status: StatusCode, body: &Value) -> bool {
     status.is_client_error() && (status != StatusCode::UNAUTHORIZED || is_about_the_list)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Problem {
-    #[error("the vendor refused it")]
     Refused,
-    #[error("the vendor cannot be reached")]
     Unreachable,
-    #[error("codes are switched off for this account")]
     CodesSwitchedOff,
-    #[error("the code has expired")]
     Expired,
 }
 

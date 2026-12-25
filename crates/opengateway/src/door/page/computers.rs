@@ -8,13 +8,11 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use serde::Deserialize;
 
 use super::html::{Html, fixed, html};
-use super::{Owner, Renews, command, heading, now_link, page as document};
+use super::{Owner, Renews, command, heading, in_query, now_link, page as document};
 use crate::book::{Computer, Role, View};
 use crate::door::session::{Opens, new_key};
-use crate::door::{Broken, Door, join_line};
+use crate::door::{Broken, Door, LONGEST_COMPUTER_NAME, join_line};
 use crate::words::computers::{before_shutting_out, doing};
-
-const LONGEST_NAME: usize = 30;
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct Shown {
@@ -194,10 +192,7 @@ pub(super) async fn shut(
     let gone = door.book().shut_out(shut.id)?;
     let to = gone.map_or_else(
         || "/admin/computers".to_owned(),
-        |computer| {
-            let name = computer.name.replace(' ', "+");
-            format!("/admin/computers?gone={name}")
-        },
+        |computer| format!("/admin/computers?gone={}", in_query(&computer.name)),
     );
     Ok(Redirect::to(&to).into_response())
 }
@@ -218,7 +213,12 @@ pub(super) async fn key(
     owner: Owner,
     Form(wanted): Form<Wanted>,
 ) -> Result<Response, Broken> {
-    let name: String = wanted.name.trim().chars().take(LONGEST_NAME).collect();
+    let name: String = wanted
+        .name
+        .trim()
+        .chars()
+        .take(LONGEST_COMPUTER_NAME)
+        .collect();
     if name.is_empty() {
         return Ok(Redirect::to("/admin/computers?make=1").into_response());
     }

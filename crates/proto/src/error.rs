@@ -11,6 +11,12 @@ pub enum DecodeError {
     Unsupported(String),
 }
 
+impl DecodeError {
+    pub(crate) fn unsupported(what: impl Into<String>) -> Self {
+        Self::Unsupported(what.into())
+    }
+}
+
 impl From<serde_json::Error> for DecodeError {
     fn from(error: serde_json::Error) -> Self {
         Self::Json(error.to_string())
@@ -30,7 +36,6 @@ pub enum ErrorKind {
     InvalidRequest,
     Authentication,
     Permission,
-    NotFound,
     RateLimit,
     UsageLimit,
     Overloaded,
@@ -47,8 +52,8 @@ impl ErrorBody {
         }
     }
 
-    pub(crate) fn broke_off() -> Self {
-        Self::new(502, ErrorKind::Server, "the answer broke off upstream")
+    pub fn broke_off() -> Self {
+        Self::new(502, ErrorKind::Server, "The answer broke off.")
     }
 
     pub fn json(&self, api: Api) -> Bytes {
@@ -108,7 +113,6 @@ impl ErrorBody {
             ErrorKind::InvalidRequest => "invalid_request_error",
             ErrorKind::Authentication => "authentication_error",
             ErrorKind::Permission => "permission_error",
-            ErrorKind::NotFound => "not_found_error",
             ErrorKind::RateLimit | ErrorKind::UsageLimit => "rate_limit_error",
             ErrorKind::Overloaded => "overloaded_error",
             ErrorKind::Server => "api_error",
@@ -120,7 +124,6 @@ impl ErrorBody {
             ErrorKind::InvalidRequest => ("invalid_request_error", "invalid_request"),
             ErrorKind::Authentication => ("authentication_error", "invalid_api_key"),
             ErrorKind::Permission => ("permission_error", "permission_denied"),
-            ErrorKind::NotFound => ("invalid_request_error", "model_not_found"),
             ErrorKind::RateLimit => ("rate_limit_error", "rate_limit_exceeded"),
             ErrorKind::UsageLimit => ("usage_limit_reached", "usage_limit_reached"),
             ErrorKind::Overloaded => ("server_error", "server_is_overloaded"),

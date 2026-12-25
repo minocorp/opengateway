@@ -79,15 +79,15 @@ fn position(codes: &mut Vec<Code>, text: &str, opens: Opens, now: i64) -> Option
 pub(crate) struct Codes(Mutex<Vec<Code>>);
 
 impl Codes {
-    fn known(&self) -> std::sync::MutexGuard<'_, Vec<Code>> {
+    fn codes(&self) -> std::sync::MutexGuard<'_, Vec<Code>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn fresh(&self, opens: Opens, now: i64) -> Result<String, getrandom::Error> {
-        let text = random(LETTERS, CODE_LENGTH)?;
-        let mut known = self.known();
-        known.retain(|code| code.until > now);
-        known.push(Code {
+        let text = new_id()?;
+        let mut codes = self.codes();
+        codes.retain(|code| code.until > now);
+        codes.push(Code {
             text: text.clone(),
             opens,
             until: now + LASTS,
@@ -98,7 +98,7 @@ impl Codes {
     // The one a page already shows, so that renewing it does not change what is there.
     pub(crate) fn shown(&self, opens: Opens, now: i64) -> Result<String, getrandom::Error> {
         let open = self
-            .known()
+            .codes()
             .iter()
             .rev()
             .find(|code| code.opens == opens && code.until - now > SHOWN_AGAIN_WHILE)
@@ -107,21 +107,21 @@ impl Codes {
     }
 
     pub(crate) fn is_open(&self, text: &str, opens: Opens, now: i64) -> bool {
-        position(&mut self.known(), text, opens, now).is_some()
+        position(&mut self.codes(), text, opens, now).is_some()
     }
 
     pub(crate) fn take(&self, text: &str, opens: Opens, now: i64) -> bool {
-        let mut known = self.known();
-        let found = position(&mut known, text, opens, now);
+        let mut codes = self.codes();
+        let found = position(&mut codes, text, opens, now);
         if let Some(at) = found {
-            known.swap_remove(at);
+            codes.swap_remove(at);
         }
         found.is_some()
     }
 }
 
-fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    crate::header(headers, header::AUTHORIZATION)?.strip_prefix("Bearer ")
 }
 
 pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -136,7 +136,7 @@ pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
 }
 
 fn is_https(headers: &HeaderMap) -> bool {
-    text(headers, "x-forwarded-proto") == Some("https")
+    crate::header(headers, "x-forwarded-proto") == Some("https")
 }
 
 pub(crate) fn keeps_cookie(headers: &HeaderMap, key: &str) -> String {
@@ -147,7 +147,7 @@ pub(crate) fn keeps_cookie(headers: &HeaderMap, key: &str) -> String {
 // The host and port the caller used. It goes into links and into a shell script, so nothing that
 // could mean something there passes.
 fn host(headers: &HeaderMap) -> Option<&str> {
-    text(headers, "host").filter(|host| {
+    crate::header(headers, "host").filter(|host| {
         !host.is_empty()
             && host.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']' | b'_')
@@ -169,10 +169,10 @@ pub(crate) fn is_loopback(address: &str) -> bool {
 
 // Whether a form was sent by a page of this server itself.
 pub(crate) fn is_from_here(headers: &HeaderMap) -> bool {
-    if let Some(site) = text(headers, "sec-fetch-site") {
+    if let Some(site) = crate::header(headers, "sec-fetch-site") {
         return site == "same-origin";
     }
-    let origin = text(headers, "origin").and_then(|origin| origin.split_once("://"));
+    let origin = crate::header(headers, "origin").and_then(|origin| origin.split_once("://"));
     origin.is_some_and(|(_, at)| Some(at) == host(headers))
 }
 

@@ -66,7 +66,7 @@ impl Decoder {
                         self.thinking.insert(index);
                     }
                     other => {
-                        return Err(DecodeError::Unsupported(format!("answer block `{other}`")));
+                        return Err(DecodeError::unsupported(format!("answer block `{other}`")));
                     }
                 }
             }
@@ -77,7 +77,7 @@ impl Decoder {
                         "input_json_delta" => delta.partial_json,
                         "citations_delta" => return Ok(out),
                         other => {
-                            return Err(DecodeError::Unsupported(format!("delta `{other}`")));
+                            return Err(DecodeError::unsupported(format!("delta `{other}`")));
                         }
                     };
                     out.push(Event::Delta { index, text });

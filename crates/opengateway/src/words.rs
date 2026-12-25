@@ -12,6 +12,9 @@ use crate::decide::{AccountId, Why};
 pub(crate) use text::{Part, Text};
 use time::Clock;
 
+pub(crate) const CLAUDE_CODE: &str = "Claude Code";
+pub(crate) const CODEX: &str = "Codex";
+
 // What the pages and the terminal say is made of these records and nothing else.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
@@ -27,26 +30,16 @@ pub(crate) struct Facts {
     pub(crate) paid: Vec<PaidUse>,
 }
 
-impl View {
-    pub(crate) fn label(&self, id: AccountId) -> Option<String> {
-        self.accounts
-            .iter()
-            .find(|seen| seen.account.id == id)
-            .map(|seen| seen.account.label())
-    }
-}
-
-// "A", "A and B", "A, B and C"
-pub(crate) fn list(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
-}
-
 fn is_out_only_by(seen: &Seen, test: fn(Why) -> bool) -> bool {
     !seen.account.paused && !seen.outs.is_empty() && seen.outs.iter().all(|out| test(out.why))
+}
+
+fn after_a_move(day: Day) -> String {
+    if day.moved > 0 {
+        format!(", {} of them after a change of account", day.moved)
+    } else {
+        String::new()
+    }
 }
 
 // What an agent prints when nobody can answer.
@@ -69,25 +62,23 @@ pub(crate) fn nothing_left(
     {
         return ErrorBody::new(529, ErrorKind::Overloaded, "No account answers right now.");
     }
-    let out_by = |is_why: fn(Why) -> bool| -> Vec<String> {
-        view.accounts
+    // " Claude A needs ...", " Claude A and Claude B need ..."
+    let of_those = |is_why: fn(Why) -> bool, one: &str, several: &str| {
+        let out: Vec<String> = view
+            .accounts
             .iter()
             .filter(|seen| is_out_only_by(seen, is_why))
             .map(|seen| seen.account.label())
-            .collect()
+            .collect();
+        let verb = if out.len() == 1 { one } else { several };
+        let who = Text::default().accounts(&out);
+        (!out.is_empty()).then(|| format!(" {who} {verb}"))
     };
-    let signed_out = out_by(|why| matches!(why, Why::SignIn | Why::Refused));
-    let sign_in = match signed_out.as_slice() {
-        [] => String::new(),
-        [one] => format!(" {one} needs a new sign-in: {address}/admin"),
-        several => format!(" {} need a new sign-in: {address}/admin", list(several)),
-    };
-    let empty = out_by(|why| why == Why::NoMoney);
-    let no_money = match empty.as_slice() {
-        [] => String::new(),
-        [one] => format!(" {one} has no money left."),
-        several => format!(" {} have no money left.", list(several)),
-    };
+    let no_money = of_those(|why| why == Why::NoMoney, "has", "have")
+        .map_or_default(|who| format!("{who} no money left."));
+    let is_signed_out = |why| matches!(why, Why::SignIn | Why::Refused);
+    let sign_in = of_those(is_signed_out, "needs", "need")
+        .map_or_default(|who| format!("{who} a new sign-in: {address}/admin"));
     let clock = Clock::new(view.now, zone);
     if let Some((until, id)) = back {
         let mut error = ErrorBody::new(

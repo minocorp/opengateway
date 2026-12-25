@@ -5,14 +5,17 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Redirect, Response};
 use serde::Deserialize;
 
-use super::add::{UP, choice_list, name_problem};
+use super::add::{choice_list, name_problem};
 use super::html::{Html, fixed, html};
-use super::{Owner, Renews, command, missing, page as document};
+use super::{Owner, Renews, command, in_query, missing, page as document};
+use crate::book::product;
 use crate::door::session::Opens;
 use crate::door::{Broken, Door, join_line};
 use crate::words::Facts;
 use crate::words::home::{self, Action, Headline, Tone};
 use crate::words::rows::{self, Row};
+
+const UP: &str = "curl -fsSL https://raw.githubusercontent.com/minocorp/opengateway/main/up | sh";
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct Shown {
@@ -98,16 +101,12 @@ fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
     let is_open = shown.open == Some(row.id);
     let here = html("/admin?open={}", &[&row.id]);
     let seen = facts.view.accounts.iter().find(|s| s.account.id == row.id);
-    let vendor = seen.map_or_default(home::vendor_of);
     if is_open && shown.doing == "remove" {
+        let vendor = seen.map_or_default(|s| s.account.company());
         let ends = if row.kind.is_paid() {
             html("This does not end the key at {}.", &[&vendor])
         } else {
-            let account = match vendor {
-                "Anthropic" => "Claude",
-                "OpenAI" => "ChatGPT",
-                other => other,
-            };
+            let account = product(row.kind).unwrap_or(vendor);
             html(
                 "This does not end the sign-in at {}. Do that in your {} account.",
                 &[&vendor, &account],
@@ -145,22 +144,16 @@ fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
         );
     }
     let pause = (!row.paused).then(|| button(row.id, "pause", "Pause", true));
-    let sign_in = (!row.kind.is_paid()).then(|| {
-        html(
-            "<a class=\"btn quiet\" href=\"/admin/signin/{}\">Sign in again</a>",
-            &[&row.id],
-        )
-    });
-    let new_key = row.kind.is_paid().then(|| {
-        html(
-            "<a class=\"btn quiet\" href=\"/admin/signin/{}\">New key</a>",
-            &[&row.id],
-        )
-    });
+    let again = if row.kind.is_paid() {
+        "New key"
+    } else {
+        "Sign in again"
+    };
     html(
         "{}<a class=\"btn quiet\" href=\"{}&amp;do=rename\">Rename</a>{}\
-         <a class=\"btn quiet\" href=\"{}&amp;do=remove\">Remove</a>{}{}",
-        &[&about, &here, &pause, &here, &sign_in, &new_key],
+         <a class=\"btn quiet\" href=\"{}&amp;do=remove\">Remove</a>\
+         <a class=\"btn quiet\" href=\"/admin/signin/{}\">{}</a>",
+        &[&about, &here, &pause, &here, &row.id, &again],
     )
 }
 
@@ -242,8 +235,7 @@ fn body(
     address: &str,
 ) -> anyhow::Result<(String, Html)> {
     let headline = home::headline(facts);
-    let title: Vec<String> = headline.title.iter().map(ToString::to_string).collect();
-    let title = title.join(" ").trim_end_matches('.').to_owned();
+    let title = headline.said().trim_end_matches('.').to_owned();
     let header = header(door, facts, &headline, address)?;
     let accounts = rows::accounts(facts);
     let widest = accounts
@@ -330,8 +322,7 @@ pub(super) async fn change(
         }
         "remove" => {
             book.remove_account(id)?;
-            let label = account.label().replace(' ', "+");
-            format!("/admin?removed={label}")
+            format!("/admin?removed={}", in_query(&account.label()))
         }
         "rename" => {
             let name = change.name.trim();

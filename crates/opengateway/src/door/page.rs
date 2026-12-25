@@ -4,6 +4,7 @@ mod history;
 mod home;
 mod html;
 
+use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
 use axum::Router;
@@ -89,6 +90,22 @@ fn back(to: &'static str, words: &'static str) -> Html {
     html("<a class=\"back\" href=\"{}\">← {}</a>", &[&to, &words])
 }
 
+// A value in the query of an address.
+fn in_query(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(char::from(byte));
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            // Writing into a String cannot fail.
+            write!(out, "%{byte:02X}").ok();
+        }
+    }
+    out
+}
+
 fn now_link() -> Html {
     back("/admin", "Now")
 }
@@ -113,7 +130,8 @@ fn command(line: &str) -> Html {
 fn locked() -> Response {
     let body = html(
         "<header class=\"act\"><h1>This page opens with a link.</h1>\
-         <div class=\"lead\"><p>On the server run:</p></div>{}</header>",
+         <div class=\"lead\"><p>This command prints one. Run it on the machine where OpenGateway \
+         runs:</p></div>{}</header>",
         &[&command("docker exec opengateway opengateway")],
     );
     page(

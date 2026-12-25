@@ -74,7 +74,7 @@ impl Decoder {
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 let index = self.find(item).ok_or_else(|| {
-                    DecodeError::Unsupported("arguments of a call never begun".to_owned())
+                    DecodeError::unsupported("arguments of a call never begun".to_owned())
                 })?;
                 self.delta(index, event.delta.unwrap_or_default(), &mut out);
             }
@@ -92,7 +92,7 @@ impl Decoder {
             }
             "response.completed" | "response.incomplete" => {
                 let response = event.response.ok_or_else(|| {
-                    DecodeError::Unsupported("an ending without a response".to_owned())
+                    DecodeError::unsupported("an ending without a response".to_owned())
                 })?;
                 for index in 0..self.blocks.len() {
                     self.close(index, &mut out);
@@ -149,7 +149,7 @@ impl Decoder {
                 self.close(index, out);
             }
             "reasoning" => {}
-            other => return Err(DecodeError::Unsupported(format!("answer item `{other}`"))),
+            other => return Err(DecodeError::unsupported(format!("answer item `{other}`"))),
         }
         Ok(())
     }

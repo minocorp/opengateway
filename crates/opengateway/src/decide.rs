@@ -14,7 +14,7 @@ const OUTAGE: (i64, i64) = (5 * SECOND, MINUTE);
 const SILENT: i64 = MINUTE;
 const REFUSED: (i64, i64) = (MINUTE, HOUR);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     ClaudePlan,
