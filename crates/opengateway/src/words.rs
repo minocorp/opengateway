@@ -42,6 +42,10 @@ fn after_a_move(day: Day) -> String {
     }
 }
 
+pub(crate) fn nobody_answers() -> ErrorBody {
+    ErrorBody::new(529, ErrorKind::Overloaded, "No account answers right now.")
+}
+
 // What an agent prints when nobody can answer.
 pub(crate) fn nothing_left(
     view: &View,
@@ -60,7 +64,7 @@ pub(crate) fn nothing_left(
         .iter()
         .any(|seen| is_out_only_by(seen, |why| matches!(why, Why::Outage | Why::Silent)))
     {
-        return ErrorBody::new(529, ErrorKind::Overloaded, "No account answers right now.");
+        return nobody_answers();
     }
     let out_by = |is_why: fn(Why) -> bool| -> Vec<String> {
         view.accounts

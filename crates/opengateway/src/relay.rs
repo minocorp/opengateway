@@ -354,6 +354,18 @@ impl Relay {
         self.book.choose(&question, may_knock)
     }
 
+    fn never_asked(
+        &self,
+        ask: &Ask,
+        cannot_read: &[AccountId],
+        tried: &[AccountId],
+    ) -> Option<AccountId> {
+        match self.choose(ask, &[cannot_read, tried].concat(), Duration::ZERO, true) {
+            Choice::Send { account, .. } => Some(account),
+            Choice::Wait(_) | Choice::Refuse(_) | Choice::TooLong(_) => None,
+        }
+    }
+
     // Whether the agent's own bytes can go to this account: its vendor's model, in its vendor's API.
     // The ChatGPT backend is made for Codex. It refuses what others leave out, so their questions
     // are written anew.
@@ -494,6 +506,7 @@ impl Relay {
         // Reads all of the question, so only a conversation that has moved pays for it.
         let whole_history = || sealed::len(ask.api, &ask.body);
         let mut cannot_read = Vec::new();
+        let mut tried = Vec::new();
         let mut last_words: Option<Said> = None;
         let mut unsealed = Vec::new();
         let mut sign_in_refused = Vec::new();
@@ -512,7 +525,16 @@ impl Relay {
                         if std::mem::take(&mut is_waiting) {
                             self.book.asks(&ask.asked(), Doing::Asking);
                         }
-                        account
+                        // An account that fails slowly is free again before the next one has
+                        // failed, and the two could go on for ever.
+                        if tried.contains(&account) && ask.asker.asked.elapsed() >= patience {
+                            match self.never_asked(ask, &cannot_read, &tried) {
+                                Some(account) => account,
+                                None => return ask.fail(&words::nobody_answers()),
+                            }
+                        } else {
+                            account
+                        }
                     }
                     Choice::Wait(until) => {
                         is_waiting = true;
@@ -554,6 +576,7 @@ impl Relay {
             let Some(mut account) = self.book.account(id) else {
                 continue;
             };
+            tried.push(id);
             if sign_in::has_to_be_renewed(&account.sign_in, crate::now()) {
                 match self.renew(&account, &ask.asker.model).await {
                     Ok(renewed) => account = renewed,
