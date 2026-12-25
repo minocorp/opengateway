@@ -85,9 +85,7 @@ async fn answer(door: &Arc<Door>, words: &[String]) -> anyhow::Result<String> {
 }
 
 fn detail(row: &Row) -> String {
-    if row.meters.is_empty() {
-        return row.note.clone();
-    }
+    let note = Some(row.note.clone()).filter(|note| !note.is_empty());
     let meters = row.meters.iter().map(|meter| {
         let note = if meter.note.is_empty() {
             String::new()
@@ -96,7 +94,10 @@ fn detail(row: &Row) -> String {
         };
         format!("{} {}% left{note}", meter.name, meter.left)
     });
-    meters.collect::<Vec<_>>().join("; ")
+    note.into_iter()
+        .chain(meters)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn table(out: &mut String, rows: &[Row]) -> std::fmt::Result {

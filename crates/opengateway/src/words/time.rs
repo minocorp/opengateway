@@ -71,9 +71,10 @@ impl Clock {
         }
     }
 
-    // "8 January"
+    // "8 January", and "25 December 2027" where the year is not plain
     pub(crate) fn date(&self, at: i64) -> String {
-        self.format(at, "%-d %B")
+        let is_far = self.days_from_now(at).abs() > 300;
+        self.format(at, if is_far { "%-d %B %Y" } else { "%-d %B" })
     }
 
     // "Today", "Yesterday", "Wednesday 23 December"
@@ -121,6 +122,7 @@ mod tests {
         assert_eq!(seoul.when(NOW + 2 * HOUR), "03:34");
         assert_eq!(seoul.when(NOW + 72 * HOUR), "Monday 01:34");
         assert_eq!(seoul.when(NOW + 14 * 24 * HOUR), "8 January 01:34");
+        assert_eq!(seoul.date(NOW + 365 * 24 * HOUR), "25 December 2027");
         assert_eq!(seoul.short(NOW + 5 * 24 * HOUR), "Wed");
         assert_eq!(seoul.day(NOW - 2 * HOUR), "Yesterday");
         assert_eq!(seoul.midnight(0), NOW - 94 * MINUTE);

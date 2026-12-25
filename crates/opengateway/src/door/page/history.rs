@@ -24,7 +24,11 @@ pub(super) struct Asked {
 }
 
 fn entry(facts: &Facts, entry: &Entry, of_failures: bool) -> Html {
-    let failed = (entry.weight == Weight::Failed).then(|| fixed(" class=\"failed\""));
+    let weight = match entry.weight {
+        Weight::Told => "",
+        Weight::Routine => " class=\"routine\"",
+        Weight::Failed => " class=\"failed\"",
+    };
     let said = entry
         .said
         .as_ref()
@@ -40,7 +44,7 @@ fn entry(facts: &Facts, entry: &Entry, of_failures: bool) -> Html {
     html(
         "<li{}><time>{}</time><div><p>{}</p>{}{}{}</div></li>",
         &[
-            &failed,
+            &fixed(weight),
             &facts.clock.time(entry.at),
             &entry.text,
             &said,

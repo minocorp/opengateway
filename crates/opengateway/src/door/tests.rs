@@ -341,7 +341,7 @@ async fn accounts_are_added_renamed_paused_and_removed() {
         .goes_to("/admin/added/1");
     lab.get("/admin/added/1")
         .await
-        .has("Claude <b>A</b> is added. It takes part from the next question.");
+        .has("Claude <b>A</b> is added. It takes part from the next request.");
     lab.post("/admin/add/claude", &token)
         .await
         .goes_to("/admin/added/1?again=1");

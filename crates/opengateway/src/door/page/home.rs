@@ -181,13 +181,10 @@ fn meters(row: &Row) -> Html {
 
 fn account(facts: &Facts, row: &Row, shown: &Shown) -> Html {
     let is_paid = row.kind.is_paid();
-    let mut side = meters(row);
-    if side.is_empty() && !row.note.is_empty() {
-        side = html("<span class=\"note\">{}</span>", &[&row.note]);
-    }
+    let note = (!row.note.is_empty()).then(|| html("<span class=\"note\">{}</span>", &[&row.note]));
     let shape = match () {
         () if is_paid && !row.note.starts_with("not used") => " used",
-        () if !is_paid && row.meters.is_empty() && !row.note.is_empty() => " noted",
+        () if !is_paid && !row.note.is_empty() => " noted",
         () => "",
     };
     let status = (!is_paid).then(|| match &row.short {
@@ -206,7 +203,8 @@ fn account(facts: &Facts, row: &Row, shown: &Shown) -> Html {
     });
     html(
         "<li class=\"item {}{}\" id=\"a{}\"><details{}><summary class=\"acc\">\
-         <span class=\"who\">{}</span>{}<div class=\"side\">{}</div></summary>\
+         <span class=\"who\">{}</span><div class=\"state\">{}{}</div>\
+         <div class=\"side\">{}</div></summary>\
          <div class=\"actions\">{}</div></details>{}</li>",
         &[
             &tone(row.tone),
@@ -215,7 +213,8 @@ fn account(facts: &Facts, row: &Row, shown: &Shown) -> Html {
             &open,
             &crate::words::Text::default().account(&row.label),
             &status,
-            &side,
+            &note,
+            &meters(row),
             &actions(facts, row, shown),
             &resume,
         ],
@@ -265,12 +264,7 @@ fn body(
             &[&list(&accounts.paid)],
         )
     });
-    let today = home::today(facts).map(|line| {
-        html(
-            "<a class=\"today\" href=\"/admin/history\">{}</a>",
-            &[&line],
-        )
-    });
+    let today = home::today(facts).map(|line| html("<p class=\"today\">{}</p>", &[&line]));
     let nav = (!facts.view.accounts.is_empty()).then(|| {
         let add = (headline.action != Action::Add)
             .then(|| fixed("<a href=\"/admin/add\">Add a plan or key</a>"));

@@ -11,15 +11,17 @@ main() {
 
   address=$(own_address)
   listen=${address:-127.0.0.1}
-  # Docker does not start a container again whose address came later than itself, as that of
-  # Tailscale may after a start of the machine. OpenGateway waits for its address.
-  case $(docker info --format '{{.OperatingSystem}} {{.SecurityOptions}}') in
-    *Desktop* | *rootless*)
+  case "$(uname) $(docker info --format '{{.OperatingSystem}} {{.SecurityOptions}}')" in
+    Darwin* | *Desktop* | *rootless*)
       # Docker has a network of its own here. Without a public address nobody outside gets in.
       [ -n "$(public_address)" ] && publish=$listen:8787:8787 || publish=8787:8787
       network="-p $publish" command=
       ;;
-    *) network="--network host" command="serve --listen $listen:8787" ;;
+    *)
+      # Docker does not start a container again whose address came later than itself, as that of
+      # Tailscale may after a start of the machine. OpenGateway waits for its address.
+      network="--network host" command="serve --listen $listen:8787"
+      ;;
   esac
 
   # The old one is kept until the new one runs.
@@ -44,7 +46,8 @@ main() {
   fi
 
   tries=0
-  until said=$(docker exec opengateway opengateway 2>/dev/null); do
+  until curl -fsS -m 5 "http://$listen:8787/healthz" >/dev/null 2>&1 &&
+    said=$(docker exec opengateway opengateway 2>/dev/null); do
     tries=$((tries + 1))
     if [ "$tries" -ge 30 ]; then
       docker logs --tail 20 opengateway >&2 || true
@@ -71,9 +74,15 @@ stop() {
   exit 1
 }
 
-# An address your other computers can reach and the internet cannot: of Tailscale, else of the
-# network this machine is in. Nothing if there is only a public one.
+# An address your other computers can reach and the internet cannot: the one they already know, else
+# of Tailscale, else of the network this machine is in. Nothing if there is only a public one.
 own_address() {
+  known=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' opengateway 2>/dev/null |
+    sed -n 's#^OPENGATEWAY_ADDRESS=http://\(.*\):8787$#\1#p')
+  if [ -n "$known" ] && addresses | grep -qx "$known"; then
+    echo "$known"
+    return
+  fi
   for tailscale in tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
     if command -v "$tailscale" >/dev/null 2>&1; then
       found=$("$tailscale" ip -4 2>/dev/null | head -n 1) || true
@@ -103,9 +112,12 @@ is_public() {
   esac
 }
 
+addresses() {
+  { ip -4 -o addr 2>/dev/null || ifconfig; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p'
+}
+
 public_address() {
-  { ip -4 -o addr 2>/dev/null || ifconfig; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p' |
-    while read -r found; do ! is_public "$found" || echo "$found"; done
+  addresses | while read -r found; do ! is_public "$found" || echo "$found"; done
 }
 
 main

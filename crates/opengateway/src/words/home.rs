@@ -707,16 +707,16 @@ pub(crate) fn headline(facts: &Facts) -> Headline {
         .unwrap_or_else(|| home.calm())
 }
 
-// "Today 312 questions were answered, 5 of them after a move. None failed."
+// "Today 312 requests were answered, 5 of them after a change of account. None failed."
 pub(crate) fn today(facts: &Facts) -> Option<String> {
     let day = facts.today;
     if facts.view.accounts.is_empty() || (day.questions == 0 && day.failed == 0) {
         return None;
     }
-    let questions = usize::try_from(day.questions).unwrap_or(0);
-    let were = if questions == 1 { "was" } else { "were" };
+    let requests = usize::try_from(day.questions).unwrap_or(0);
+    let were = if requests == 1 { "was" } else { "were" };
     let moved = if day.moved > 0 {
-        format!(", {} of them after a move", day.moved)
+        format!(", {} of them after a change of account", day.moved)
     } else {
         String::new()
     };
@@ -729,7 +729,7 @@ pub(crate) fn today(facts: &Facts) -> Option<String> {
     };
     Some(format!(
         "Today {} {were} answered{moved}.{failed}",
-        plural(questions, "question")
+        plural(requests, "request")
     ))
 }
 

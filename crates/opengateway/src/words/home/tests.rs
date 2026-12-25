@@ -159,7 +159,7 @@ fn everything_runs_and_says_who_took_over() {
     );
     assert_eq!(
         today(&facts).unwrap(),
-        "Today 312 questions were answered, 5 of them after a move. None failed."
+        "Today 312 requests were answered, 5 of them after a change of account. None failed."
     );
 }
 
@@ -355,7 +355,7 @@ fn nothing_left() {
     assert_eq!(order, ["Claude A", "ChatGPT C", "Claude B"]);
     assert_eq!(
         today(&facts).unwrap(),
-        "Today 312 questions were answered, 5 of them after a move."
+        "Today 312 requests were answered, 5 of them after a change of account."
     );
 }
 
@@ -452,7 +452,8 @@ fn a_used_up_account_says_why_until_when_and_what_is_left() {
         Some("Used up until Mon 01:34 (3 days)")
     );
     assert_eq!(row.note, "5-hour limit");
-    assert_eq!(row.about, ["Of the other limit, week 59% left."]);
+    let week = row.meters.first().unwrap();
+    assert_eq!((week.name.as_str(), week.left), ("week", 59));
 }
 
 #[test]
@@ -467,7 +468,7 @@ fn a_paid_key_says_for_whom_it_was_used_today() {
     let row = &accounts(&facts).paid[0];
     assert_eq!(
         row.note,
-        "12 questions today, for opencode asking for Claude"
+        "12 requests today, for opencode asking for Claude"
     );
     assert_eq!(row.about, ["Last used today at 00:41."]);
 }
