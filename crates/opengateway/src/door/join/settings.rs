@@ -1,6 +1,6 @@
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 // What a plan has without a gateway, and what a settings file may hold against it.
 // https://code.claude.com/docs/en/settings
@@ -176,11 +176,34 @@ pub(crate) fn claude(present: &str, origin: &str, key: &str) -> Result<String, U
     Ok(merged)
 }
 
+// What was there keeps its place and the comments around it.
+fn put(table: &mut dyn TableLike, key: &str, new: Item) {
+    let Some(old) = table.get_mut(key) else {
+        table.insert(key, new);
+        return;
+    };
+    *old = match (&*old, new) {
+        (Item::Value(old), new) => match new.into_value() {
+            Ok(mut new) => {
+                new.decor_mut().clone_from(old.decor());
+                Item::Value(new)
+            }
+            Err(new) => new,
+        },
+        (Item::Table(old), Item::Table(mut new)) => {
+            new.decor_mut().clone_from(old.decor());
+            new.set_position(old.position());
+            Item::Table(new)
+        }
+        (Item::None | Item::Table(_) | Item::ArrayOfTables(_), new) => new,
+    };
+}
+
 // Codex's `config.toml` with the gateway in it.
 // https://developers.openai.com/codex/config-reference
 pub(crate) fn codex(present: &str, origin: &str, key: &str) -> Result<String, Unreadable> {
     let mut config: DocumentMut = present.parse().map_err(Unreadable::Toml)?;
-    config.insert("model_provider", value("opengateway"));
+    put(&mut *config, "model_provider", value("opengateway"));
     // A chosen profile's own provider would win over the one above.
     let profile = config
         .get("profile")
@@ -207,7 +230,7 @@ pub(crate) fn codex(present: &str, origin: &str, key: &str) -> Result<String, Un
     ours.insert("base_url", value(format!("{origin}/v1")));
     ours.insert("wire_api", value("responses"));
     ours.insert("experimental_bearer_token", value(key));
-    providers.insert("opengateway", Item::Table(ours));
+    put(providers, "opengateway", Item::Table(ours));
     Ok(config.to_string())
 }
 
