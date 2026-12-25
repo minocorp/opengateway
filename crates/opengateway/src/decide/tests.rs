@@ -318,6 +318,14 @@ fn a_clock_that_is_set_back_ends_what_was_out() {
 }
 
 #[test]
+fn a_clock_that_is_set_back_does_not_stop_the_knocks() {
+    let mut used_up = outs(&[(A, limit(1_000_000)), (B, limit(1_000_000))]);
+    knocked(&mut used_up, A, 900_000);
+    knocked(&mut used_up, B, 900_000);
+    assert_eq!(decide(&claude(), &accounts(), &used_up, 100_000), knock(A));
+}
+
+#[test]
 fn an_account_that_cannot_read_or_is_paused_is_left_out() {
     let mut accounts = accounts();
     accounts[0].paused = true;
