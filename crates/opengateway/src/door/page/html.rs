@@ -71,9 +71,20 @@ render_numbers!(u8, i32, i64, usize);
 
 impl Render for Text {
     fn render(&self, out: &mut String) {
-        for part in self.parts() {
+        let mut parts = self.parts().iter().peekable();
+        while let Some(part) = parts.next() {
             match part {
-                Part::Plain(words) => words.render(out),
+                Part::Plain(words) => {
+                    let before_a_name = words
+                        .strip_suffix(' ')
+                        .filter(|_| matches!(parts.peek(), Some(Part::Name(_))));
+                    if let Some(vendor) = before_a_name {
+                        vendor.render(out);
+                        out.push_str("&nbsp;");
+                    } else {
+                        words.render(out);
+                    }
+                }
                 Part::Name(name) => {
                     out.push_str("<b>");
                     name.render(out);
@@ -130,6 +141,15 @@ mod tests {
         let escaped = "&lt;script&gt;&quot;&#39;&amp;";
         let expected = format!("<p title=\"{escaped}\">a<b>{escaped}</b></p>");
         assert_eq!(out.into_string(), expected);
+    }
+
+    #[test]
+    fn a_name_stays_on_the_line_of_its_vendor() {
+        let out = html(
+            "{}",
+            &[&Text::from("with ").account("Claude B").say(" now")],
+        );
+        assert_eq!(out.into_string(), "with Claude&nbsp;<b>B</b> now");
     }
 
     #[test]

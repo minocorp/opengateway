@@ -1,6 +1,7 @@
 use super::Facts;
-use super::home::{Home, State, Tone, limit_name};
+use super::home::{Home, State, Tone, has_a_key, limit_name};
 use super::time::plural;
+use super::{CLAUDE_CODE, CODEX};
 use crate::book::{Doing, PaidUse, Seen, Working};
 use crate::decide::{AccountId, Kind, Why};
 
@@ -83,10 +84,12 @@ fn paid_note(paid: Option<&PaidUse>) -> String {
         return "not used today".to_owned();
     };
     let count = usize::try_from(paid.questions).unwrap_or(0);
-    let for_whom = paid
-        .asked_by
-        .first()
-        .map_or_default(|(program, model)| format!(", for {program} asking for {}", family(model)));
+    let for_whom = paid.asked_by.first().map_or_default(|(program, model)| {
+        match (program.as_str(), family(model)) {
+            (CLAUDE_CODE, "Claude") | (CODEX, "GPT") => format!(", for {program}"),
+            (_, family) => format!(", for {program} asking for {family}"),
+        }
+    });
     format!("{} today{for_whom}", plural(count, "request"))
 }
 
@@ -122,7 +125,12 @@ impl Home<'_> {
             State::Paused => row.status = "Paused".into(),
             State::SignedOut { since } => {
                 row.tone = Tone::Act;
-                row.status = if is_paid { "Key refused" } else { "Signed out" }.into();
+                row.status = if has_a_key(account.kind) {
+                    "Key refused"
+                } else {
+                    "Signed out"
+                }
+                .into();
                 row.note = format!("since {}", clock.when(since));
             }
             State::Refused { since } => {
@@ -154,7 +162,7 @@ impl Home<'_> {
                     row.note = format!("{} \u{b7} {} waiting", row.note, plural(waiting, "agent"));
                 }
             }
-            State::Silent { since, .. } => {
+            State::Silent { since } => {
                 row.tone = Tone::Out;
                 row.status = format!("No answer since {}", clock.when(since));
             }
@@ -204,7 +212,9 @@ impl Home<'_> {
                 },
             ));
         }
-        if let Some(other) = &account.other {
+        if let Some(other) = &account.other
+            && state != State::Free
+        {
             row.about
                 .push(format!("Steps in with {}.", other.steps_in_with));
         }
@@ -257,8 +267,8 @@ pub(crate) fn accounts(facts: &Facts) -> Accounts {
     if nothing_left {
         plans.sort_by_key(|(_, state)| match *state {
             State::UsedUp { until, .. } => until.unwrap_or(i64::MAX - 1),
-            State::Silent { until, .. } => until,
-            State::Free
+            State::Silent { .. }
+            | State::Free
             | State::Paused
             | State::SignedOut { .. }
             | State::Refused { .. }

@@ -410,7 +410,11 @@ async fn a_stranger_gets_nothing_and_a_link_works_once() {
     assert_eq!(lab.send(foreign).await.status, 403);
     let first = lab.post(&path, &[]).await;
     first.goes_to("/admin");
-    assert_eq!(lab.post(&path, &[]).await.status, 401);
+    let spent = lab.post(&path, &[]).await;
+    assert_eq!(spent.status, 401);
+    spent
+        .has("That link no longer works.")
+        .has("Without Docker the command is");
 
     lab.cookie = first.cookie.split(';').next().unwrap().to_owned();
     let again = lab.door.codes.fresh(Opens::Page, crate::now()).unwrap();
@@ -453,28 +457,51 @@ async fn accounts_are_added_renamed_paused_and_removed() {
         .goes_to("/admin/added/1");
     lab.get("/admin/added/1")
         .await
-        .has("Claude <b>A</b> is added. It takes part from the next request.");
+        .has("Claude&nbsp;<b>A</b> is added. It takes part from the next request.")
+        .has("<button>Done</button>");
+    lab.post(
+        "/admin/account/1/rename",
+        &[("name", "my plan"), ("from", "added")],
+    )
+    .await
+    .goes_to("/admin/added/1?wrong=form");
+    lab.get("/admin/added/1?wrong=form")
+        .await
+        .has("A name is one word of up to 12 letters, digits, dots or dashes.")
+        .has("aria-invalid=\"true\" aria-describedby=\"wrong\"");
+    lab.post(
+        "/admin/account/1/rename",
+        &[("name", "A"), ("from", "added")],
+    )
+    .await
+    .goes_to("/admin");
     lab.post("/admin/add/claude", &token)
         .await
         .goes_to("/admin/added/1?again=1");
     lab.get("/admin/added/1?again=1")
         .await
-        .has("That was Claude <b>A</b> again. It has the new sign-in now.");
+        .has("That was Claude&nbsp;<b>A</b> again. It has the new sign-in now.");
     lab.post("/admin/add/claude", &[("token", "hello")])
         .await
         .has("That holds no sign-in.");
     lab.post("/admin/add/claude", &[("token", "sk-ant-oat01-bad")])
         .await
         .has("Anthropic refused it: 401 invalid x-api-key")
-        .has("sk-ant-oat01-bad</textarea>");
+        .has("sk-ant-oat01-bad</textarea><p class=\"error\"")
+        .has("<details class=\"named\">");
+    let misnamed = [("token", "sk-ant-oat01-BBB"), ("name", "my plan")];
+    lab.post("/admin/add/claude", &misnamed)
+        .await
+        .has("<details class=\"named\" open>")
+        .has("aria-label=\"Name\" aria-invalid=\"true\"");
 
     let asked = lab.get("/admin/add/chatgpt").await;
     assert_eq!(asked.status, 303);
     let waiting = asked.to;
-    lab.get(&waiting).await.has("ABCD-EFGH");
+    lab.get(&waiting).await.has("data-copy=\"ABCD-EFGH\"");
     lab.vendor.is_approved.store(true, Ordering::SeqCst);
     // Nobody looks at the page that waits.
-    lab.eventually("/admin", "ChatGPT <b>B</b>").await;
+    lab.eventually("/admin", "ChatGPT&nbsp;<b>B</b>").await;
     lab.eventually_goes_to(&waiting, "/admin/added/2").await;
 
     lab.post("/admin/add/anthropic", &[("key", "sk-paid"), ("name", "")])
@@ -506,8 +533,8 @@ async fn accounts_are_added_renamed_paused_and_removed() {
     lab.get("/admin")
         .await
         .has(
-            "Claude <b>A</b>, ChatGPT <b>B</b>, Anthropic key <b>P</b> and 127.0.0.1 <b>C</b> can \
-              answer.",
+            "Claude&nbsp;<b>A</b>, ChatGPT&nbsp;<b>B</b>, Anthropic key&nbsp;<b>P</b> and \
+             127.0.0.1&nbsp;<b>C</b> can answer.",
         )
         .has("steps in with glm-9")
         .has("Paid, only when no plan can answer")
@@ -515,20 +542,27 @@ async fn accounts_are_added_renamed_paused_and_removed() {
 
     lab.post("/admin/account/1/rename", &[("name", "work")])
         .await
-        .goes_to("/admin");
+        .goes_to("/admin#a1");
     lab.post("/admin/account/2/rename", &[("name", "Work")])
         .await
-        .goes_to("/admin?open=2&do=rename&wrong=taken");
+        .goes_to("/admin?open=2&do=rename&wrong=taken#name2");
     lab.get("/admin?open=2&do=rename&wrong=taken")
         .await
         .has("Another account already has that name.");
     lab.post("/admin/account/2/pause", &[])
         .await
-        .goes_to("/admin");
+        .goes_to("/admin#a2");
     lab.get("/admin").await.has("Paused").has("Resume");
     lab.post("/admin/account/2/resume", &[])
         .await
-        .goes_to("/admin");
+        .goes_to("/admin#a2");
+    lab.get("/admin?open=4")
+        .await
+        .has("href=\"/admin?open=4&amp;do=remove#a4\"")
+        .has("New key");
+    lab.get("/admin/signin/3")
+        .await
+        .has("data-busy=\"Asking Anthropic…\">Use this key</button>");
     lab.get("/admin?open=1&do=remove")
         .await
         .has("This does not end the sign-in at Anthropic. Do that in your Claude account.");
@@ -538,7 +572,7 @@ async fn accounts_are_added_renamed_paused_and_removed() {
     lab.get("/admin?removed=Claude+work")
         .await
         .has("Claude work is removed.");
-    lab.eventually("/admin/history", "Claude <b>work</b> was removed.")
+    lab.eventually("/admin/history", "Claude&nbsp;<b>work</b> was removed.")
         .await;
     lab.get("/admin/history?q=paused")
         .await
@@ -684,7 +718,7 @@ async fn the_pasted_line_sets_both_agents_up_and_shutting_out_ends_it() {
     assert_eq!(lab.asks_with(key).await, 401);
     lab.get("/admin/history?view=answers")
         .await
-        .has("ChatGPT <b>B</b>");
+        .has("ChatGPT&nbsp;<b>B</b>");
     lab.eventually("/admin/history", "was shut out.").await;
 }
 
@@ -703,6 +737,10 @@ async fn other_programs_get_a_key_and_a_phone_a_code() {
         .unwrap();
     let key = format!("og_{}", key.split('<').next().unwrap());
     assert_eq!(lab.door.book().whose_key(&key).unwrap().role, Role::Program);
+    lab.get("/admin/computers")
+        .await
+        .has("This browser")
+        .has("You are using it now. To come back you need a new link from the server.");
     let shown = lab.post("/admin/computers/phone", &[]).await;
     lab.get(&shown.to).await.has("<svg class=\"qr\"");
 }
@@ -752,4 +790,29 @@ async fn the_commands_ask_the_running_server() {
     let gone = lab.folder.join("nowhere");
     let error = terminal::ask(&gone, &[]).unwrap_err().to_string();
     assert!(error.contains("opengateway serve"), "{error}");
+}
+
+#[tokio::test]
+async fn a_search_that_finds_more_than_it_shows_says_so() {
+    let mut lab = Lab::new("search").await;
+    lab.sign_in().await;
+    for _ in 0..101 {
+        let failure = crate::book::Failure {
+            computer: "laptop".to_owned(),
+            program: "Claude Code".to_owned(),
+            model: format!("model-{}", crate::now()),
+            account: "Claude A".to_owned(),
+            status: 400,
+            words: "no".to_owned(),
+            conversation: None,
+        };
+        lab.door
+            .book()
+            .happened(crate::book::Event::BrokeOff(failure));
+    }
+    lab.eventually(
+        "/admin/history?q=laptop",
+        "The newest 100 matches for \u{201c}laptop\u{201d}.",
+    )
+    .await;
 }

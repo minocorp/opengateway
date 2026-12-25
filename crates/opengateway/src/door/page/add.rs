@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 
 use super::html::{Html, fixed, html};
-use super::{Owner, Renews, back, command, heading, missing, now_link, page as document};
+use super::{Owner, Renews, back, command, heading, home_link, missing, page as document};
 use crate::book::{Account, Event, Other, SignIn, View, product};
 use crate::decide::{AccountId, Kind};
 use crate::door::session::new_id;
@@ -17,7 +17,10 @@ use crate::door::{Broken, Door};
 use crate::vendor::others::{OFFERED, READS, UNKNOWN_READS};
 use crate::vendor::sign_in::{DEVICE_PAGE, DeviceCode, Problem, pasted};
 use crate::words::Text;
+use crate::words::home::has_a_key;
 
+const ANOTHER_PLAN: &str = "<p class=\"hint\">If that browser is signed in with another plan, use \
+                            a private window.</p>";
 const LONGEST_NAME: usize = 12;
 const PLAN_NAMES: std::ops::RangeInclusive<char> = 'A'..='O';
 const PAID_NAMES: std::ops::RangeInclusive<char> = 'P'..='Z';
@@ -83,6 +86,15 @@ impl Way {
         }
     }
 
+    // Whoever is asked about it.
+    fn whom(self) -> &'static str {
+        match self {
+            Self::Claude | Self::Anthropic => "Anthropic",
+            Self::ChatGpt | Self::OpenAi => "OpenAI",
+            Self::Other => "the vendor",
+        }
+    }
+
     fn kind(self) -> Kind {
         match self {
             Self::Claude => Kind::ClaudePlan,
@@ -115,9 +127,8 @@ pub(super) fn choice_list() -> Html {
 
 pub(super) async fn choices(_: Owner) -> Response {
     let body = html(
-        "{}{}<p class=\"summary\">Choose one. The next page shows how to sign in or paste a \
-         key.</p>{}",
-        &[&now_link(), &heading("Add a plan or key"), &choice_list()],
+        "{}{}{}",
+        &[&home_link(), &heading("Add a plan or key"), &choice_list()],
     );
     document(StatusCode::OK, "Add a plan or key", Renews::Never, &body)
 }
@@ -146,7 +157,7 @@ pub(super) fn name_problem(wrong: &str) -> &'static str {
     if wrong == "taken" {
         "Another account already has that name."
     } else {
-        "A name has up to 12 letters or digits."
+        "A name is one word of up to 12 letters, digits, dots or dashes."
     }
 }
 
@@ -201,23 +212,52 @@ impl Typed {
     }
 }
 
-fn named(door: &Door, way: Way, typed: &Typed, wrong: bool) -> anyhow::Result<Html> {
+// What was wrong with a form, by the field beside which it is said.
+enum Wrong {
+    Name(&'static str),
+    SignIn(String),
+}
+
+pub(super) fn marks_a_wrong_field() -> Html {
+    fixed(" aria-invalid=\"true\" aria-describedby=\"wrong\"")
+}
+
+fn named(
+    door: &Door,
+    way: Way,
+    typed: &Typed,
+    wrong: Option<&'static str>,
+) -> anyhow::Result<Html> {
     let next = next_name(door, Way::PAID.contains(&way))?;
     let (name, offered) = match typed.name() {
         "" => (next.as_str(), next.as_str()),
         chosen => (chosen, ""),
     };
-    let open = wrong.then(|| fixed(" open"));
+    let called = if wrong.is_some() { next.as_str() } else { name };
+    let open = wrong.map(|_| fixed(" open"));
+    let mark = wrong.map(|_| marks_a_wrong_field());
     Ok(html(
-        "<details class=\"named\"{}><summary>It will be called <span>{} <b>{}</b></span>\
-         <u>Change</u></summary><input name=\"name\" value=\"{}\" maxlength=\"12\" \
-         aria-label=\"Name\"><input type=\"hidden\" name=\"offered\" value=\"{}\"></details>",
-        &[&open, &product(way.kind()), &name, &name, &offered],
+        "<details class=\"named\"{}><summary>It will be called <span><span id=\"called\">{}\
+         </span> <b>{}</b></span><u>Change</u></summary>\
+         <input name=\"name\" value=\"{}\" maxlength=\"12\" aria-label=\"Name\"{}>{}\
+         <input type=\"hidden\" name=\"offered\" value=\"{}\"></details>",
+        &[
+            &open,
+            &product(way.kind()),
+            &called,
+            &name,
+            &mark,
+            &wrong.map(alert),
+            &offered,
+        ],
     ))
 }
 
-fn alert(words: &str) -> Html {
-    html("<p class=\"error\" role=\"alert\">{}</p>", &[&words])
+pub(super) fn alert(words: &str) -> Html {
+    html(
+        "<p class=\"error\" id=\"wrong\" role=\"alert\">{}</p>",
+        &[&words],
+    )
 }
 
 fn other_fields(typed: &Typed) -> Html {
@@ -282,9 +322,16 @@ fn title(way: Way, again: Option<&Account>) -> String {
     }
 }
 
+fn which(again: Option<&Account>) -> Html {
+    match again {
+        Some(account) => html("that is {}", &[&Text::default().account(&account.label())]),
+        None => fixed("you want to add"),
+    }
+}
+
 fn way_back(again: Option<&Account>) -> Html {
     if again.is_some() {
-        now_link()
+        home_link()
     } else {
         back("/admin/add", "Add a plan or key")
     }
@@ -296,66 +343,75 @@ fn render(
     way: Way,
     again: Option<&Account>,
     typed: &Typed,
-    wrong: Option<&str>,
+    wrong: Option<&Wrong>,
 ) -> Result<Response, Broken> {
     let title = title(way, again);
     let action = again.map_or_else(
         || format!("/admin/add/{}", way.path()),
         |account| format!("/admin/signin/{}", account.id),
     );
-    let alert = wrong.map(alert);
+    let (wrong_name, alert) = match wrong {
+        Some(Wrong::Name(said)) => (Some(*said), None),
+        Some(Wrong::SignIn(said)) => (None, Some(alert(said))),
+        None => (None, None),
+    };
+    let mark = alert.as_ref().map(|_| marks_a_wrong_field());
     let name = again
         .is_none()
-        .then(|| named(door, way, typed, wrong.is_some()))
+        .then(|| named(door, way, typed, wrong_name))
         .transpose()?;
-    let submit = if again.is_some() { "Sign in" } else { "Add" };
+    let submit = match (again.is_some(), has_a_key(way.kind())) {
+        (false, _) => "Add",
+        (true, false) => "Sign in",
+        (true, true) => "Use this key",
+    };
+    let button = html(
+        "<p><button data-busy=\"Asking {}…\">{}</button></p>",
+        &[&way.whom(), &submit],
+    );
     let form = match way {
-        Way::Claude => {
-            let which = match again {
-                Some(account) => html("that is {}", &[&Text::default().account(&account.label())]),
-                None => fixed("you want to add"),
-            };
-            html(
-                "<form method=\"post\" action=\"{}\"><ol class=\"steps\">\
+        Way::Claude => html(
+            "<form method=\"post\" action=\"{}\"><ol class=\"steps\">\
                  <li><p>On a computer with Claude Code, run</p>{}</li>\
-                 <li><p>Sign in with the plan {}, and approve.</p></li>\
+                 <li><p>Sign in with the plan {}, and approve.</p>{}</li>\
                  <li><p><label for=\"token\">Paste what it printed.</label></p>\
                  <textarea id=\"token\" name=\"token\" autocomplete=\"off\" spellcheck=\"false\" \
-                 required>{}</textarea>{}{}<p><button>{}</button></p></li></ol></form>\
-                 <p class=\"hint\">Is another Claude plan signed in in that browser? Open the page \
-                 in a private window.</p><p class=\"hint\">Anthropic prohibits services that route \
+                 required{}>{}</textarea>{}{}{}</li></ol></form>\
+                 <p class=\"hint\">Anthropic prohibits services that route \
                  requests through a plan and makes no exception for a server of your own. It can \
                  close the account.</p>",
-                &[
-                    &action,
-                    &command("claude setup-token"),
-                    &which,
-                    &typed.get("token"),
-                    &alert,
-                    &name,
-                    &submit,
-                ],
-            )
-        }
+            &[
+                &action,
+                &command("claude setup-token"),
+                &which(again),
+                &fixed(ANOTHER_PLAN),
+                &mark,
+                &typed.get("token"),
+                &alert,
+                &name,
+                &button,
+            ],
+        ),
         // It has no form: see `chatgpt`.
         Way::ChatGpt => html(
             "{}<p class=\"action\"><a class=\"btn\" href=\"{}\">Try again</a></p>",
             &[&alert, &action],
         ),
-        Way::Anthropic | Way::OpenAi => {
-            let vendor = if way == Way::Anthropic {
-                "Anthropic"
-            } else {
-                "OpenAI"
-            };
-            html(
-                "<form method=\"post\" action=\"{}\" class=\"fields\"><div class=\"field\">\
+        Way::Anthropic | Way::OpenAi => html(
+            "<form method=\"post\" action=\"{}\" class=\"fields\"><div class=\"field\">\
                  <label for=\"key\">Paste your {} API key</label>\
                  <input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"off\" \
-                 value=\"{}\" required>{}</div>{}<p><button>{}</button></p></form>",
-                &[&action, &vendor, &typed.get("key"), &alert, &name, &submit],
-            )
-        }
+                 value=\"{}\" required{}>{}</div>{}{}</form>",
+            &[
+                &action,
+                &way.whom(),
+                &typed.get("key"),
+                &mark,
+                &alert,
+                &name,
+                &button,
+            ],
+        ),
         Way::Other => {
             let fields = again.is_none().then(|| other_fields(typed));
             let after = again.is_none().then(|| {
@@ -367,16 +423,16 @@ fn render(
             html(
                 "<form method=\"post\" action=\"{}\" class=\"fields\">{}<div class=\"field\">\
                  <label for=\"key\">Its key</label><input id=\"key\" name=\"key\" type=\"password\" \
-                 autocomplete=\"off\" value=\"{}\" required>{}</div>{}{}<p><button>{}</button></p>\
-                 </form>",
+                 autocomplete=\"off\" value=\"{}\" required{}>{}</div>{}{}{}</form>",
                 &[
                     &action,
                     &fields,
                     &typed.get("key"),
+                    &mark,
                     &alert,
                     &after,
                     &name,
-                    &submit,
+                    &button,
                 ],
             )
         }
@@ -589,27 +645,27 @@ pub(super) async fn add(
         return Ok(missing());
     };
     let typed = Typed(fields);
-    let again = |wrong: &str| render(&door, way, None, &typed, Some(wrong));
+    let again = |wrong: Wrong| render(&door, way, None, &typed, Some(&wrong));
     let Some(sign_in) = given(way, &typed) else {
-        return again(nothing_pasted(way));
+        return again(Wrong::SignIn(nothing_pasted(way).to_owned()));
     };
     let name = typed.name();
     if !name.is_empty()
         && let Err(wrong) = check_name(&door.book().view(), name, None)
     {
-        return again(name_problem(wrong));
+        return again(Wrong::Name(name_problem(wrong)));
     }
     let mut account = match way {
         Way::Other => match described(&door, &typed, &sign_in).await {
             Ok((kind, other)) => account_to_try(kind, sign_in, Some(other)),
-            Err(wrong) => return again(wrong),
+            Err(wrong) => return again(Wrong::SignIn(wrong.to_owned())),
         },
         Way::Claude | Way::ChatGpt | Way::Anthropic | Way::OpenAi => {
             account_to_try(way.kind(), sign_in, None)
         }
     };
     if let Err(wrong) = tried(&door, &mut account).await {
-        return again(&wrong);
+        return again(Wrong::SignIn(wrong));
     }
     Ok(Redirect::to(&keep(&door, account, name)?).into_response())
 }
@@ -625,17 +681,20 @@ pub(super) async fn sign_in(
     };
     let way = Way::of(account.kind);
     let typed = Typed(fields);
-    let again = |wrong: &str| render(&door, way, Some(&account), &typed, Some(wrong));
+    let again = |wrong: String| {
+        let wrong = Wrong::SignIn(wrong);
+        render(&door, way, Some(&account), &typed, Some(&wrong))
+    };
     let Some(sign_in) = given(way, &typed) else {
-        return again(nothing_pasted(way));
+        return again(nothing_pasted(way).to_owned());
     };
     let mut tried_as = account_to_try(account.kind, sign_in, account.other.clone());
     if let Err(wrong) = tried(&door, &mut tried_as).await {
-        return again(&wrong);
+        return again(wrong);
     }
     match replace(&door, &account, tried_as.sign_in)? {
         Ok(to) => Ok(Redirect::to(&to).into_response()),
-        Err(wrong) => again(&wrong),
+        Err(wrong) => again(wrong),
     }
 }
 
@@ -665,14 +724,21 @@ pub(super) async fn added(
         )
     };
     let wrong = (!added.wrong.is_empty()).then(|| alert(name_problem(&added.wrong)));
+    let mark = wrong.as_ref().map(|_| marks_a_wrong_field());
     let body = html(
         "{}<header class=\"on\"><h1>{}</h1></header>\
          <form method=\"post\" action=\"/admin/account/{}/rename\" class=\"fields\">\
          <input type=\"hidden\" name=\"from\" value=\"added\"><label for=\"name\">Name</label>\
          <div class=\"row\"><input id=\"name\" name=\"name\" value=\"{}\" maxlength=\"12\" \
-         required><button class=\"quiet\">Rename</button></div>{}</form>\
-         <p class=\"action\"><a class=\"btn\" href=\"/admin\">Done</a></p>",
-        &[&now_link(), &said, &account.id, &account.name, &wrong],
+         required{}><button>Done</button></div>{}</form>",
+        &[
+            &home_link(),
+            &said,
+            &account.id,
+            &account.name,
+            &mark,
+            &wrong,
+        ],
     );
     document(StatusCode::OK, "Added", Renews::Never, &body)
 }
@@ -784,7 +850,8 @@ async fn chatgpt(
                     Problem::Refused | Problem::Expired => "OpenAI refused to give a code.",
                     Problem::Unreachable => "OpenAI cannot be reached. Try again.",
                 };
-                return render(door, Way::ChatGpt, again, &Typed::default(), Some(wrong));
+                let wrong = Wrong::SignIn(wrong.to_owned());
+                return render(door, Way::ChatGpt, again, &Typed::default(), Some(&wrong));
             }
         };
         let id = new_id()?;
@@ -821,26 +888,30 @@ async fn chatgpt(
     let trouble = match progress {
         Progress::Done(to) => return Ok(Redirect::to(&to).into_response()),
         Progress::Failed(wrong) => {
+            let wrong = Wrong::SignIn(wrong);
             return render(door, Way::ChatGpt, again, &Typed::default(), Some(&wrong));
         }
         Progress::Waiting(trouble) => trouble.map(alert),
     };
     let title = title(Way::ChatGpt, again);
     let body = html(
-        "{}{}{}<ol class=\"steps\"><li><p>Open OpenAI’s page.</p><a class=\"btn quiet\" \
-         href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open</a></li>\
-         <li><p>Enter this code:</p><p class=\"big\">{}</p>\
+        "{}{}{}<ol class=\"steps\"><li><p>Open OpenAI’s page and sign in with the plan {}.</p>\
+         <a class=\"btn quiet\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open</a>{}\
+         </li><li><p>Enter this code:</p><div class=\"cmd code\"><code>{}</code>\
+         <button type=\"button\" class=\"quiet copy\" data-copy=\"{}\">Copy</button></div>\
          <p class=\"hint\" role=\"status\">This page goes on by itself.</p>\
          <noscript><p class=\"hint\">Without scripts, reload it once you have approved.</p>\
-         </noscript></li></ol><p class=\"hint\">Is another ChatGPT plan signed in in that \
-         browser? Open the page in a private window.</p><p class=\"hint\">OpenAI prohibits getting \
+         </noscript></li></ol><p class=\"hint\">OpenAI prohibits getting \
          around its limits, and going on with another plan may count as that. It can close the \
          account.</p>",
         &[
             &way_back(again),
             &heading(&title),
             &trouble,
+            &which(again),
             &DEVICE_PAGE,
+            &fixed(ANOTHER_PLAN),
+            &user_code,
             &user_code,
         ],
     );

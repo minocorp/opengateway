@@ -82,11 +82,33 @@ pub(super) enum State {
         until: Option<i64>,
         window: Option<u32>,
     },
-    // An outage or a silence, which ends within a minute by itself.
+    // An outage or a silence. When it is tried again is no promise that it answers then.
     Silent {
         since: i64,
-        until: i64,
     },
+}
+
+// Whether its sign-in is a key that the owner pastes.
+pub(crate) fn has_a_key(kind: Kind) -> bool {
+    match kind {
+        Kind::ClaudePlan | Kind::ChatGptPlan => false,
+        Kind::OtherPlan | Kind::AnthropicKey | Kind::OpenAiKey | Kind::OtherKey => true,
+    }
+}
+
+// What is left for the owner to do while everything else goes on.
+struct Task {
+    tone: Tone,
+    sentence: Text,
+    line: Option<Text>,
+    button: Action,
+}
+
+// A vendor that refused every plan of its own within minutes, and who stands in for it.
+struct Refusing {
+    kind: Kind,
+    other: &'static str,
+    line: String,
 }
 
 fn first_of(seen: &Seen, why: Why) -> Option<&Out> {
@@ -120,7 +142,14 @@ fn state(facts: &Facts, seen: &Seen) -> State {
         return State::Paused;
     }
     let label = seen.account.label();
-    let since = |out: &Out| went_out(facts, &label, out.why).map_or(out.since, |h| h.at);
+    // Each further failure writes the time anew, and only the first of them is kept as an event.
+    let since = |out: &Out| {
+        if out.times == 0 {
+            out.since
+        } else {
+            went_out(facts, &label, out.why).map_or(out.since, |h| h.at)
+        }
+    };
     if let Some(out) = first_of(seen, Why::SignIn) {
         return State::SignedOut { since: since(out) };
     }
@@ -145,10 +174,7 @@ fn state(facts: &Facts, seen: &Seen) -> State {
     seen.outs
         .iter()
         .find(|out| out.model.is_none() && matches!(out.why, Why::Outage | Why::Silent))
-        .map_or(State::Free, |out| State::Silent {
-            since: out.since,
-            until: out.until,
-        })
+        .map_or(State::Free, |out| State::Silent { since: since(out) })
 }
 
 // Whether a question of this agent would find this account able to answer.
@@ -217,19 +243,19 @@ impl<'a> Home<'a> {
             .map(|(seen, _)| *seen)
     }
 
-    // The soonest time an account that may serve this program is back.
+    // The soonest time at which a limit of an account that may serve this program ends.
     pub(super) fn back(&self, test: impl Fn(&Seen) -> bool) -> Option<(i64, &'a Seen)> {
         self.accounts
             .iter()
             .filter(|(seen, _)| test(seen))
             .filter_map(|(seen, state)| match *state {
                 State::UsedUp { until, .. } => Some((until?, *seen)),
-                State::Silent { until, .. } => Some((until, *seen)),
                 State::Free
                 | State::Paused
                 | State::SignedOut { .. }
                 | State::Refused { .. }
-                | State::NoMoney => None,
+                | State::NoMoney
+                | State::Silent { .. } => None,
             })
             .min_by_key(|(until, seen)| (*until, seen.account.id))
     }
@@ -270,17 +296,43 @@ impl<'a> Home<'a> {
         Some(text.say("."))
     }
 
-    fn sign_in_button(&self) -> Option<Action> {
+    fn signed_out(&self) -> impl Iterator<Item = (&'a Seen, i64)> {
+        self.accounts
+            .iter()
+            .filter_map(|(seen, state)| match *state {
+                State::SignedOut { since } => Some((*seen, since)),
+                State::Free
+                | State::Paused
+                | State::Refused { .. }
+                | State::NoMoney
+                | State::UsedUp { .. }
+                | State::Silent { .. } => None,
+            })
+    }
+
+    // What the owner can do so that one of these programs need not wait for a limit to end.
+    fn sooner(&self, programs: &[&str]) -> Option<(Text, Action)> {
+        let serves = |seen: &Seen| {
+            programs
+                .iter()
+                .any(|program| may_serve(seen.account.kind, *program == CLAUDE_CODE))
+        };
+        if let Some((seen, _)) = self.signed_out().find(|(seen, _)| serves(seen)) {
+            return Some((Self::to_do("Sooner: ", seen), Self::button(seen)));
+        }
         let (seen, _) = self
             .accounts
             .iter()
-            .find(|(_, state)| matches!(state, State::SignedOut { .. }))?;
-        Some(Self::button(seen))
+            .find(|(seen, state)| *state == State::NoMoney && serves(seen))?;
+        let line = Text::from("Sooner: add money to ")
+            .account(&seen.account.label())
+            .say(".");
+        Some((line, Action::Add))
     }
 
     fn button(seen: &Seen) -> Action {
         let label = seen.account.label();
-        let words = if seen.account.kind.is_paid() {
+        let words = if has_a_key(seen.account.kind) {
             format!("Paste a new key for {label}")
         } else {
             format!("Sign in to {label} again")
@@ -288,85 +340,120 @@ impl<'a> Home<'a> {
         Action::SignIn(seen.account.id, words)
     }
 
-    fn one_thing_to_do(seen: &Seen, by: Option<&str>) -> Text {
-        let start = by.map_or_else(
-            || "One thing to do: ".to_owned(),
-            |date| format!("By {date}: "),
-        );
+    fn to_do(start: &str, seen: &Seen) -> Text {
         let label = seen.account.label();
-        if seen.account.kind.is_paid() {
+        if has_a_key(seen.account.kind) {
             Text::from(format!("{start}paste a new key for "))
                 .account(&label)
                 .say(".")
         } else {
-            Text::from(format!("{start}sign in to "))
+            Text::from(format!("{start}sign\u{a0}in to "))
                 .account(&label)
                 .say(" again.")
         }
     }
 
     fn after_a_stop(&self) -> Option<Headline> {
-        let stopped: Vec<&Working> = self
+        let mut stopped: Vec<&Working> = self
             .facts
             .view
             .working
             .iter()
             .filter(|w| !w.is_working())
             .collect();
-        let since = stopped.iter().map(|w| w.at).min()?;
-        let freed: Vec<(&Working, &Seen)> = stopped
-            .iter()
-            .filter_map(|w| {
-                let seen = self
-                    .facts
-                    .view
-                    .accounts
-                    .iter()
-                    .filter(|seen| can_serve(seen, &w.program, &w.model))
-                    .min_by_key(|seen| (seen.account.kind.is_paid(), seen.account.id))?;
-                Some((*w, seen))
-            })
-            .collect();
-        if let Some((_, seen)) = freed.first() {
-            let agents = plural(freed.len(), "agent");
-            let (wait, there) = if freed.len() == 1 {
-                ("waits", "it")
-            } else {
-                ("wait", "each")
-            };
-            let title = Text::default()
-                .account(&seen.account.label())
-                .say(" is back.");
-            return Some(
-                Headline::new(Tone::Act, title)
-                    .line(format!(
-                        "{agents} stopped at {} and {wait} for you.",
-                        self.clock().when(since)
-                    ))
-                    .line(format!("Type \u{201c}continue\u{201d} in {there}.")),
-            );
-        }
-        let mut programs: Vec<&str> = stopped.iter().map(|w| w.program.as_str()).collect();
-        programs.sort_by_key(|program| (*program != CLAUDE_CODE, *program));
+        stopped.sort_by_key(|w| (w.program != CLAUDE_CODE, &w.program));
+        let (freed, left): (Vec<_>, Vec<_>) = stopped
+            .into_iter()
+            .map(|w| (w, self.who_can_serve(w)))
+            .partition(|(_, seen)| seen.is_some());
+        let mut programs: Vec<&str> = left.iter().map(|(w, _)| w.program.as_str()).collect();
         programs.dedup();
-        let title = match programs.as_slice() {
+        if freed.is_empty() {
+            return (!programs.is_empty()).then(|| self.still_stopped(&programs));
+        }
+        let mut names: Vec<&str> = freed.iter().map(|(w, _)| w.program.as_str()).collect();
+        names.dedup();
+        let mut labels: Vec<String> = Vec::new();
+        for (_, seen) in &freed {
+            if let Some(label) = seen.map(|seen| seen.account.label())
+                && !labels.contains(&label)
+            {
+                labels.push(label);
+            }
+        }
+        let since = freed.iter().map(|(w, _)| w.at).min()?;
+        let agents = plural(freed.len(), &format!("{} agent", names.join(" and ")));
+        let (wait, there) = if freed.len() == 1 {
+            ("waits", "it")
+        } else {
+            ("wait", "each")
+        };
+        let title = Text::default().accounts(&labels).say(" can answer.");
+        Some(
+            Headline::new(Tone::Act, title)
+                .line(format!(
+                    "{agents} stopped at {} and {wait} for you. Type \u{201c}continue\u{201d} in \
+                     {there}.",
+                    self.clock().when(since)
+                ))
+                .lines(self.can_go_on(&programs)),
+        )
+    }
+
+    fn who_can_serve(&self, stopped: &Working) -> Option<&'a Seen> {
+        self.facts
+            .view
+            .accounts
+            .iter()
+            .filter(|seen| can_serve(seen, &stopped.program, &stopped.model))
+            .min_by_key(|seen| (seen.account.kind.is_paid(), seen.account.id))
+    }
+
+    fn still_stopped(&self, programs: &[&str]) -> Headline {
+        let title = match programs {
             [only] if self.open().next().is_some() => format!("{only} has stopped."),
             _ => "Your agents have stopped.".to_owned(),
         };
         let headline = Headline::new(Tone::Act, title);
-        Some(match self.can_go_on(&programs) {
-            Some(line) => headline
-                .line(line)
-                .line("Then type \u{201c}continue\u{201d} in each agent.")
+        let then = "Then type \u{201c}continue\u{201d} in each agent.";
+        let go_on = self.can_go_on(programs);
+        if let Some(refusing) = self.refusing_vendor() {
+            return headline
+                .line(refusing.line)
+                .lines(go_on)
+                .line(then)
+                .action(Action::Update);
+        }
+        let sooner = self.sooner(programs);
+        match (go_on, sooner) {
+            (Some(go_on), Some((line, action))) => {
+                headline.line(go_on).line(line).line(then).action(action)
+            }
+            (Some(go_on), None) => headline.line(go_on).line(then).action(Action::Add),
+            (None, Some((_, action))) => headline.line(self.why_nothing_answers()).action(action),
+            (None, None) => headline
+                .line(self.why_nothing_answers())
                 .action(Action::Add),
-            None => headline
-                .line("No account can answer.")
-                .action(self.sign_in_button().unwrap_or(Action::Add)),
-        })
+        }
+    }
+
+    // Said when no limit names the time at which it ends.
+    fn why_nothing_answers(&self) -> Text {
+        let signed_out: Vec<String> = self
+            .signed_out()
+            .map(|(seen, _)| seen.account.label())
+            .collect();
+        if signed_out.is_empty() {
+            return "No account can answer.".into();
+        }
+        let were = if signed_out.len() == 1 { "was" } else { "were" };
+        Text::default()
+            .accounts(&signed_out)
+            .say(format!(" {were} refused."))
     }
 
     // Every plan of one vendor refused within minutes is hardly the owner's sign-ins.
-    fn refused_by_a_vendor(&self) -> Option<Headline> {
+    fn refusing_vendor(&self) -> Option<Refusing> {
         [
             (Kind::ClaudePlan, "Claude", "Anthropic", "ChatGPT"),
             (Kind::ChatGptPlan, "ChatGPT", "OpenAI", "Claude"),
@@ -392,63 +479,87 @@ impl<'a> Home<'a> {
             if plans < 2 || refused.len() < plans || last - first > AT_ABOUT_THE_SAME_TIME {
                 return None;
             }
-            let has_other = self
-                .open()
-                .any(|seen| !seen.account.kind.is_paid() && seen.account.kind != kind);
-            let title = if has_other {
-                format!("Running on {other}.")
-            } else if self.open().next().is_some() {
-                "Running on your paid keys.".to_owned()
-            } else {
-                "Nothing can answer.".to_owned()
-            };
-            Some(
-                Headline::new(Tone::Out, title)
-                    .line(format!(
-                        "{company} refuses all your plans since {}. That is probably not your \
-                         sign-ins: this version of OpenGateway may be too old for {product}.",
-                        self.clock().when(first)
-                    ))
-                    .action(Action::Update),
-            )
+            let line = format!(
+                "{company} refuses all your plans since {}. That is probably not your sign-ins: \
+                 this version of OpenGateway may be too old for {product}.",
+                self.clock().when(first)
+            );
+            Some(Refusing { kind, other, line })
         })
+    }
+
+    fn refused_by_a_vendor(&self) -> Option<Headline> {
+        let Refusing { kind, other, line } = self.refusing_vendor()?;
+        let has_other = self
+            .open()
+            .any(|seen| !seen.account.kind.is_paid() && seen.account.kind != kind);
+        let title = if has_other {
+            format!("Running on {other}.")
+        } else if self.open().next().is_some() {
+            "Running on your paid keys.".to_owned()
+        } else {
+            "Nothing can answer.".to_owned()
+        };
+        Some(
+            Headline::new(Tone::Out, title)
+                .line(line)
+                .action(Action::Update),
+        )
     }
 
     fn nothing_open(&self) -> Option<Headline> {
         if self.open().next().is_some() {
             return None;
         }
-        let back = self.back(|_| true);
-        if let Some((until, seen)) = back
-            && self.is_waited_for()
-        {
-            let line = Text::default().account(&seen.account.label()).say(format!(
-                " is back at {}. They go on by themselves.",
-                self.clock().when(until)
-            ));
-            return Some(Headline::new(Tone::Out, "Your agents are waiting.").line(line));
+        if self.is_waited_for() {
+            return Some(Headline::new(Tone::Out, "Your agents are waiting.").lines(self.wait()));
         }
-        let sign_in = self.sign_in_button();
-        if let Some(line) = self.can_go_on(&[CLAUDE_CODE, CODEX])
-            && let Some((until, _)) = back
+        let programs = [CLAUDE_CODE, CODEX];
+        if let Some(line) = self.can_go_on(&programs)
+            && let Some((until, _)) = self.back(|_| true)
         {
             let title = format!("Nothing can answer until {}.", self.clock().when(until));
+            let headline = Headline::new(Tone::Act, title).line(line);
+            return Some(match self.sooner(&programs) {
+                Some((line, action)) => headline.line(line).action(action),
+                None => headline.action(Action::Add),
+            });
+        }
+        let headline = Headline::new(Tone::Act, "Nothing can answer.");
+        if self.accounts.iter().all(|(_, s)| *s == State::Paused) {
+            return Some(headline.line("Every account is paused."));
+        }
+        let action = self
+            .sooner(&programs)
+            .map_or(Action::Add, |(_, action)| action);
+        Some(headline.line(self.why_nothing_answers()).action(action))
+    }
+
+    fn wait(&self) -> Option<Text> {
+        let silent = self.accounts.iter().filter_map(|(_, state)| match *state {
+            State::Silent { since } => Some(since),
+            State::Free
+            | State::Paused
+            | State::SignedOut { .. }
+            | State::Refused { .. }
+            | State::NoMoney
+            | State::UsedUp { .. } => None,
+        });
+        if let Some(since) = silent.max() {
             return Some(
-                Headline::new(Tone::Act, title)
-                    .line(line)
-                    .action(sign_in.unwrap_or(Action::Add)),
+                format!(
+                    "No account has answered since {}. They go on by themselves as soon as one \
+                     does.",
+                    self.clock().when(since)
+                )
+                .into(),
             );
         }
-        let why = if self.accounts.iter().all(|(_, s)| *s == State::Paused) {
-            "Every account is paused."
-        } else {
-            "No account can answer."
-        };
-        Some(
-            Headline::new(Tone::Act, "Nothing can answer.")
-                .line(why)
-                .action(sign_in.unwrap_or(Action::Add)),
-        )
+        let (until, seen) = self.back(|_| true)?;
+        Some(Text::default().account(&seen.account.label()).say(format!(
+            " is back at {}. They go on by themselves.",
+            self.clock().when(until)
+        )))
     }
 
     fn without_a_computer(&self) -> Option<Headline> {
@@ -523,20 +634,9 @@ impl<'a> Home<'a> {
         (agents > 0).then(|| format!("{} {are} working.", plural(agents, "agent")))
     }
 
-    fn lost_sign_in(&self) -> Option<Headline> {
-        let (seen, since) = self
-            .accounts
-            .iter()
-            .find_map(|(seen, state)| match *state {
-                State::SignedOut { since } => Some((*seen, since)),
-                State::Free
-                | State::Paused
-                | State::Refused { .. }
-                | State::NoMoney
-                | State::UsedUp { .. }
-                | State::Silent { .. } => None,
-            })?;
-        let what = if seen.account.kind.is_paid() {
+    fn lost_sign_in(&self) -> Option<Task> {
+        let (seen, since) = self.signed_out().next()?;
+        let what = if has_a_key(seen.account.kind) {
             "key"
         } else {
             "sign-in"
@@ -557,14 +657,15 @@ impl<'a> Home<'a> {
                 .accounts(&heirs)
                 .say(".");
         }
-        let mut headline = Headline::new(Tone::Act, "Everything is running.")
-            .line(line)
-            .action(Self::button(seen));
-        headline.title.push(Self::one_thing_to_do(seen, None));
-        Some(headline)
+        Some(Task {
+            tone: Tone::Act,
+            sentence: Self::to_do("One thing to do: ", seen),
+            line: Some(line),
+            button: Self::button(seen),
+        })
     }
 
-    fn ending_sign_in(&self) -> Option<Headline> {
+    fn ending_sign_in(&self) -> Option<Task> {
         let now = self.facts.view.now;
         let (ends, seen) = self
             .accounts
@@ -573,14 +674,40 @@ impl<'a> Home<'a> {
             .filter_map(|(seen, _)| Some((seen.account.sign_in.expires_at?, *seen)))
             .filter(|(ends, _)| ends - now <= SOON)
             .min_by_key(|(ends, seen)| (*ends, seen.account.id))?;
-        let mut headline = Headline::new(Tone::Out, "Everything is running.")
-            .lines(self.working().map(Text::from))
-            .lines(self.moved())
-            .action(Self::button(seen));
-        headline
-            .title
-            .push(Self::one_thing_to_do(seen, Some(&self.clock().date(ends))));
-        Some(headline)
+        let by = format!("By {}: ", self.clock().date(ends));
+        Some(Task {
+            tone: Tone::Out,
+            sentence: Self::to_do(&by, seen),
+            line: None,
+            button: Self::button(seen),
+        })
+    }
+
+    // Who answers comes first, so that a sign-in to renew cannot hide that a paid key is spent.
+    fn running(&self) -> Headline {
+        let stands_in = self.on_a_paid_key().or_else(|| self.on_another_vendor());
+        let Some(task) = self.lost_sign_in().or_else(|| self.ending_sign_in()) else {
+            return stands_in.unwrap_or_else(|| self.calm());
+        };
+        let mut headline = stands_in.unwrap_or_else(|| {
+            let working = self.working();
+            let title = if working.is_some() {
+                "Everything is running."
+            } else {
+                "Ready."
+            };
+            let headline = Headline::new(task.tone, title);
+            if task.line.is_some() {
+                headline
+            } else {
+                headline
+                    .line(working.unwrap_or_else(|| self.nobody_works()))
+                    .lines(self.moved())
+            }
+        });
+        headline.tone = task.tone;
+        headline.title.push(task.sentence);
+        headline.lines(task.line).action(task.button)
     }
 
     fn on_a_paid_key(&self) -> Option<Headline> {
@@ -666,14 +793,18 @@ impl<'a> Home<'a> {
                 .line(format!("{working} Nothing needs you."))
                 .lines(self.moved());
         }
+        Headline::new(Tone::On, "Ready.")
+            .line(self.nobody_works())
+            .lines(self.moved())
+    }
+
+    fn nobody_works(&self) -> String {
         let last = self
             .facts
             .recent
             .first()
             .map_or_default(|answer| format!(" Last answer {}.", self.clock().when(answer.at)));
-        Headline::new(Tone::On, "Ready.")
-            .line(format!("No agent is working.{last}"))
-            .lines(self.moved())
+        format!("No agent is working.{last}")
     }
 }
 
@@ -688,11 +819,7 @@ pub(crate) fn headline(facts: &Facts) -> Headline {
         .or_else(|| home.refused_by_a_vendor())
         .or_else(|| home.nothing_open())
         .or_else(|| home.without_a_computer())
-        .or_else(|| home.lost_sign_in())
-        .or_else(|| home.ending_sign_in())
-        .or_else(|| home.on_a_paid_key())
-        .or_else(|| home.on_another_vendor())
-        .unwrap_or_else(|| home.calm())
+        .unwrap_or_else(|| home.running())
 }
 
 // "Today 312 requests were answered, 5 of them after a change of account. None failed."
