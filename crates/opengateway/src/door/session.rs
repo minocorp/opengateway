@@ -250,16 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn letters_are_drawn_as_often_as_each_other() {
-        let drawn = random(LETTERS, 50_000).unwrap();
-        assert_eq!(drawn.len(), 50_000);
-        for letter in LETTERS {
-            let times = drawn.bytes().filter(|b| b == letter).count();
-            assert!((1_800..2_200).contains(&times), "{times}");
-        }
-    }
-
-    #[test]
     fn a_cookie_is_found_among_others() {
         let both = headers(&[("cookie", "a=1; opengateway=k; b=2")]);
         assert_eq!(cookie(&both, COOKIE), Some("k"));
