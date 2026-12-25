@@ -115,6 +115,17 @@ fn a_damaged_or_deleted_history_stops_nothing() {
 }
 
 #[test]
+fn nobody_else_on_the_server_can_read_the_files() {
+    let folder = Folder::new("private");
+    let _book = Book::open(&folder.0).unwrap();
+    for file in fs::read_dir(&folder.0).unwrap() {
+        let file = file.unwrap();
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{:?}", file.file_name());
+    }
+}
+
+#[test]
 fn secrets_never_show_in_debug_output() {
     assert!(!format!("{:?}", sign_in("sk-ant-secret")).contains("sk-ant"));
 }
