@@ -166,7 +166,11 @@ fn is_routine(event: &Event) -> bool {
 
 fn entry(facts: &Facts, happened: &Happened) -> Entry {
     let mut said = None;
-    let mut weight = Weight::Told;
+    let mut weight = if is_routine(&happened.event) {
+        Weight::Routine
+    } else {
+        Weight::Told
+    };
     let owner = |account: &str, did: &str| Text::default().account(account).say(did);
     let text =
         match &happened.event {
@@ -212,9 +216,6 @@ fn entry(facts: &Facts, happened: &Happened) -> Entry {
             Event::KeyMade { computer } => format!("A key was made for {computer}.").into(),
             Event::ShutOut { computer } => format!("{computer} was shut out.").into(),
         };
-    if is_routine(&happened.event) {
-        weight = Weight::Routine;
-    }
     Entry {
         at: happened.at,
         weight,

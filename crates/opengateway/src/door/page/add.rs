@@ -11,16 +11,14 @@ use tokio::time::{Instant, timeout};
 
 use super::html::{Html, fixed, html};
 use super::{Owner, Renews, back, command, heading, missing, now_link, page as document};
-use crate::book::{Account, Event, Other, SignIn, View};
+use crate::book::{Account, Event, Other, SignIn, View, product};
 use crate::decide::{AccountId, Kind};
 use crate::door::session::new_id;
 use crate::door::{Broken, Door};
-use crate::vendor::others::{OFFERED, Offered, READS, UNKNOWN_READS};
+use crate::vendor::others::{OFFERED, READS, UNKNOWN_READS};
 use crate::vendor::sign_in::{DEVICE_PAGE, DeviceCode, Problem, pasted};
 use crate::words::Text;
 
-pub(super) const UP: &str =
-    "curl -fsSL https://raw.githubusercontent.com/minocorp/opengateway/main/up | sh";
 const LONGEST_NAME: usize = 12;
 const PLAN_NAMES: std::ops::RangeInclusive<char> = 'A'..='O';
 const PAID_NAMES: std::ops::RangeInclusive<char> = 'P'..='Z';
@@ -94,17 +92,6 @@ impl Way {
             Self::Anthropic => Kind::AnthropicKey,
             Self::OpenAi => Kind::OpenAiKey,
             Self::Other => Kind::OtherPlan,
-        }
-    }
-
-    // What stands before the name of an account.
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude",
-            Self::ChatGpt => "ChatGPT",
-            Self::Anthropic => "Anthropic key",
-            Self::OpenAi => "OpenAI key",
-            Self::Other => "",
         }
     }
 }
@@ -216,7 +203,7 @@ fn named(door: &Door, way: Way, typed: &Typed, wrong: bool) -> anyhow::Result<Ht
         "<details class=\"named\"{}><summary>It will be called <span>{} <b>{}</b></span>\
          <u>Change</u></summary><input name=\"name\" value=\"{}\" maxlength=\"12\" \
          aria-label=\"Name\"></details>",
-        &[&open, &way.prefix(), &name, &name],
+        &[&open, &product(way.kind()), &name, &name],
     ))
 }
 
@@ -276,6 +263,24 @@ fn other_fields(typed: &Typed) -> Html {
     )
 }
 
+fn title(way: Way, again: Option<&Account>) -> String {
+    match again {
+        Some(account) if matches!(way, Way::Claude | Way::ChatGpt) => {
+            format!("Sign in to {} again", account.label())
+        }
+        Some(account) => format!("A new key for {}", account.label()),
+        None => way.title().to_owned(),
+    }
+}
+
+fn way_back(again: Option<&Account>) -> Html {
+    if again.is_some() {
+        now_link()
+    } else {
+        back("/admin/add", "Add a plan or key")
+    }
+}
+
 // The page on which one way of adding, or of signing in again, is done.
 fn render(
     door: &Door,
@@ -284,23 +289,11 @@ fn render(
     typed: &Typed,
     wrong: Option<&str>,
 ) -> Result<Response, Broken> {
-    let label = again.map(Account::label);
-    let title = match &label {
-        Some(label) if way == Way::Claude || way == Way::ChatGpt => {
-            format!("Sign in to {label} again")
-        }
-        Some(label) => format!("A new key for {label}"),
-        None => way.title().to_owned(),
-    };
+    let title = title(way, again);
     let action = again.map_or_else(
         || format!("/admin/add/{}", way.path()),
         |account| format!("/admin/signin/{}", account.id),
     );
-    let up = if again.is_some() {
-        now_link()
-    } else {
-        back("/admin/add", "Add a plan or key")
-    };
     let alert = wrong.map(alert);
     let name = again
         .is_none()
@@ -309,8 +302,8 @@ fn render(
     let submit = if again.is_some() { "Sign in" } else { "Add" };
     let form = match way {
         Way::Claude => {
-            let which = match &label {
-                Some(label) => html("that is {}", &[&Text::default().account(label)]),
+            let which = match again {
+                Some(account) => html("that is {}", &[&Text::default().account(&account.label())]),
                 None => fixed("you want to add"),
             };
             html(
@@ -379,7 +372,7 @@ fn render(
             )
         }
     };
-    let body = html("{}{}{}", &[&up, &heading(&title), &form]);
+    let body = html("{}{}{}", &[&way_back(again), &heading(&title), &form]);
     Ok(document(StatusCode::OK, &title, Renews::Never, &body))
 }
 
@@ -434,11 +427,6 @@ async fn tried(door: &Door, account: &mut Account) -> Result<(), String> {
             .map(|()| None),
         None => vendors.check(account).await,
     };
-    let vendor = match &account.other {
-        Some(other) => other.vendor.as_str(),
-        None if matches!(account.kind, Kind::ClaudePlan | Kind::AnthropicKey) => "Anthropic",
-        None => "OpenAI",
-    };
     match checked {
         Ok(identity) => {
             account.sign_in.identity = identity;
@@ -450,9 +438,12 @@ async fn tried(door: &Door, account: &mut Account) -> Result<(), String> {
             } else {
                 format!(" It said: {}", unfit.words)
             };
-            Err(format!("{vendor} cannot be reached. Try again.{said}"))
+            Err(format!(
+                "{} cannot be reached. Try again.{said}",
+                account.company()
+            ))
         }
-        Err(unfit) => Err(format!("{vendor} refused it: {}", unfit.words)),
+        Err(unfit) => Err(format!("{} refused it: {}", account.company(), unfit.words)),
     }
 }
 
@@ -505,17 +496,14 @@ fn replace(
     Ok(Ok(format!("/admin?restored={}", account.id)))
 }
 
-fn offered(id: &str) -> Option<&'static Offered> {
-    OFFERED.iter().find(|offered| offered.id == id)
-}
-
 // Another plan as the form describes it, with the kind it is.
 async fn described(
     door: &Door,
     typed: &Typed,
     sign_in: &SignIn,
 ) -> Result<(Kind, Other), &'static str> {
-    if let Some(offered) = offered(typed.get("vendor")) {
+    let vendor = typed.get("vendor");
+    if let Some(offered) = OFFERED.iter().find(|offered| offered.id == vendor) {
         let chosen = typed.get("model");
         let model = offered
             .models
@@ -846,15 +834,7 @@ async fn chatgpt(
         }
         Progress::Waiting(trouble) => trouble.map(alert),
     };
-    let title = again.map_or_else(
-        || Way::ChatGpt.title().to_owned(),
-        |account| format!("Sign in to {} again", account.label()),
-    );
-    let up = if again.is_some() {
-        now_link()
-    } else {
-        back("/admin/add", "Add a plan or key")
-    };
+    let title = title(Way::ChatGpt, again);
     let body = html(
         "{}{}{}<ol class=\"steps\"><li><p>Open OpenAI’s page.</p><a class=\"btn quiet\" \
          href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open</a></li>\
@@ -864,7 +844,7 @@ async fn chatgpt(
          </noscript></li></ol><p class=\"hint\">Is another ChatGPT plan signed in in that \
          browser? Open the page in a private window.</p>",
         &[
-            &up,
+            &way_back(again),
             &heading(&title),
             &trouble,
             &DEVICE_PAGE,

@@ -92,22 +92,17 @@ h2+.choices{margin-top:0;border-top:0}
 .machines details[open]{grid-column:1/-1;padding-bottom:14px}
 .machines details[open] summary{position:absolute;top:13px;right:0}
 .machines details p{margin:0 0 10px}
-.machines .buttons{margin:0}
 .offer+form.fields{margin-top:0}
-.views{margin:0}
 .connect{margin-top:36px}
-.connect .offer{margin-top:0}
 .connect .hint{margin:-4px 0 20px}
-.buttons{display:flex;gap:8px;margin-top:24px;flex-wrap:wrap}
-.panel{margin-top:28px;border-top:1px solid var(--line);padding-top:20px}
-.panel p{margin:0 0 4px}
+.buttons{display:flex;gap:8px;flex-wrap:wrap}
 .qr{width:200px;height:200px;border-radius:8px;display:block;margin:14px 0}
 .done{margin:0 0 28px;padding:12px 14px;border-radius:8px;background:var(--tint);font-weight:550}
 .done+header+section,.done+.back{margin-top:-12px}
 .search{display:flex;gap:8px}
 .search input{flex:1;min-width:0;width:230px}
 .tools{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-top:20px;border-bottom:1px solid var(--line);padding-bottom:12px}
-.views{display:flex;gap:4px}
+.views{display:flex;gap:4px;margin:0}
 .views a{display:inline-flex;align-items:center;min-height:40px;padding:0 12px;border-radius:8px;text-decoration:none;color:var(--dim);font-weight:550;white-space:nowrap}
 .views a:hover{color:var(--ink)}
 .views a[aria-current]{background:var(--tint);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
@@ -118,7 +113,6 @@ h2+.choices{margin-top:0;border-top:0}
 .answers .model{overflow-wrap:anywhere}
 .answers .br{display:none}
 .answers .why{grid-column:4/-1;color:var(--out);font-size:13px}
-textarea+p{margin-top:12px}
 .steps textarea+p{margin-top:12px}
 textarea{font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;width:100%;min-height:72px;padding:10px 12px;border:1px solid var(--dim);border-radius:8px;background:var(--field);color:var(--ink);resize:vertical;display:block}
 select{font:16px system-ui,-apple-system,sans-serif;min-height:44px;width:100%;padding:0 36px 0 12px;border:1px solid var(--dim);border-radius:8px;background:var(--field);color:var(--ink)}
@@ -147,7 +141,6 @@ h3{font-size:17px;margin:0 0 6px;font-weight:600}
 .update p{margin:0}
 .update .cmd{color:var(--ink);margin:8px 0 0}
 @media(max-width:600px){
-body{font-size:16px}
 main{padding:24px 20px 32px}
 h1{font-size:27px;margin-bottom:8px}
 h1::before{margin-bottom:12px;height:4px}

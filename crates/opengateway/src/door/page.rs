@@ -96,6 +96,8 @@ fn in_query(value: &str) -> String {
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
             out.push(char::from(byte));
+        } else if byte == b' ' {
+            out.push('+');
         } else {
             // Writing into a String cannot fail.
             write!(out, "%{byte:02X}").ok();

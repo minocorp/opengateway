@@ -45,6 +45,11 @@ impl Headline {
         }
     }
 
+    pub(crate) fn said(&self) -> String {
+        let sentences: Vec<String> = self.title.iter().map(ToString::to_string).collect();
+        sentences.join(" ")
+    }
+
     fn line(mut self, line: impl Into<Text>) -> Self {
         self.lines.push(line.into());
         self

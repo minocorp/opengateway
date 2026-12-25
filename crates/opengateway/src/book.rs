@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 
-pub(crate) use accounts::{Account, Computer, Other, Role, Secret, Share, Shares, SignIn};
+pub(crate) use accounts::{Account, Computer, Other, Role, Secret, Share, Shares, SignIn, product};
 pub(crate) use history::{
     Agent, Answer, Conversation, Day, Event, Failure, Happened, History, Left, PaidUse, Reason,
 };

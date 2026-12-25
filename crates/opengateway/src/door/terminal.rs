@@ -124,8 +124,7 @@ fn table(out: &mut String, rows: &[Row]) -> std::fmt::Result {
 fn summary(door: &Door, facts: &Facts) -> anyhow::Result<String> {
     let headline = home::headline(facts);
     let mut out = String::new();
-    let title: Vec<String> = headline.title.iter().map(ToString::to_string).collect();
-    writeln!(out, "{}", title.join(" "))?;
+    writeln!(out, "{}", headline.said())?;
     for line in &headline.lines {
         writeln!(out, "{line}")?;
     }
@@ -150,7 +149,7 @@ fn summary(door: &Door, facts: &Facts) -> anyhow::Result<String> {
         table(&mut out, &accounts.paid)?;
     }
     for computer in &facts.view.computers {
-        if computers::doing(computer, &facts.view.working).ends_with("waiting") {
+        if computers::is_waiting(computer, &facts.view.working) {
             writeln!(out, "\n{}: waiting", computer.name)?;
         }
     }

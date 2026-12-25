@@ -215,7 +215,7 @@ impl Home<'_> {
                 .push(format!("This sign-in ends on {}.", clock.date(ends)));
         }
         if is_paid {
-            if row.status.is_empty() || matches!(state, State::Free) {
+            if matches!(state, State::Free) {
                 let steps_in = account
                     .other
                     .as_ref()

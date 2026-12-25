@@ -8,14 +8,21 @@ fn of<'a>(computer: &Computer, working: &'a [Working]) -> impl Iterator<Item = &
         .filter(move |w| w.computer == computer.name && w.is_working())
 }
 
+pub(crate) fn is_waiting(computer: &Computer, working: &[Working]) -> bool {
+    of(computer, working).any(|w| w.doing == Doing::Waiting)
+}
+
 // What the list of computers says beside a name.
 pub(crate) fn doing(computer: &Computer, working: &[Working]) -> String {
     let agents = of(computer, working).count();
-    let waiting = of(computer, working).any(|w| w.doing == Doing::Waiting);
     match computer.role {
         Role::Page => "May look at this page".to_owned(),
         Role::Computer | Role::Program if agents > 0 => {
-            let what = if waiting { "waiting" } else { "working" };
+            let what = if is_waiting(computer, working) {
+                "waiting"
+            } else {
+                "working"
+            };
             format!("{} {what}", plural(agents, "agent"))
         }
         Role::Computer => "No agent working".to_owned(),

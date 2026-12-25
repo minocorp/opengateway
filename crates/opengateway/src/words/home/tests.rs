@@ -134,9 +134,8 @@ fn moved(facts: &mut Facts, from: &str, why: Why, to: &str) {
 }
 
 fn said(headline: &Headline) -> (String, Vec<String>) {
-    let title: Vec<String> = headline.title.iter().map(ToString::to_string).collect();
     let lines = headline.lines.iter().map(ToString::to_string).collect();
-    (title.join(" "), lines)
+    (headline.said(), lines)
 }
 
 fn assert_says(facts: &Facts, title: &str, lines: &[&str]) {

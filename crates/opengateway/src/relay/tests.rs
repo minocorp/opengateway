@@ -283,7 +283,6 @@ async fn the_agents_own_bytes_reach_the_vendor_and_the_vendors_the_agent() {
 
 #[tokio::test]
 async fn trouble_before_the_first_content_stays_unseen() {
-    let lab = Lab::new("unseen", &PLANS).await;
     let overloaded = json!({ "type": "error", "error": { "type": "overloaded_error" } });
     for trouble in [
         is_used_up(),
@@ -292,7 +291,7 @@ async fn trouble_before_the_first_content_stays_unseen() {
         events(&[json!({ "type": "message_start" })]),
         refuses(403, &json!({ "error": { "message": "disabled" } })),
     ] {
-        let lab = Lab::new("unseen-one", &PLANS).await;
+        let lab = Lab::new("unseen", &PLANS).await;
         lab.script("A", vec![trouble]);
         lab.script("B", vec![claude_says("from B")]);
         let (status, text) = lab.claude().await;
@@ -300,7 +299,6 @@ async fn trouble_before_the_first_content_stays_unseen() {
         assert!(text.contains("from B"), "{text}");
         assert_eq!(lab.asked(), ["A", "B"]);
     }
-    drop(lab);
 }
 
 #[tokio::test]

@@ -35,6 +35,7 @@ const LARGEST_QUESTION: usize = 64 << 20;
 const ANSWERS_MAY_FINISH: Duration = Duration::from_secs(8);
 const LAST_WORDS: Duration = Duration::from_millis(500);
 const RECENT: usize = 200;
+const LONGEST_COMPUTER_NAME: usize = 30;
 
 pub(crate) struct Door {
     relay: Arc<Relay>,
@@ -258,14 +259,6 @@ struct Asker {
     computer: Computer,
 }
 
-fn api_of(uri: &Uri) -> Api {
-    if uri.path().starts_with("/v1/messages") {
-        Api::Messages
-    } else {
-        Api::Responses
-    }
-}
-
 impl FromRequestParts<Arc<Door>> for Asker {
     type Rejection = Response;
 
@@ -273,16 +266,21 @@ impl FromRequestParts<Arc<Door>> for Asker {
         parts: &mut Parts,
         door: &Arc<Door>,
     ) -> impl Future<Output = Result<Self, Response>> + Send {
-        let api = api_of(&parts.uri);
-        let text = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
-        let bearer = text("authorization").and_then(|value| value.strip_prefix("Bearer "));
+        let api = if parts.uri.path().starts_with("/v1/messages") {
+            Api::Messages
+        } else {
+            Api::Responses
+        };
         // An agent may also send a key of its own that its shell has.
-        let computer = [bearer, text("x-api-key")]
-            .into_iter()
-            .flatten()
-            .filter_map(|key| door.book().whose_key(key))
-            // What a browser was given only opens the page.
-            .find(|computer| computer.role != Role::Page);
+        let computer = [
+            session::bearer(&parts.headers),
+            crate::header(&parts.headers, "x-api-key"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|key| door.book().whose_key(key))
+        // What a browser was given only opens the page.
+        .find(|computer| computer.role != Role::Page);
         let asker = computer
             .map(|computer| Self { api, computer })
             .ok_or_else(|| {

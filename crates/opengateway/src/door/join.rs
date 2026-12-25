@@ -11,15 +11,14 @@ use axum::routing::{get, post};
 use jiff::tz::TimeZone;
 use serde::Deserialize;
 
-use super::session::{Opens, new_key, reached_at};
-use super::{Broken, Door};
+use super::session::{Opens, bearer, new_key, reached_at};
+use super::{Broken, Door, LONGEST_COMPUTER_NAME};
 use crate::book::{Computer, Role};
 use crate::words::computers::{Joined, Tried, joined};
 
 const SCRIPT: &str = include_str!("join/script.sh");
 const GONE: &str = "This line no longer works. For a new one, run on the server: \
                     docker exec opengateway opengateway";
-const LONGEST_NAME: usize = 30;
 // Both programs have answered by now, or been given up.
 const TRIED_WITHIN: i64 = 5 * 60_000;
 
@@ -59,7 +58,7 @@ fn name_of(wanted: &str) -> String {
     let name: String = wanted
         .chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
-        .take(LONGEST_NAME)
+        .take(LONGEST_COMPUTER_NAME)
         .collect();
     let name = name.trim();
     if name.is_empty() { "computer" } else { name }.to_owned()
@@ -116,17 +115,9 @@ async fn join(
     Ok(plain(StatusCode::OK, key))
 }
 
-fn bearer(headers: &HeaderMap) -> &str {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default()
-}
-
 fn computer(door: &Door, headers: &HeaderMap) -> Option<Computer> {
     door.book()
-        .whose_key(bearer(headers))
+        .whose_key(bearer(headers)?)
         .filter(|computer| computer.role == Role::Computer)
 }
 
@@ -134,7 +125,7 @@ type Merge = fn(&str, &str, &str) -> Result<String, settings::Unreadable>;
 
 // With the code, which is not used up by this, a file is only tried.
 fn merge(door: &Door, headers: &HeaderMap, present: &str, file: &str, merge: Merge) -> Response {
-    let key = bearer(headers);
+    let key = bearer(headers).unwrap_or_default();
     let is_allowed =
         computer(door, headers).is_some() || door.codes.is_open(key, Opens::Computer, crate::now());
     let Some(origin) = reached_at(headers).filter(|_| is_allowed) else {
