@@ -6,37 +6,22 @@ pub struct Frame {
     pub data: String,
 }
 
-// A stream cut into its events, each with its bytes as they came.
 #[derive(Debug, Default)]
-pub struct Events {
+pub struct Parser {
     buffer: BytesMut,
-    searched: usize,
 }
 
-impl Events {
-    pub fn push(&mut self, chunk: &[u8]) {
+impl Parser {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
         self.buffer.extend_from_slice(chunk);
-    }
-
-    pub fn take(&mut self) -> Option<Bytes> {
-        let from = self.searched.saturating_sub(3);
-        let unsearched = self.buffer.get(from..).unwrap_or_default();
-        let after = |mark: &[u8]| {
-            let at = unsearched.windows(mark.len()).position(|w| w == mark)?;
-            Some(at + mark.len())
-        };
-        let end = [after(b"\n\n"), after(b"\r\n\r\n")]
-            .into_iter()
-            .flatten()
-            .min();
-        self.searched = if end.is_some() { 0 } else { self.buffer.len() };
-        end.map(|end| self.buffer.split_to(from + end).freeze())
-    }
-
-    // What no blank line has closed yet.
-    pub fn rest(&mut self) -> BytesMut {
-        self.searched = 0;
-        self.buffer.split()
+        let mut frames = Vec::new();
+        while let Some((end, separator)) = find_boundary(&self.buffer) {
+            let raw = self.buffer.split_to(end + separator);
+            if let Some(frame) = parse_frame(raw.get(..end).unwrap_or_default()) {
+                frames.push(frame);
+            }
+        }
+        frames
     }
 }
 
@@ -56,7 +41,19 @@ pub fn frame(event: Option<&str>, data: &str) -> Bytes {
     Bytes::from(out)
 }
 
-pub fn parse(raw: &[u8]) -> Option<Frame> {
+fn find_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+    let lf = buffer.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    let crlf = buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn parse_frame(raw: &[u8]) -> Option<Frame> {
     let text = String::from_utf8_lossy(raw);
     let mut event = None;
     let mut data: Option<String> = None;
@@ -83,16 +80,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn events_split_across_chunks_are_put_together() {
-        let mut events = Events::default();
-        events.push(b"event: ping\nda");
-        assert_eq!(events.take(), None);
-        events.push(b"ta: {}\r\n\r\ndata: [DONE]\n\n");
-        let found: Vec<Frame> = std::iter::from_fn(|| events.take())
-            .filter_map(|raw| parse(&raw))
-            .collect();
+    fn parses_frames_split_across_chunks() {
+        let mut parser = Parser::default();
+        assert_eq!(parser.push(b"event: ping\nda"), []);
+        let frames = parser.push(b"ta: {}\n\ndata: [DONE]\n\n");
         assert_eq!(
-            found,
+            frames,
             vec![
                 Frame {
                     event: Some("ping".to_owned()),
@@ -108,12 +101,14 @@ mod tests {
 
     #[test]
     fn ignores_comment_only_frames() {
-        assert_eq!(parse(b": keep-alive\n\n"), None);
+        let mut parser = Parser::default();
+        assert_eq!(parser.push(b": keep-alive\n\n"), []);
     }
 
     #[test]
     fn frame_round_trips_through_parser() {
-        let found = parse(&frame(Some("message_stop"), "{\"a\":1}"));
-        assert_eq!(found.map(|f| f.data).as_deref(), Some("{\"a\":1}"));
+        let mut parser = Parser::default();
+        let frames = parser.push(&frame(Some("message_stop"), "{\"a\":1}"));
+        assert_eq!(frames.first().map(|f| f.data.as_str()), Some("{\"a\":1}"));
     }
 }

@@ -1,0 +1,177 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --background: #ffffff;
+  --foreground: #09090b;
+  --card: #ffffff;
+  --card-foreground: #09090b;
+  --popover: #ffffff;
+  --popover-foreground: #09090b;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #6c6c75;
+  --subtle-foreground: #52525b;
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+  --destructive: #dc2626;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #a1a1aa;
+  --focus: #71717a;
+  --link: #2563eb;
+  --canvas: #f4f4f5;
+  --sidebar-accent: #e7e7ea;
+  --grid: #f1f1f3;
+  --scrim: rgb(9 9 11 / 0.32);
+  --ok: #15803d;
+  --ok-soft: #f0fdf4;
+  --warn: #b45309;
+  --warn-soft: #fffbeb;
+  --bad: #dc2626;
+  --bad-soft: #fef2f2;
+  --window-1: #f97316;
+  --window-2: #2563eb;
+  --window-3: #0d9488;
+  --token-1: #2563eb;
+  --token-2: #93c5fd;
+  --token-3: #fdba74;
+  --token-4: #52525b;
+  --series-1: #2563eb;
+  --series-2: #f97316;
+  --series-3: #0d9488;
+  --series-4: #8b5cf6;
+  --series-5: #db2777;
+  --series-6: #d4d4d8;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #131316;
+  --foreground: #fafafa;
+  --card: #131316;
+  --card-foreground: #fafafa;
+  --popover: #19191c;
+  --popover-foreground: #fafafa;
+  --primary: #fafafa;
+  --primary-foreground: #18181b;
+  --secondary: #1f1f22;
+  --secondary-foreground: #fafafa;
+  --muted: #1f1f22;
+  --muted-foreground: #8b8b94;
+  --subtle-foreground: #a1a1aa;
+  --accent: #252528;
+  --accent-foreground: #fafafa;
+  --destructive: #f87171;
+  --border: #27272a;
+  --input: #27272a;
+  --ring: #71717a;
+  --focus: #a1a1aa;
+  --link: #60a5fa;
+  --canvas: #09090b;
+  --sidebar-accent: #1a1a1d;
+  --grid: #1d1d20;
+  --scrim: rgb(0 0 0 / 0.6);
+  --ok: #4ade80;
+  --ok-soft: #052e16;
+  --warn: #fbbf24;
+  --warn-soft: #2a1f05;
+  --bad: #f87171;
+  --bad-soft: #2a0d0d;
+  --window-1: #fb923c;
+  --window-2: #60a5fa;
+  --window-3: #2dd4bf;
+  --token-1: #3b82f6;
+  --token-2: #1e40af;
+  --token-3: #c2410c;
+  --token-4: #a1a1aa;
+  --series-1: #60a5fa;
+  --series-2: #fb923c;
+  --series-3: #2dd4bf;
+  --series-4: #a78bfa;
+  --series-5: #f472b6;
+  --series-6: #3f3f46;
+}
+
+@theme inline {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-subtle-foreground: var(--subtle-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-link: var(--link);
+  --color-canvas: var(--canvas);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-grid: var(--grid);
+  --color-scrim: var(--scrim);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --radius-2xl: 14px;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  :focus-visible {
+    outline: 1px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply bg-canvas text-foreground font-sans antialiased;
+    font-size: 13px;
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  @media (max-width: 767px) {
+    input,
+    textarea,
+    select {
+      font-size: 16px;
+    }
+  }
+}

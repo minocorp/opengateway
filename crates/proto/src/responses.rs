@@ -3,6 +3,6 @@ mod encode;
 mod stream;
 mod types;
 
-pub(crate) use decode::{request as decode_request, response as decode_response};
-pub(crate) use encode::{request as encode_request, response as encode_response};
-pub(crate) use stream::{Decoder, Encoder};
+pub use decode::{decode_request, decode_request_with_notes, decode_response};
+pub use encode::{encode_request, encode_response};
+pub use stream::{StreamDecoder, StreamEncoder};

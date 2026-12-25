@@ -1,17 +1,21 @@
+pub mod adapt;
+pub mod api;
+pub mod chat;
+pub mod codec;
+pub mod collect;
+pub mod devin;
+pub mod envelope;
 pub mod error;
-mod fields;
-mod ir;
-mod messages;
-mod peek;
-mod responses;
-pub mod sealed;
+pub mod features;
+pub mod ir;
+pub mod messages;
+pub mod passthrough;
+pub mod raw;
+pub mod reject;
+pub mod responses;
 pub mod sse;
-pub mod translate;
 
-pub use peek::{Peek, peek};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Api {
-    Messages,
-    Responses,
-}
+pub use api::Api;
+pub use codec::{
+    DecodeError, DecodeResult, Decoded, EncodeOptions, EncodeResult, Encoded, MaxTokensField, Note,
+};
