@@ -1,3 +1,6 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_abc","model":"gpt-6-astra"},"sequence_number":0}
+
 event: response.reasoning_summary_part.added
 data: {"type":"response.reasoning_summary_part.added","item_id":"rs_6806bfca0b2481918a5748308061a2600d3ce51bdffd5476","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""},"sequence_number":1}
 
@@ -9,4 +12,10 @@ data: {"type":"response.reasoning_summary_text.done","item_id":"rs_6806bfca0b248
 
 event: response.reasoning_summary_part.done
 data: {"type":"response.reasoning_summary_part.done","item_id":"rs_6806bfca0b2481918a5748308061a2600d3ce51bdffd5476","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"**Responding to a greeting**\n\nThe user just said, \"Hello!\" So, it seems I need to engage. I'll greet them back and offer help since they're looking to chat. I could say something like, \"Hello! How can I assist you today?\" That feels friendly and open. They didn't ask a specific question, so this approach will work well for starting a conversation. Let's see where it goes from there!"},"sequence_number":1}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Hello!","sequence_number":2}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_abc","model":"gpt-6-astra","status":"completed"},"sequence_number":3}
 

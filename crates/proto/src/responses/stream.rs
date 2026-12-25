@@ -1,58 +1,43 @@
 use bytes::Bytes;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::decode::{
-    completed_stop, error_body, incomplete_stop, join_reasoning_text, join_summary,
-    reasoning_origin, usage, wire_error_body,
+use super::decode::{error_body, stop, tool_call};
+use super::encode::{call_item, freeform_input, item_id, message_item, response_object, text_part};
+use super::types::{AnswerItem, Error, StreamEvent};
+use crate::ir::{Event, StopReason, ToolCall, Usage};
+use crate::translate::Back;
+use crate::{
+    Api,
+    error::{DecodeError, ErrorBody},
+    sse,
 };
-use super::encode::{State, item_id, response_object, sealed_origin, state_of};
-use super::types::{
-    Numbered, OutputItem, OutputPart, ReasoningTextPart, ResponseObject, ServerEvent, StreamEvent,
-    SummaryPart, WireError,
-};
-use crate::api::Api;
-use crate::codec::DecodeError;
-use crate::error::ErrorBody;
-use crate::ir::{Block, Event, Origin, StopReason, ToolKind, Usage};
-use crate::sse::{self, Frame};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Key {
-    Text { output: u32, content: u32 },
-    Item { output: u32 },
-}
 
 #[derive(Debug)]
-struct Tracked {
-    key: Key,
-    index: u32,
+struct Block {
+    // Output and content index of the vendor.
+    key: (u32, u32),
     open: bool,
     received: bool,
-    summary_parts: u32,
-    separator_pending: bool,
 }
 
 #[derive(Debug, Default)]
-pub struct StreamDecoder {
-    next_index: u32,
-    blocks: Vec<Tracked>,
-    tool_called: bool,
+pub(crate) struct Decoder {
+    // The position of a block is its index.
+    blocks: Vec<Block>,
+    called: bool,
     refused: bool,
     finished: bool,
 }
 
-impl StreamDecoder {
-    pub fn push(&mut self, frame: &Frame) -> Result<Vec<Event>, DecodeError> {
+impl Decoder {
+    pub(crate) fn push(&mut self, frame: &sse::Frame) -> Result<Vec<Event>, DecodeError> {
+        let mut out = Vec::new();
         if self.finished || frame.data.trim() == "[DONE]" {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let event: StreamEvent = serde_json::from_str(&frame.data)?;
-        let mut out = Vec::new();
-        self.handle(event, &mut out)?;
-        Ok(out)
-    }
-
-    fn handle(&mut self, event: StreamEvent, out: &mut Vec<Event>) -> Result<(), DecodeError> {
+        let key = (event.output_index, event.content_index);
+        let item = (event.output_index, 0);
         match event.kind.as_str() {
             "response.created" => {
                 if let Some(response) = event.response {
@@ -63,859 +48,463 @@ impl StreamDecoder {
                 }
             }
             "response.output_item.added" => {
-                let output = required(event.output_index, "output_index")?;
-                if let Some(item) = event.item {
-                    self.item_added(output, item, out);
-                }
-            }
-            "response.content_part.added" => {
-                let output = required(event.output_index, "output_index")?;
-                let content = required(event.content_index, "content_index")?;
-                let part_kind = event
-                    .part
-                    .as_ref()
-                    .and_then(|part| part.get("type"))
-                    .and_then(Value::as_str);
-                if part_kind == Some("refusal") {
-                    self.refused = true;
-                }
-                if matches!(part_kind, Some("output_text" | "refusal")) {
-                    self.open_block(Key::Text { output, content }, &Block::Text, out);
+                if let Some(added) = event.item
+                    && matches!(added.kind.as_str(), "function_call" | "custom_tool_call")
+                {
+                    self.open_tool(item, tool_call(added), &mut out);
                 }
             }
             "response.output_text.delta" | "response.refusal.delta" => {
-                let output = required(event.output_index, "output_index")?;
-                let content = required(event.content_index, "content_index")?;
-                if event.kind == "response.refusal.delta" {
-                    self.refused = true;
-                }
-                let text = event.delta.unwrap_or_default();
-                let pos = self.open_block(Key::Text { output, content }, &Block::Text, out);
-                self.emit_with(pos, out, |index| Event::TextDelta { index, text });
+                self.refused |= event.kind == "response.refusal.delta";
+                let index = self.open_text(key, &mut out);
+                self.delta(index, event.delta.unwrap_or_default(), &mut out);
             }
             "response.content_part.done" => {
-                let output = required(event.output_index, "output_index")?;
-                let content = required(event.content_index, "content_index")?;
-                let full = event.part.as_ref().and_then(|part| {
-                    part.get("text")
-                        .or_else(|| part.get("refusal"))
-                        .and_then(Value::as_str)
-                });
-                self.finish_text(output, content, full, out);
-            }
-            "response.reasoning_summary_part.added" => {
-                let output = required(event.output_index, "output_index")?;
-                let pos = self.open_block(Key::Item { output }, &Block::Reasoning, out);
-                if let Some(tracked) = self.blocks.get_mut(pos) {
-                    tracked.separator_pending = tracked.summary_parts > 0;
-                    tracked.summary_parts += 1;
-                }
-            }
-            "response.reasoning_summary_text.delta" => {
-                let output = required(event.output_index, "output_index")?;
-                let pos = self.open_block(Key::Item { output }, &Block::Reasoning, out);
-                let mut text = event.delta.unwrap_or_default();
-                if let Some(tracked) = self.blocks.get_mut(pos)
-                    && tracked.separator_pending
+                // Parts of reasoning end with the same event.
+                if let Some(part) = event
+                    .part
+                    .filter(|part| matches!(part.kind.as_str(), "output_text" | "refusal"))
                 {
-                    tracked.separator_pending = false;
-                    text.insert_str(0, "\n\n");
+                    self.refused |= part.refusal.is_some();
+                    if let Some(text) = part.text.or(part.refusal) {
+                        let index = self.open_text(key, &mut out);
+                        self.complete(index, text, &mut out);
+                    }
                 }
-                self.emit_with(pos, out, |index| Event::ReasoningSummaryDelta {
-                    index,
-                    text,
-                });
-            }
-            "response.reasoning_text.delta" => {
-                let output = required(event.output_index, "output_index")?;
-                let pos = self.open_block(Key::Item { output }, &Block::Reasoning, out);
-                let text = event.delta.unwrap_or_default();
-                self.emit_with(pos, out, |index| Event::ReasoningDelta { index, text });
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                let output = required(event.output_index, "output_index")?;
-                let json = event.delta.unwrap_or_default();
-                let pos = self.find(Key::Item { output }).ok_or_else(|| {
-                    DecodeError::Event(format!("{} before item added", event.kind))
+                let index = self.find(item).ok_or_else(|| {
+                    DecodeError::unsupported("arguments of a call never begun".to_owned())
                 })?;
-                self.emit_with(pos, out, |index| Event::ToolArgumentsDelta { index, json });
+                self.delta(index, event.delta.unwrap_or_default(), &mut out);
             }
-            "response.function_call_arguments.done" => {
-                let output = required(event.output_index, "output_index")?;
-                self.fill_arguments(output, event.arguments.as_deref(), out);
-            }
-            "response.custom_tool_call_input.done" => {
-                let output = required(event.output_index, "output_index")?;
-                self.fill_arguments(output, event.input.as_deref(), out);
+            "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+                if let (Some(index), Some(whole)) =
+                    (self.find(item), event.arguments.or(event.input))
+                {
+                    self.fill(index, whole, &mut out);
+                }
             }
             "response.output_item.done" => {
-                let output = required(event.output_index, "output_index")?;
-                if let Some(item) = event.item {
-                    self.item_done(output, item, out);
+                if let Some(done) = event.item {
+                    self.item_done(event.output_index, done, &mut out)?;
                 }
             }
             "response.completed" | "response.incomplete" => {
                 let response = event.response.ok_or_else(|| {
-                    DecodeError::Event(format!("{} without response", event.kind))
+                    DecodeError::unsupported("an ending without a response".to_owned())
                 })?;
-                self.close_all(out);
-                if let Some(wire) = &response.usage {
-                    out.push(Event::Usage(usage(wire)));
+                for index in 0..self.blocks.len() {
+                    self.close(index, &mut out);
                 }
-                let stop = if event.kind == "response.incomplete" {
-                    let reason = response
+                if let Some(usage) = response.usage {
+                    out.push(Event::Usage(Usage::from(usage)));
+                }
+                let incomplete = (event.kind == "response.incomplete").then(|| {
+                    response
                         .incomplete_details
-                        .as_ref()
-                        .and_then(|details| details.reason.as_deref());
-                    incomplete_stop(reason)?
-                } else {
-                    completed_stop(self.refused, self.tool_called)
+                        .and_then(|details| details.reason)
+                        .unwrap_or_default()
+                });
+                out.push(Event::End(stop(incomplete, self.refused, self.called)));
+                self.finished = true;
+            }
+            "response.failed" | "error" => {
+                let error = match event.response {
+                    Some(response) => response.error,
+                    None => Some(Error {
+                        code: event.code,
+                        message: event.message,
+                    }),
                 };
-                out.push(Event::Stop(stop));
-                self.finished = true;
-            }
-            "response.failed" => {
-                let error = event.response.and_then(|response| response.error);
-                out.push(Event::Error(wire_error_body(error.as_ref())));
-                self.finished = true;
-            }
-            "error" => {
-                out.push(Event::Error(error_body(
-                    event.code.as_deref(),
-                    event.message.as_deref(),
-                )));
+                out.push(Event::Error(error_body(error)));
                 self.finished = true;
             }
             _ => {}
         }
+        Ok(out)
+    }
+
+    fn item_done(
+        &mut self,
+        output: u32,
+        item: AnswerItem,
+        out: &mut Vec<Event>,
+    ) -> Result<(), DecodeError> {
+        match item.kind.as_str() {
+            "message" => {
+                for (content, part) in (0..).zip(item.content.unwrap_or_default()) {
+                    self.refused |= part.refusal.is_some();
+                    if let Some(text) = part.text.or(part.refusal) {
+                        let index = self.open_text((output, content), out);
+                        self.complete(index, text, out);
+                    }
+                }
+            }
+            "function_call" | "custom_tool_call" => {
+                let mut call = tool_call(item);
+                let whole = std::mem::take(&mut call.arguments);
+                let index = self.open_tool((output, 0), call, out);
+                self.fill(index, whole, out);
+                self.close(index, out);
+            }
+            "reasoning" => {}
+            other => return Err(DecodeError::unsupported(format!("answer item `{other}`"))),
+        }
         Ok(())
     }
 
-    fn find(&self, key: Key) -> Option<usize> {
-        self.blocks.iter().position(|tracked| tracked.key == key)
+    fn find(&self, key: (u32, u32)) -> Option<usize> {
+        self.blocks.iter().position(|block| block.key == key)
     }
 
-    fn received(&self, pos: usize) -> bool {
-        self.blocks.get(pos).is_some_and(|tracked| tracked.received)
-    }
-
-    fn open_block(&mut self, key: Key, block: &Block, out: &mut Vec<Event>) -> usize {
-        if let Some(pos) = self.find(key) {
-            return pos;
-        }
-        let index = self.next_index;
-        self.next_index += 1;
-        out.push(Event::BlockStart {
-            index,
-            block: block.clone(),
-        });
-        self.blocks.push(Tracked {
-            key,
-            index,
-            open: true,
-            received: false,
-            summary_parts: 0,
-            separator_pending: false,
-        });
-        self.blocks.len() - 1
-    }
-
-    fn emit_with(&mut self, pos: usize, out: &mut Vec<Event>, build: impl FnOnce(u32) -> Event) {
-        if let Some(tracked) = self.blocks.get_mut(pos) {
-            tracked.received = true;
-            out.push(build(tracked.index));
-        }
-    }
-
-    fn close(&mut self, pos: usize, out: &mut Vec<Event>) {
-        if let Some(tracked) = self.blocks.get_mut(pos)
-            && tracked.open
-        {
-            tracked.open = false;
-            out.push(Event::BlockStop {
-                index: tracked.index,
-            });
-        }
-    }
-
-    fn close_all(&mut self, out: &mut Vec<Event>) {
-        for pos in 0..self.blocks.len() {
-            self.close(pos, out);
-        }
-    }
-
-    fn item_added(&mut self, output: u32, item: OutputItem, out: &mut Vec<Event>) {
-        match item {
-            OutputItem::Message { .. } => {}
-            OutputItem::Reasoning { .. } => {
-                self.open_block(Key::Item { output }, &Block::Reasoning, out);
-            }
-            OutputItem::FunctionCall { call_id, name, .. } => {
-                self.open_tool(output, call_id, name, ToolKind::Function, out);
-            }
-            OutputItem::CustomToolCall { call_id, name, .. } => {
-                self.open_tool(output, call_id, name, ToolKind::Custom, out);
-            }
-        }
-    }
-
-    fn open_tool(
+    fn open(
         &mut self,
-        output: u32,
-        id: String,
-        name: String,
-        kind: ToolKind,
+        key: (u32, u32),
+        event: impl FnOnce(u32) -> Event,
         out: &mut Vec<Event>,
     ) -> usize {
-        self.tool_called = true;
-        self.open_block(
-            Key::Item { output },
-            &Block::ToolCall { id, name, kind },
+        self.find(key).unwrap_or_else(|| {
+            let index = self.blocks.len();
+            self.blocks.push(Block {
+                key,
+                open: true,
+                received: false,
+            });
+            out.push(event(wire(index)));
+            index
+        })
+    }
+
+    fn open_text(&mut self, key: (u32, u32), out: &mut Vec<Event>) -> usize {
+        self.open(key, |index| Event::Text { index }, out)
+    }
+
+    fn open_tool(&mut self, key: (u32, u32), call: ToolCall, out: &mut Vec<Event>) -> usize {
+        self.called = true;
+        self.open(
+            key,
+            |index| Event::Tool {
+                index,
+                id: call.id,
+                name: call.name,
+                custom: call.custom,
+            },
             out,
         )
     }
 
-    fn fill_arguments(&mut self, output: u32, full: Option<&str>, out: &mut Vec<Event>) {
-        let Some(pos) = self.find(Key::Item { output }) else {
-            return;
-        };
-        let received = self.received(pos);
-        if let Some(json) = full.filter(|json| !received && !json.is_empty()) {
-            let json = json.to_owned();
-            self.emit_with(pos, out, |index| Event::ToolArgumentsDelta { index, json });
+    fn delta(&mut self, index: usize, text: String, out: &mut Vec<Event>) {
+        if let Some(block) = self.blocks.get_mut(index) {
+            block.received = true;
+            out.push(Event::Delta {
+                index: wire(index),
+                text,
+            });
         }
     }
 
-    fn finish_text(&mut self, output: u32, content: u32, full: Option<&str>, out: &mut Vec<Event>) {
-        let pos = self.open_block(Key::Text { output, content }, &Block::Text, out);
-        let received = self.received(pos);
-        if let Some(text) = full.filter(|text| !received && !text.is_empty()) {
-            let text = text.to_owned();
-            self.emit_with(pos, out, |index| Event::TextDelta { index, text });
+    // What an event that repeats everything adds when no delta came before it.
+    fn fill(&mut self, index: usize, whole: String, out: &mut Vec<Event>) {
+        if !whole.is_empty() && self.blocks.get(index).is_some_and(|block| !block.received) {
+            self.delta(index, whole, out);
         }
-        self.close(pos, out);
     }
 
-    fn item_done(&mut self, output: u32, item: OutputItem, out: &mut Vec<Event>) {
-        match item {
-            OutputItem::Message { content, .. } => {
-                for (position, part) in content.iter().enumerate() {
-                    let content_index = u32::try_from(position).unwrap_or(u32::MAX);
-                    let text = match part {
-                        OutputPart::OutputText { text, .. } => text,
-                        OutputPart::Refusal { refusal } => {
-                            self.refused = true;
-                            refusal
-                        }
-                    };
-                    self.finish_text(output, content_index, Some(text), out);
-                }
-                for pos in 0..self.blocks.len() {
-                    let belongs = self.blocks.get(pos).is_some_and(
-                        |tracked| matches!(tracked.key, Key::Text { output: o, .. } if o == output),
-                    );
-                    if belongs {
-                        self.close(pos, out);
-                    }
-                }
-            }
-            OutputItem::Reasoning {
-                id,
-                summary,
-                content,
-                encrypted_content,
-                ..
-            } => {
-                let pos = self.open_block(Key::Item { output }, &Block::Reasoning, out);
-                if !self.received(pos) {
-                    let text = content.as_deref().map_or_default(join_reasoning_text);
-                    if !text.is_empty() {
-                        self.emit_with(pos, out, |index| Event::ReasoningDelta { index, text });
-                    }
-                    let text = join_summary(&summary);
-                    if !text.is_empty() {
-                        self.emit_with(pos, out, |index| Event::ReasoningSummaryDelta {
-                            index,
-                            text,
-                        });
-                    }
-                }
-                let origin = reasoning_origin(&id, encrypted_content);
-                self.emit_with(pos, out, |index| Event::ReasoningOrigin { index, origin });
-                self.close(pos, out);
-            }
-            OutputItem::FunctionCall {
-                call_id,
-                name,
-                arguments,
-                ..
-            } => {
-                let pos = self.open_tool(output, call_id, name, ToolKind::Function, out);
-                self.fill_arguments(output, Some(&arguments), out);
-                self.close(pos, out);
-            }
-            OutputItem::CustomToolCall {
-                call_id,
-                name,
-                input,
-                ..
-            } => {
-                let pos = self.open_tool(output, call_id, name, ToolKind::Custom, out);
-                self.fill_arguments(output, Some(&input), out);
-                self.close(pos, out);
-            }
+    fn complete(&mut self, index: usize, whole: String, out: &mut Vec<Event>) {
+        self.fill(index, whole, out);
+        self.close(index, out);
+    }
+
+    fn close(&mut self, index: usize, out: &mut Vec<Event>) {
+        if let Some(block) = self.blocks.get_mut(index)
+            && block.open
+        {
+            block.open = false;
+            out.push(Event::Stop { index: wire(index) });
         }
     }
 }
 
-fn required(value: Option<u32>, field: &str) -> Result<u32, DecodeError> {
-    value.ok_or_else(|| DecodeError::Event(format!("missing {field}")))
+fn wire(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug)]
 enum Content {
     Text(String),
-    Reasoning {
-        text: String,
-        summary: String,
-        origin: Option<Origin>,
-    },
-    Tool {
-        call_id: String,
-        name: String,
-        kind: ToolKind,
-        arguments: String,
-    },
+    Tool(ToolCall),
+    // A freeform call whose text is still inside the vendor's JSON arguments.
+    Wrapped(ToolCall),
 }
 
 #[derive(Debug)]
 struct Open {
     index: u32,
-    output: u32,
-    item_id: String,
+    output: usize,
+    id: String,
     content: Content,
 }
 
-#[derive(Debug, Default)]
-pub struct StreamEncoder {
+#[derive(Debug)]
+pub(crate) struct Encoder {
+    back: Back,
     sequence: u64,
     id: String,
     model: String,
     started: bool,
     finished: bool,
-    next_output: u32,
     open: Vec<Open>,
-    done: Vec<(u32, OutputItem)>,
+    output: Vec<Value>,
     usage: Option<Usage>,
     stop: Option<StopReason>,
 }
 
-impl StreamEncoder {
-    pub fn push(&mut self, event: &Event) -> Vec<Bytes> {
-        let mut out = Vec::new();
+impl Encoder {
+    pub(crate) fn new(back: Back) -> Self {
+        Self {
+            back,
+            sequence: 0,
+            id: String::new(),
+            model: String::new(),
+            started: false,
+            finished: false,
+            open: Vec::new(),
+            output: Vec::new(),
+            usage: None,
+            stop: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, event: Event, out: &mut Vec<Bytes>) {
         if self.finished {
-            return out;
+            return;
         }
         match event {
-            Event::Start { id, model } => {
-                if !self.started {
-                    self.start(id, model, &mut out);
-                }
+            Event::Start { id, model } => self.start(id, model, out),
+            Event::Text { index } => self.open_text(index, out),
+            Event::Tool {
+                index,
+                id,
+                name,
+                custom,
+            } => {
+                let call = ToolCall {
+                    id,
+                    name,
+                    arguments: String::new(),
+                    custom,
+                };
+                self.open_tool(index, call, out);
             }
-            Event::BlockStart { index, block } => {
-                self.ensure_started(&mut out);
-                self.block_start(*index, block, &mut out);
-            }
-            Event::TextDelta { index, text } => self.text_delta(*index, text, &mut out),
-            Event::ReasoningDelta { index, text } => self.reasoning_delta(*index, text, &mut out),
-            Event::ReasoningSummaryDelta { index, text } => {
-                self.summary_delta(*index, text, &mut out);
-            }
-            Event::ReasoningOrigin { index, origin } => {
-                if let Some(open) = self.find_mut(*index)
-                    && let Content::Reasoning { origin: slot, .. } = &mut open.content
-                {
-                    *slot = Some(origin.clone());
-                }
-            }
-            Event::ToolArgumentsDelta { index, json } => {
-                self.arguments_delta(*index, json, &mut out);
-            }
-            Event::BlockStop { index } => self.block_stop(*index, &mut out),
-            Event::Usage(usage) => self.usage = Some(*usage),
-            Event::Stop(stop) => self.stop = Some(*stop),
-            Event::Error(body) => self.fail(body, &mut out),
+            Event::Delta { index, text } => self.delta(index, &text, out),
+            Event::Stop { index } => self.close(index, out),
+            Event::Usage(usage) => self.usage = Some(usage),
+            Event::End(stop) => self.stop = Some(stop),
+            Event::Error(error) => self.fail(&error, out),
         }
-        out
     }
 
-    pub fn finish(&mut self) -> Vec<Bytes> {
-        let mut out = Vec::new();
-        if self.finished || !self.started {
-            self.finished = true;
-            return out;
-        }
-        let indices: Vec<u32> = self.open.iter().map(|open| open.index).collect();
-        for index in indices {
-            self.block_stop(index, &mut out);
+    pub(crate) fn fail(&mut self, error: &ErrorBody, out: &mut Vec<Bytes>) {
+        if self.finished {
+            return;
         }
         self.finished = true;
-        let state = match self.stop {
-            Some(stop) => state_of(stop),
-            None => State::Failed(WireError {
-                code: Some("server_error".to_owned()),
-                message: Some("upstream stream ended before completion".to_owned()),
-            }),
-        };
-        let build: fn(ResponseObject) -> ServerEvent = match &state {
-            State::InProgress | State::Completed => |response| ServerEvent::Completed { response },
-            State::Incomplete(_) => |response| ServerEvent::Incomplete { response },
-            State::Failed(_) => |response| ServerEvent::Failed { response },
-        };
-        let response = response_object(
-            &self.id,
-            &self.model,
-            state,
-            self.sorted_output(),
-            self.usage.as_ref(),
-        );
-        self.emit(&mut out, build(response));
-        out
-    }
-
-    fn sorted_output(&self) -> Vec<OutputItem> {
-        let mut done = self.done.clone();
-        done.sort_by_key(|(output, _)| *output);
-        done.into_iter().map(|(_, item)| item).collect()
-    }
-
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "call sites build the event inline"
-    )]
-    fn emit(&mut self, out: &mut Vec<Bytes>, event: ServerEvent) {
-        let numbered = Numbered {
-            event: &event,
-            sequence_number: self.sequence,
-        };
-        self.sequence += 1;
-        let json = serde_json::to_string(&numbered).unwrap_or_default();
-        out.push(sse::frame(Some(event.name()), &json));
-    }
-
-    fn find_mut(&mut self, index: u32) -> Option<&mut Open> {
-        self.open.iter_mut().find(|open| open.index == index)
-    }
-
-    fn start(&mut self, id: &str, model: &str, out: &mut Vec<Bytes>) {
-        self.started = true;
-        id.clone_into(&mut self.id);
-        model.clone_into(&mut self.model);
-        let created = response_object(id, model, State::InProgress, Vec::new(), None);
-        self.emit(out, ServerEvent::Created { response: created });
-        let progress = response_object(id, model, State::InProgress, Vec::new(), None);
-        self.emit(out, ServerEvent::InProgress { response: progress });
-    }
-
-    fn ensure_started(&mut self, out: &mut Vec<Bytes>) {
         if !self.started {
-            self.start("", "", out);
+            out.push(error.sse(Api::Responses));
+            return;
+        }
+        let mut response = response_object(&self.id, &self.model, None, &self.output, self.usage);
+        if let Some(map) = response.as_object_mut() {
+            map.insert("status".to_owned(), "failed".into());
+            map.insert("error".to_owned(), error.stream_error());
+        }
+        self.emit(out, "response.failed", json!({ "response": response }));
+    }
+
+    pub(crate) fn finish(&mut self, out: &mut Vec<Bytes>) {
+        if self.finished {
+            return;
+        }
+        let Some(stop) = self.stop else {
+            self.fail(&ErrorBody::broke_off(), out);
+            return;
+        };
+        while let Some(index) = self.open.first().map(|open| open.index) {
+            self.close(index, out);
+        }
+        self.finished = true;
+        let response = response_object(&self.id, &self.model, Some(stop), &self.output, self.usage);
+        let name = response
+            .get("status")
+            .and_then(Value::as_str)
+            .map_or_default(|status| format!("response.{status}"));
+        self.emit(out, &name, json!({ "response": response }));
+    }
+
+    fn emit(&mut self, out: &mut Vec<Bytes>, name: &str, mut event: Value) {
+        if let Some(map) = event.as_object_mut() {
+            map.insert("type".to_owned(), name.into());
+            map.insert("sequence_number".to_owned(), self.sequence.into());
+        }
+        self.sequence += 1;
+        out.push(sse::frame(Some(name), &event.to_string()));
+    }
+
+    fn start(&mut self, id: String, model: String, out: &mut Vec<Bytes>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.id = id;
+        self.model = model;
+        let response = response_object(&self.id, &self.model, None, &[], None);
+        for name in ["response.created", "response.in_progress"] {
+            self.emit(out, name, json!({ "response": response }));
         }
     }
 
-    fn block_start(&mut self, index: u32, block: &Block, out: &mut Vec<Bytes>) {
-        let output = self.next_output;
-        self.next_output += 1;
-        let (item_id, content, item) = match block {
-            Block::Text => {
-                let id = item_id("msg", output);
-                let item = OutputItem::Message {
-                    id: id.clone(),
-                    role: "assistant".to_owned(),
-                    content: Vec::new(),
-                    status: Some("in_progress".to_owned()),
-                };
-                (id, Content::Text(String::new()), item)
-            }
-            Block::Reasoning => {
-                let id = item_id("rs", output);
-                let item = OutputItem::Reasoning {
-                    id: id.clone(),
-                    summary: Vec::new(),
-                    content: None,
-                    encrypted_content: None,
-                    status: Some("in_progress".to_owned()),
-                };
-                let content = Content::Reasoning {
-                    text: String::new(),
-                    summary: String::new(),
-                    origin: None,
-                };
-                (id, content, item)
-            }
-            Block::ToolCall { id, name, kind } => {
-                let (id_prefix, item) = match kind {
-                    ToolKind::Function => (
-                        "fc",
-                        OutputItem::FunctionCall {
-                            id: item_id("fc", output),
-                            call_id: id.clone(),
-                            name: name.clone(),
-                            arguments: String::new(),
-                            status: Some("in_progress".to_owned()),
-                        },
-                    ),
-                    ToolKind::Custom => (
-                        "ctc",
-                        OutputItem::CustomToolCall {
-                            id: item_id("ctc", output),
-                            call_id: id.clone(),
-                            name: name.clone(),
-                            input: String::new(),
-                            status: Some("in_progress".to_owned()),
-                        },
-                    ),
-                };
-                let content = Content::Tool {
-                    call_id: id.clone(),
-                    name: name.clone(),
-                    kind: *kind,
-                    arguments: String::new(),
-                };
-                (item_id(id_prefix, output), content, item)
-            }
-        };
+    // The place of a new item, and its id.
+    fn next(&mut self, prefix: &str) -> (usize, String) {
+        let output = self.output.len() + self.open.len();
+        (output, item_id(prefix, &self.id, output))
+    }
+
+    fn open_text(&mut self, index: u32, out: &mut Vec<Bytes>) {
+        let (output, id) = self.next("msg");
+        let item = message_item(&id, "", "in_progress");
         self.emit(
             out,
-            ServerEvent::OutputItemAdded {
-                output_index: output,
-                item,
-            },
+            "response.output_item.added",
+            json!({ "output_index": output, "item": item }),
         );
-        if matches!(content, Content::Text(_)) {
-            self.emit(
-                out,
-                ServerEvent::ContentPartAdded {
-                    item_id: item_id.clone(),
-                    output_index: output,
-                    content_index: 0,
-                    part: OutputPart::OutputText {
-                        text: String::new(),
-                        annotations: Vec::new(),
-                    },
-                },
-            );
-        }
+        self.emit(
+            out,
+            "response.content_part.added",
+            json!({ "item_id": id, "output_index": output, "content_index": 0, "part": text_part("") }),
+        );
         self.open.push(Open {
             index,
             output,
-            item_id,
+            id,
+            content: Content::Text(String::new()),
+        });
+    }
+
+    fn open_tool(&mut self, index: u32, mut call: ToolCall, out: &mut Vec<Bytes>) {
+        let wrapped = self.back.custom.contains(&call.name);
+        call.custom |= wrapped;
+        let (output, id) = self.next(if call.custom { "ctc" } else { "fc" });
+        let item = call_item(&id, &call, "in_progress", &self.back);
+        self.emit(
+            out,
+            "response.output_item.added",
+            json!({ "output_index": output, "item": item }),
+        );
+        let content = if wrapped {
+            Content::Wrapped(call)
+        } else {
+            Content::Tool(call)
+        };
+        self.open.push(Open {
+            index,
+            output,
+            id,
             content,
         });
     }
 
-    fn text_delta(&mut self, index: u32, delta: &str, out: &mut Vec<Bytes>) {
-        let Some(open) = self.find_mut(index) else {
+    fn delta(&mut self, index: u32, delta: &str, out: &mut Vec<Bytes>) {
+        let Some(open) = self.open.iter_mut().find(|open| open.index == index) else {
             return;
         };
-        let Content::Text(buffer) = &mut open.content else {
-            return;
+        let mut event = json!({ "item_id": open.id, "output_index": open.output, "delta": delta });
+        let name = match &mut open.content {
+            Content::Text(text) => {
+                text.push_str(delta);
+                if let Some(map) = event.as_object_mut() {
+                    map.insert("content_index".to_owned(), 0.into());
+                    map.insert("logprobs".to_owned(), json!([]));
+                }
+                "response.output_text.delta"
+            }
+            Content::Tool(call) => {
+                call.arguments.push_str(delta);
+                if call.custom {
+                    "response.custom_tool_call_input.delta"
+                } else {
+                    "response.function_call_arguments.delta"
+                }
+            }
+            Content::Wrapped(call) => {
+                call.arguments.push_str(delta);
+                return;
+            }
         };
-        buffer.push_str(delta);
-        let event = ServerEvent::OutputTextDelta {
-            item_id: open.item_id.clone(),
-            output_index: open.output,
-            content_index: 0,
-            delta: delta.to_owned(),
-            logprobs: Vec::new(),
-        };
-        self.emit(out, event);
+        self.emit(out, name, event);
     }
 
-    fn reasoning_delta(&mut self, index: u32, delta: &str, out: &mut Vec<Bytes>) {
-        let Some(open) = self.find_mut(index) else {
-            return;
-        };
-        let Content::Reasoning { text, .. } = &mut open.content else {
-            return;
-        };
-        text.push_str(delta);
-        let event = ServerEvent::ReasoningTextDelta {
-            item_id: open.item_id.clone(),
-            output_index: open.output,
-            content_index: 0,
-            delta: delta.to_owned(),
-        };
-        self.emit(out, event);
-    }
-
-    fn summary_delta(&mut self, index: u32, delta: &str, out: &mut Vec<Bytes>) {
-        let Some(open) = self.find_mut(index) else {
-            return;
-        };
-        let Content::Reasoning { summary, .. } = &mut open.content else {
-            return;
-        };
-        let first = summary.is_empty();
-        summary.push_str(delta);
-        let item_id = open.item_id.clone();
-        let output_index = open.output;
-        if first {
-            self.emit(
-                out,
-                ServerEvent::ReasoningSummaryPartAdded {
-                    item_id: item_id.clone(),
-                    output_index,
-                    summary_index: 0,
-                    part: SummaryPart::SummaryText {
-                        text: String::new(),
-                    },
-                },
-            );
-        }
-        self.emit(
-            out,
-            ServerEvent::ReasoningSummaryTextDelta {
-                item_id,
-                output_index,
-                summary_index: 0,
-                delta: delta.to_owned(),
-            },
-        );
-    }
-
-    fn arguments_delta(&mut self, index: u32, delta: &str, out: &mut Vec<Bytes>) {
-        let Some(open) = self.find_mut(index) else {
-            return;
-        };
-        let Content::Tool {
-            kind, arguments, ..
-        } = &mut open.content
-        else {
-            return;
-        };
-        arguments.push_str(delta);
-        let item_id = open.item_id.clone();
-        let output_index = open.output;
-        let delta = delta.to_owned();
-        let event = match kind {
-            ToolKind::Function => ServerEvent::FunctionCallArgumentsDelta {
-                item_id,
-                output_index,
-                delta,
-            },
-            ToolKind::Custom => ServerEvent::CustomToolCallInputDelta {
-                item_id,
-                output_index,
-                delta,
-            },
-        };
-        self.emit(out, event);
-    }
-
-    fn block_stop(&mut self, index: u32, out: &mut Vec<Bytes>) {
-        let Some(pos) = self.open.iter().position(|open| open.index == index) else {
+    fn close(&mut self, index: u32, out: &mut Vec<Bytes>) {
+        let Some(at) = self.open.iter().position(|open| open.index == index) else {
             return;
         };
         let Open {
             output,
-            item_id,
+            id,
             content,
             ..
-        } = self.open.remove(pos);
+        } = self.open.remove(at);
         let item = match content {
-            Content::Text(text) => self.text_done(output, item_id, text, out),
-            Content::Reasoning {
-                text,
-                summary,
-                origin,
-            } => self.reasoning_done(output, item_id, text, summary, origin.as_ref(), out),
-            Content::Tool {
-                call_id,
-                name,
-                kind,
-                arguments,
-            } => self.tool_done(output, item_id, call_id, name, kind, arguments, out),
+            Content::Text(text) => {
+                let at = json!({ "item_id": id, "output_index": output, "content_index": 0 });
+                let mut done = at.clone();
+                let mut part = at;
+                if let (Some(done), Some(part)) = (done.as_object_mut(), part.as_object_mut()) {
+                    done.insert("text".to_owned(), text.as_str().into());
+                    done.insert("logprobs".to_owned(), json!([]));
+                    part.insert("part".to_owned(), text_part(&text));
+                }
+                self.emit(out, "response.output_text.done", done);
+                self.emit(out, "response.content_part.done", part);
+                message_item(&id, &text, "completed")
+            }
+            Content::Tool(call) => self.call_done(output, &id, &call, out),
+            Content::Wrapped(mut call) => {
+                call.arguments = freeform_input(&call.arguments);
+                self.emit(
+                    out,
+                    "response.custom_tool_call_input.delta",
+                    json!({ "item_id": id, "output_index": output, "delta": call.arguments }),
+                );
+                self.call_done(output, &id, &call, out)
+            }
         };
         self.emit(
             out,
-            ServerEvent::OutputItemDone {
-                output_index: output,
-                item: item.clone(),
-            },
+            "response.output_item.done",
+            json!({ "output_index": output, "item": item }),
         );
-        self.done.push((output, item));
+        self.output.push(item);
     }
 
-    fn text_done(
+    fn call_done(
         &mut self,
-        output: u32,
-        item_id: String,
-        text: String,
+        output: usize,
+        id: &str,
+        call: &ToolCall,
         out: &mut Vec<Bytes>,
-    ) -> OutputItem {
-        let part = OutputPart::OutputText {
-            text: text.clone(),
-            annotations: Vec::new(),
-        };
-        self.emit(
-            out,
-            ServerEvent::OutputTextDone {
-                item_id: item_id.clone(),
-                output_index: output,
-                content_index: 0,
-                text,
-                logprobs: Vec::new(),
-            },
-        );
-        self.emit(
-            out,
-            ServerEvent::ContentPartDone {
-                item_id: item_id.clone(),
-                output_index: output,
-                content_index: 0,
-                part: part.clone(),
-            },
-        );
-        OutputItem::Message {
-            id: item_id,
-            role: "assistant".to_owned(),
-            content: vec![part],
-            status: Some("completed".to_owned()),
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the fields of one wire item"
-    )]
-    fn tool_done(
-        &mut self,
-        output: u32,
-        item_id: String,
-        call_id: String,
-        name: String,
-        kind: ToolKind,
-        arguments: String,
-        out: &mut Vec<Bytes>,
-    ) -> OutputItem {
-        match kind {
-            ToolKind::Function => {
-                self.emit(
-                    out,
-                    ServerEvent::FunctionCallArgumentsDone {
-                        item_id: item_id.clone(),
-                        output_index: output,
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                    },
-                );
-                OutputItem::FunctionCall {
-                    id: item_id,
-                    call_id,
-                    name,
-                    arguments,
-                    status: Some("completed".to_owned()),
-                }
-            }
-            ToolKind::Custom => {
-                self.emit(
-                    out,
-                    ServerEvent::CustomToolCallInputDone {
-                        item_id: item_id.clone(),
-                        output_index: output,
-                        input: arguments.clone(),
-                    },
-                );
-                OutputItem::CustomToolCall {
-                    id: item_id,
-                    call_id,
-                    name,
-                    input: arguments,
-                    status: Some("completed".to_owned()),
-                }
-            }
-        }
-    }
-
-    fn reasoning_done(
-        &mut self,
-        output: u32,
-        item_id: String,
-        text: String,
-        summary: String,
-        origin: Option<&Origin>,
-        out: &mut Vec<Bytes>,
-    ) -> OutputItem {
-        let mut summary_parts = Vec::new();
-        if !summary.is_empty() {
-            self.emit(
-                out,
-                ServerEvent::ReasoningSummaryTextDone {
-                    item_id: item_id.clone(),
-                    output_index: output,
-                    summary_index: 0,
-                    text: summary.clone(),
-                },
-            );
-            let part = SummaryPart::SummaryText { text: summary };
-            self.emit(
-                out,
-                ServerEvent::ReasoningSummaryPartDone {
-                    item_id: item_id.clone(),
-                    output_index: output,
-                    summary_index: 0,
-                    part: part.clone(),
-                },
-            );
-            summary_parts.push(part);
-        }
-        let content = if text.is_empty() {
-            None
+    ) -> Value {
+        let item = call_item(id, call, "completed", &self.back);
+        let (name, key) = if call.custom {
+            ("response.custom_tool_call_input.done", "input")
         } else {
-            self.emit(
-                out,
-                ServerEvent::ReasoningTextDone {
-                    item_id: item_id.clone(),
-                    output_index: output,
-                    content_index: 0,
-                    text: text.clone(),
-                },
-            );
-            Some(vec![ReasoningTextPart::ReasoningText { text }])
+            ("response.function_call_arguments.done", "arguments")
         };
-        OutputItem::Reasoning {
-            id: item_id,
-            summary: summary_parts,
-            content,
-            encrypted_content: Some(sealed_origin(origin)),
-            status: Some("completed".to_owned()),
+        let mut event = json!({ "item_id": id, "output_index": output, "name": item.get("name") });
+        if let Some(map) = event.as_object_mut() {
+            map.insert(key.to_owned(), call.arguments.as_str().into());
         }
-    }
-
-    fn fail(&mut self, body: &ErrorBody, out: &mut Vec<Bytes>) {
-        self.finished = true;
-        if !self.started {
-            out.push(body.sse(Api::Responses));
-            return;
-        }
-        let value: Option<Value> = serde_json::from_slice(&body.json(Api::Responses)).ok();
-        let code = value
-            .as_ref()
-            .and_then(|value| value.pointer("/error/code"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let error = WireError {
-            code,
-            message: Some(body.message.clone()),
-        };
-        let response = response_object(
-            &self.id,
-            &self.model,
-            State::Failed(error),
-            self.sorted_output(),
-            self.usage.as_ref(),
-        );
-        self.emit(out, ServerEvent::Failed { response });
+        self.emit(out, name, event);
+        item
     }
 }

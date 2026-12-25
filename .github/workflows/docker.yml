@@ -8,7 +8,6 @@ on:
       - "**/Cargo.toml"
       - Cargo.lock
       - rust-toolchain.toml
-      - ui/**
       - .github/workflows/docker.yml
   push:
     branches: [main]
@@ -18,7 +17,6 @@ on:
       - "**/Cargo.toml"
       - Cargo.lock
       - rust-toolchain.toml
-      - ui/**
       - .github/workflows/docker.yml
 
 permissions: {}

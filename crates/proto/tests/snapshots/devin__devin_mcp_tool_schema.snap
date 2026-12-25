@@ -1,5 +1,0 @@
----
-source: crates/proto/tests/devin.rs
-expression: new
----
-{"type":"object","properties":{"tasks":{"type":"array","minItems":1,"items":{"type":"object","properties":{"title":{"type":"string","minLength":1},"due":{"anyOf":[{"type":"string","format":"date"},{"type":"null"}],"description":"Due date, or null to clear it."},"tags":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]},"priority":{"anyOf":[{"type":"integer","minimum":1,"maximum":3},{"type":"string","maxLength":8}]},"notes":{"type":"string"}},"required":["title"],"additionalProperties":false}}},"required":["tasks"],"additionalProperties":false}

@@ -8,37 +8,24 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
-axum = "0.8.9"
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "http2", "query", "tokio"] }
 base64 = "0.23.1"
-bytes = "1.12.1"
-clap = { version = "4.6.7", features = ["derive", "env"] }
-crossterm = { version = "0.29.0", features = ["bracketed-paste", "event-stream"] }
 futures-util = "0.3.34"
 getrandom = "0.4.3"
-http = "1.5.0"
-jiff = "1.0.0"
+jiff = { version = "1.0.0", features = ["tzdb-bundle-always"] }
 proto = { path = "../proto" }
-ratatui = "0.30.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2", "json"] }
-rpassword = "7.5.5"
+qrcodegen = "1.8.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2", "json", "form"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = "0.11.1"
-terminal-colorsaurus = "1.0.3"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "rt", "io-util"] }
-toml = "1.2.1"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }
-unicode-segmentation = "1.13.3"
-unicode-width = "0.2.3"
-url = "2.5.9"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+toml_edit = "0.25.0"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-insta = "1.49.0"
-tower = { version = "0.5.3", features = ["util"] }
 tokio = { version = "1.54.1", features = ["test-util"] }
