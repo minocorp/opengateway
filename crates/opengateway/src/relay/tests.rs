@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::to_bytes;
@@ -110,8 +111,13 @@ impl Drop for Lab {
 
 impl Lab {
     async fn new(name: &str, accounts: &[(&str, Kind)]) -> Self {
-        let folder =
-            std::env::temp_dir().join(format!("opengateway-relay-{name}-{}", std::process::id()));
+        // A writer that has not ended yet may still write into the folder of the lab before.
+        static LABS: AtomicUsize = AtomicUsize::new(0);
+        let lab = LABS.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!(
+            "opengateway-relay-{name}-{}-{lab}",
+            std::process::id()
+        ));
         drop(std::fs::remove_dir_all(&folder));
         let vendor_state = Arc::new(Vendor::default());
         let router = Router::new()
@@ -599,6 +605,20 @@ async fn a_stand_in_that_finds_the_question_too_long_lets_claude_code_shorten_it
 }
 
 #[tokio::test]
+async fn a_stand_in_that_finds_the_question_too_long_lets_codex_shorten_it() {
+    let lab = Lab::new("codex-stand-in-long", &[("P", Kind::AnthropicKey)]).await;
+    let list = json!({ "data": [{ "id": "claude-opus-5-6" }] });
+    let long = json!({ "type": "error", "error": { "type": "invalid_request_error",
+        "message": "prompt is too long: 1000001 tokens > 1000000 maximum" } });
+    lab.script("P", vec![refuses(200, &list), refuses(400, &long)]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let (status, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert_eq!(status, 400);
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["error"]["code"], "context_length_exceeded");
+}
+
+#[tokio::test]
 async fn a_model_list_that_fails_once_does_not_rule_the_account_out() {
     let lab = Lab::new("list", &[("A", Kind::ClaudePlan), ("C", Kind::ChatGptPlan)]).await;
     lab.script("A", vec![is_used_up()]);
@@ -685,6 +705,137 @@ async fn stopping_ends_running_answers_in_the_agents_error_form() {
     assert_eq!(status, 200);
     assert!(text.contains("begun"), "{text}");
     assert!(text.contains("event: error"), "{text}");
+}
+
+fn is_not_included(model: &str) -> Reply {
+    let words =
+        format!("The '{model}' model is not supported when using Codex with a ChatGPT account.");
+    refuses(400, &json!({ "detail": words }))
+}
+
+const TWO_CHATGPT: [(&str, Kind); 3] = [
+    ("C", Kind::ChatGptPlan),
+    ("D", Kind::ChatGptPlan),
+    ("A", Kind::AnthropicKey),
+];
+
+#[tokio::test]
+async fn a_model_one_plan_lacks_is_asked_of_the_next_plan_and_of_no_other_vendor() {
+    let lab = Lab::new("included", &TWO_CHATGPT).await;
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    lab.script(
+        "C",
+        vec![is_not_included("gpt-x"), is_not_included("gpt-x")],
+    );
+    lab.script("D", vec![gpt_says("from D"), is_not_included("gpt-x")]);
+    let (_, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert!(text.contains("from D"), "{text}");
+    let (status, text) = lab
+        .ask(Api::Responses, &[("user-agent", "codex")], &body)
+        .await;
+    assert_eq!(status, 400);
+    assert!(text.contains("is not supported"), "{text}");
+    assert_eq!(lab.asked(), ["C", "D", "C", "D"]);
+    assert!(
+        lab.relay
+            .book
+            .view()
+            .accounts
+            .iter()
+            .all(|a| a.outs.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn a_model_that_steps_in_and_is_gone_gives_way_to_the_next_of_the_list() {
+    let accounts = [("A", Kind::ClaudePlan), ("C", Kind::ChatGptPlan)];
+    let lab = Lab::new("gone", &accounts).await;
+    let list = json!({ "models": [{ "slug": "gpt-old" }, { "slug": "gpt-new" }] });
+    lab.script("A", vec![is_used_up()]);
+    lab.script(
+        "C",
+        vec![
+            refuses(200, &list),
+            is_not_included("gpt-old"),
+            gpt_says("new"),
+        ],
+    );
+    let (_, text) = lab.claude().await;
+    assert!(text.contains("new"), "{text}");
+    assert_eq!(lab.last_seen().json()["model"], "gpt-new");
+}
+
+fn is_too_much() -> Reply {
+    let words = "Usage credits are required for long context requests.";
+    refuses(
+        429,
+        &json!({ "type": "error", "error": { "type": "rate_limit_error", "message": words } }),
+    )
+}
+
+#[tokio::test]
+async fn more_context_than_a_plan_has_benches_nobody() {
+    let lab = Lab::new("context", &[("A", Kind::ClaudePlan)]).await;
+    lab.script("A", vec![is_too_much(), claude_says("short again")]);
+    let (status, text) = lab.claude().await;
+    assert_eq!(status, 429);
+    assert!(text.contains("required for long context"), "{text}");
+    let (_, text) = lab.claude().await;
+    assert!(text.contains("short again"), "{text}");
+}
+
+#[tokio::test]
+async fn more_context_than_a_plan_has_can_be_read_by_another_vendor() {
+    let lab = Lab::new("context-elsewhere", &PLANS).await;
+    lab.script("A", vec![is_too_much()]);
+    lab.script("B", vec![is_too_much()]);
+    let list = json!({ "models": [{ "slug": "gpt-x" }] });
+    lab.script("C", vec![refuses(200, &list), gpt_says("from C")]);
+    let (_, text) = lab.claude().await;
+    assert!(text.contains("from C"), "{text}");
+}
+
+#[tokio::test]
+async fn a_model_one_plan_lacks_waits_for_the_plan_that_may_have_it() {
+    let accounts = [("C", Kind::ChatGptPlan), ("D", Kind::ChatGptPlan)];
+    let lab = Lab::new("lacks", &accounts).await;
+    let until = crate::now() / 1_000 + 7_200;
+    let limit = json!({ "error": { "type": "usage_limit_reached", "resets_at": until } });
+    lab.script("C", vec![is_not_included("gpt-x")]);
+    lab.script("D", vec![refuses(429, &limit)]);
+    let body = json!({ "model": "gpt-x", "stream": true, "input": "hi" });
+    let (status, text) = lab.ask(Api::Responses, &CODEX, &body).await;
+    assert_eq!(status, 429);
+    assert!(text.contains("ChatGPT D is back first"), "{text}");
+    assert!(text.contains("ChatGPT C says: The 'gpt-x' model"), "{text}");
+}
+
+#[tokio::test]
+async fn a_limit_of_one_model_is_not_called_the_limit_of_the_plan() {
+    let lab = Lab::new("one-model", &[("A", Kind::ClaudePlan)]).await;
+    let mut refused = is_used_up();
+    refused.headers.retain(|(name, _)| !name.ends_with("claim"));
+    refused.headers.push((
+        "anthropic-ratelimit-unified-representative-claim",
+        "seven_day_opus".to_owned(),
+    ));
+    lab.script("A", vec![refused]);
+    let (_, text) = lab.claude().await;
+    let words = "claude-x is used up, other models still answer. Claude A is back first";
+    assert!(text.contains(words), "{text}");
+}
+
+#[tokio::test]
+async fn a_sign_in_refused_at_the_list_of_models_is_no_outage() {
+    let accounts = [("A", Kind::ClaudePlan), ("C", Kind::ChatGptPlan)];
+    let lab = Lab::new("list-refused", &accounts).await;
+    lab.script("A", vec![is_used_up()]);
+    let refused = || refuses(401, &json!({ "detail": "Unauthorized" }));
+    lab.script("C", vec![refused(), refused()]);
+    let (status, text) = lab.claude().await;
+    assert_eq!(status, 429);
+    assert!(text.contains("ChatGPT C needs a new sign-in"), "{text}");
+    assert_eq!(lab.asked(), ["A", "C", "C"]);
 }
 
 #[test]

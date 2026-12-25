@@ -298,6 +298,36 @@ curl -sSf -o /dev/null -A codex_exec/1 -H "Authorization: Bearer $key" \
 }
 
 #[tokio::test]
+async fn joining_says_what_is_half_done_and_what_must_not_be_published() {
+    let lab = Lab::new("half").await;
+    let home = lab.folder.join("home");
+    let codex = home.join(".codex/config.toml");
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::os::unix::fs::symlink("/dev/null/nowhere", &codex).unwrap();
+    let (ran, said) = lab.paste("sh", &lab.line(), &[]).await;
+    assert!(!ran);
+    assert!(
+        said.contains("Claude Code is set up, Codex is not."),
+        "{said}"
+    );
+    std::fs::remove_file(&codex).unwrap();
+
+    let git = |words: &[&str]| {
+        let ran = Command::new("git").current_dir(&home).args(words).status();
+        assert!(ran.unwrap().success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", ".claude/settings.json"]);
+    let (ran, said) = lab.paste("sh", &lab.line(), &[]).await;
+    assert!(ran, "{said}");
+    assert!(
+        said.contains(".claude/settings.json is kept in git"),
+        "{said}"
+    );
+    assert!(!said.contains("config.toml is kept in git"), "{said}");
+}
+
+#[tokio::test]
 async fn an_offered_name_that_was_taken_meanwhile_does_not_matter() {
     let mut lab = Lab::new("offered").await;
     lab.sign_in().await;

@@ -1,12 +1,12 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::types::{Answer, AnswerItem, Error};
+use super::types::{Action, Annotation, Answer, AnswerItem, Error};
 use crate::error::{DecodeError, ErrorBody, ErrorKind};
 use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
-    Decoded, Format, Input, Item, Media, Output, Part, Response, StopReason, Tool, ToolCall,
-    ToolChoice, ToolResult, call_id,
+    Decoded, Format, Input, Item, Media, Output, Page, Part, Response, Search, Searched,
+    StopReason, TOOL_SEARCH, Tool, ToolCall, ToolChoice, ToolResult, call_id,
 };
 
 pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
@@ -88,6 +88,7 @@ fn text_config(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
 
 fn tool(raw: &RawValue, space: Option<&str>, out: &mut Decoded) -> Result<(), DecodeError> {
     let mut tool = Fields::new(raw.get(), "tools.")?;
+    tool.ignore(&["defer_loading"]);
     let input = match tool.kind()?.as_str() {
         "function" => Input::Json {
             schema: tool.take("parameters")?,
@@ -105,11 +106,15 @@ fn tool(raw: &RawValue, space: Option<&str>, out: &mut Decoded) -> Result<(), De
             tool.finish(&mut out.dropped);
             return Ok(());
         }
+        TOOL_SEARCH if space.is_none() => return tool_search(tool, out),
         // These run at OpenAI.
         // https://platform.openai.com/docs/guides/tools
-        kind @ ("web_search" | "web_search_preview" | "file_search" | "code_interpreter"
-        | "image_generation" | "mcp") => {
-            out.dropped.insert(format!("tools.{kind}"));
+        "web_search" | "web_search_2025_08_26" | "web_search_preview" => {
+            out.request.search = Some(Search::OpenAi(raw.to_owned()));
+            return Ok(());
+        }
+        kind @ ("file_search" | "code_interpreter" | "image_generation" | "mcp") => {
+            out.hosted.push(kind.to_owned());
             return Ok(());
         }
         other => return Err(DecodeError::unsupported(format!("tool type `{other}`"))),
@@ -126,6 +131,38 @@ fn tool(raw: &RawValue, space: Option<&str>, out: &mut Decoded) -> Result<(), De
         input,
     });
     Ok(())
+}
+
+// Run at OpenAI it only finds tools that are declared, and those are all offered from the start.
+fn tool_search(mut tool: Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> {
+    if tool.take::<String>("execution")?.as_deref() != Some("client") {
+        out.dropped.insert(format!("tools.{TOOL_SEARCH}"));
+        return Ok(());
+    }
+    out.searches_tools = true;
+    out.request.declare(Tool {
+        name: TOOL_SEARCH.to_owned(),
+        description: tool.take("description")?,
+        input: Input::Json {
+            schema: tool.take("parameters")?,
+            strict: false,
+        },
+    });
+    tool.finish(&mut out.dropped);
+    Ok(())
+}
+
+fn found_tools(raws: &[&RawValue], out: &mut Decoded) -> Result<Vec<Part>, DecodeError> {
+    let mut parts = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let name: String = Fields::new(raw.get(), "tools.")?.need("name")?;
+        parts.push(Part::Text(format!("Now available: {name}")));
+        tool(raw, None, out)?;
+    }
+    if parts.is_empty() {
+        parts.push(Part::Text("No tool was found.".to_owned()));
+    }
+    Ok(parts)
 }
 
 fn join(space: &str, name: &str, out: &mut Decoded) -> String {
@@ -185,13 +222,52 @@ fn item(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
             }));
         }
         "function_call_output" | "custom_tool_call_output" => {
+            let mut parts = content(item.need("output")?, &mut out.dropped)?;
+            if let Some(id) = item.take("call_id")? {
+                out.request.items.push(Item::ToolResult(ToolResult {
+                    id,
+                    parts,
+                    is_error: false,
+                    custom: kind == "custom_tool_call_output",
+                }));
+            } else {
+                // Codex brings goals and what an editor shows as results of calls never made.
+                // https://github.com/openai/codex/blob/main/codex-rs/core/src/context/world_state/additional_context.rs
+                let name: String = item.need("name")?;
+                let name = match item.take::<String>("namespace")? {
+                    Some(space) => format!("{space}.{name}"),
+                    None => name,
+                };
+                parts.insert(0, Part::Text(format!("Output of {name}:")));
+                out.request.items.push(Item::User(parts));
+            }
+        }
+        "tool_search_call" => {
+            item.ignore(&["execution"]);
+            let arguments: &RawValue = item.need("arguments")?;
+            out.request.items.push(Item::ToolCall(ToolCall {
+                id: item.need("call_id")?,
+                name: TOOL_SEARCH.to_owned(),
+                arguments: arguments.get().to_owned(),
+                custom: false,
+            }));
+        }
+        "tool_search_output" => {
+            item.ignore(&["execution"]);
             let result = ToolResult {
                 id: item.need("call_id")?,
-                parts: content(item.need("output")?, &mut out.dropped)?,
+                parts: found_tools(&item.need::<Vec<&RawValue>>("tools")?, out)?,
                 is_error: false,
-                custom: kind == "custom_tool_call_output",
+                custom: false,
             };
             out.request.items.push(Item::ToolResult(result));
+        }
+        // The text names who wrote it and to whom.
+        // https://github.com/openai/codex/blob/main/codex-rs/core/src/session_prefix.rs
+        "agent_message" => {
+            item.ignore(&["author", "recipient"]);
+            let parts = content(item.need("content")?, &mut out.dropped)?;
+            out.request.items.push(Item::User(parts));
         }
         "additional_tools" => {
             item.ignore(&["role"]);
@@ -201,16 +277,11 @@ fn item(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
         }
         // A search OpenAI ran; its findings are in the answer that follows it.
         "web_search_call" => {
-            #[derive(Default, Deserialize)]
-            struct Action {
-                query: Option<String>,
-                url: Option<String>,
-            }
-            let action: Action = item.take("action")?.unwrap_or_default();
-            let what = action.query.or(action.url).unwrap_or_default();
-            out.request
-                .items
-                .push(Item::Assistant(format!("(searched the web: {what})")));
+            let what = item.take::<Action>("action")?.and_then(words);
+            out.request.items.push(Item::Assistant(match what {
+                Some(what) => format!("(searched the web: {what})"),
+                None => "(searched the web)".to_owned(),
+            }));
         }
         other => return Err(DecodeError::unsupported(format!("input item `{other}`"))),
     }
@@ -266,6 +337,9 @@ fn content(raw: &RawValue, dropped: &mut Dropped) -> Result<Vec<Part>, DecodeErr
                     title: part.take("filename")?,
                 }
             }
+            "encrypted_content" => {
+                return Err(DecodeError::unsupported("a message that OpenAI sealed"));
+            }
             other => return Err(DecodeError::unsupported(format!("content part `{other}`"))),
         });
         part.finish(dropped);
@@ -298,11 +372,13 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
     let mut output = Vec::new();
     let mut refused = false;
     let mut called = false;
+    let mut searched = Searched::default();
     for item in answer.output {
         match item.kind.as_str() {
             "message" => {
                 for part in item.content.unwrap_or_default() {
                     refused |= part.refusal.is_some();
+                    cite(&mut searched, part.annotations);
                     output.extend(part.text.or(part.refusal).map(Output::Text));
                 }
             }
@@ -310,9 +386,13 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
                 called = true;
                 output.push(Output::ToolCall(tool_call(item)));
             }
+            "web_search_call" => searched.queries.extend(item.action.and_then(query)),
             "reasoning" => {}
             other => return Err(DecodeError::unsupported(format!("answer item `{other}`"))),
         }
+    }
+    if !searched.queries.is_empty() {
+        output.push(Output::Searched(searched));
     }
     let incomplete = (answer.status.as_deref() == Some("incomplete")).then(|| {
         answer
@@ -327,6 +407,31 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
         stop: stop(incomplete, refused, called),
         usage: answer.usage.map_or_default(Into::into),
     })
+}
+
+fn words(action: Action) -> Option<String> {
+    let queries = action.queries.filter(|queries| !queries.is_empty());
+    queries
+        .map(|queries| queries.join(", "))
+        .or(action.query)
+        .or(action.url)
+}
+
+// Opening a page or looking through it belongs to the search before it.
+// https://developers.openai.com/api/docs/guides/tools-web-search
+pub(super) fn query(action: Action) -> Option<String> {
+    (action.kind == "search").then(|| words(action).unwrap_or_default())
+}
+
+pub(super) fn cite(searched: &mut Searched, annotations: Option<Vec<Annotation>>) {
+    for annotation in annotations.unwrap_or_default() {
+        if let Some(url) = annotation.url
+            && searched.pages.iter().all(|page| page.url != url)
+        {
+            let title = annotation.title.unwrap_or_else(|| url.clone());
+            searched.pages.push(Page { url, title });
+        }
+    }
 }
 
 pub(super) fn tool_call(item: AnswerItem) -> ToolCall {
@@ -344,7 +449,7 @@ pub(super) fn stop(incomplete: Option<String>, refused: bool, called: bool) -> S
     match incomplete {
         Some(reason) if reason == "content_filter" => StopReason::ContentFilter,
         Some(_) => StopReason::MaxTokens,
-        None if refused => StopReason::Refusal,
+        None if refused => StopReason::Refusal(None),
         None if called => StopReason::ToolUse,
         None => StopReason::EndTurn,
     }
@@ -362,7 +467,7 @@ pub(super) fn error_body(error: Option<Error>) -> ErrorBody {
         Some("context_length_exceeded") => {
             return ErrorBody::new(
                 400,
-                ErrorKind::InvalidRequest,
+                ErrorKind::TooLong,
                 format!("prompt is too long: {message}"),
             );
         }

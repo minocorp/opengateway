@@ -3,10 +3,13 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use super::decode::{error_body, stop, tool_call};
-use super::encode::{call_item, freeform_input, item_id, message_item, response_object, text_part};
+use super::decode::{cite, error_body, query, stop, tool_call};
+use super::encode::{
+    call_item, call_prefix, freeform_input, item_id, message_item, response_object, search_item,
+    text_part,
+};
 use super::types::{AnswerItem, Error, StreamEvent};
-use crate::ir::{Event, StopReason, ToolCall, Usage};
+use crate::ir::{Event, Searched, StopReason, ToolCall, Usage};
 use crate::translate::Back;
 use crate::{
     Api,
@@ -29,6 +32,7 @@ pub(crate) struct Decoder {
     called: bool,
     refused: bool,
     finished: bool,
+    searched: Searched,
 }
 
 impl Decoder {
@@ -99,6 +103,9 @@ impl Decoder {
                 for index in 0..self.blocks.len() {
                     self.close(index, &mut out);
                 }
+                if !self.searched.queries.is_empty() {
+                    out.push(Event::Searched(std::mem::take(&mut self.searched)));
+                }
                 if let Some(usage) = response.usage {
                     out.push(Event::Usage(Usage::from(usage)));
                 }
@@ -137,6 +144,7 @@ impl Decoder {
             "message" => {
                 for (content, part) in (0..).zip(item.content.unwrap_or_default()) {
                     self.refused |= part.refusal.is_some();
+                    cite(&mut self.searched, part.annotations);
                     if let Some(text) = part.text.or(part.refusal) {
                         let index = self.open_text((output, content), out);
                         self.complete(index, text, out);
@@ -150,6 +158,7 @@ impl Decoder {
                 self.fill(index, whole, out);
                 self.close(index, out);
             }
+            "web_search_call" => self.searched.queries.extend(item.action.and_then(query)),
             "reasoning" => {}
             other => return Err(DecodeError::unsupported(format!("answer item `{other}`"))),
         }
@@ -238,6 +247,7 @@ enum Content {
     Tool(ToolCall),
     // A freeform call whose text is still inside the vendor's JSON arguments.
     Wrapped(ToolCall),
+    ToolSearch(ToolCall),
 }
 
 #[derive(Debug)]
@@ -302,6 +312,7 @@ impl Encoder {
             }
             Event::Delta { index, text } => self.delta(index, &text, out),
             Event::Stop { index } => self.close(index, out),
+            Event::Searched(searched) => self.searched(&searched, out),
             Event::Usage(usage) => self.usage = Some(usage),
             Event::End(stop) => self.stop = Some(stop),
             Event::Error(error) => self.fail(&error, out),
@@ -330,16 +341,21 @@ impl Encoder {
         if self.finished {
             return;
         }
-        let Some(stop) = self.stop else {
+        let Some(stop) = self.stop.take() else {
             self.fail(&ErrorBody::broke_off(), out);
             return;
         };
         while let Some(index) = self.open.first().map(|open| open.index) {
             self.close(index, out);
         }
+        if let StopReason::Refusal(Some(words)) = &stop {
+            self.open_text(0, out);
+            self.delta(0, words, out);
+            self.close(0, out);
+        }
         self.finished = true;
         let output: Vec<_> = self.output.values().collect();
-        let response = response_object(&self.id, &self.model, Some(stop), &output, self.usage);
+        let response = response_object(&self.id, &self.model, Some(&stop), &output, self.usage);
         let name = response
             .get("status")
             .and_then(Value::as_str)
@@ -399,7 +415,7 @@ impl Encoder {
     fn open_tool(&mut self, index: u32, mut call: ToolCall, out: &mut Vec<Bytes>) {
         let wrapped = self.back.custom.contains(&call.name);
         call.custom |= wrapped;
-        let (output, id) = self.next(if call.custom { "ctc" } else { "fc" });
+        let (output, id) = self.next(call_prefix(&call, &self.back));
         let item = call_item(&id, &call, "in_progress", &self.back);
         self.emit(
             out,
@@ -408,6 +424,8 @@ impl Encoder {
         );
         let content = if wrapped {
             Content::Wrapped(call)
+        } else if self.back.is_tool_search(&call) {
+            Content::ToolSearch(call)
         } else {
             Content::Tool(call)
         };
@@ -441,7 +459,7 @@ impl Encoder {
                     "response.function_call_arguments.delta"
                 }
             }
-            Content::Wrapped(call) => {
+            Content::Wrapped(call) | Content::ToolSearch(call) => {
                 call.arguments.push_str(delta);
                 return;
             }
@@ -474,6 +492,7 @@ impl Encoder {
                 message_item(&id, &text, "completed")
             }
             Content::Tool(call) => self.call_done(output, &id, &call, out),
+            Content::ToolSearch(call) => call_item(&id, &call, "completed", &self.back),
             Content::Wrapped(mut call) => {
                 call.arguments = freeform_input(&call.arguments);
                 self.emit(
@@ -489,6 +508,15 @@ impl Encoder {
             "response.output_item.done",
             json!({ "output_index": output, "item": item }),
         );
+        self.output.insert(output, item);
+    }
+
+    fn searched(&mut self, searched: &Searched, out: &mut Vec<Bytes>) {
+        let (output, id) = self.next("ws");
+        let item = search_item(&id, searched);
+        for name in ["response.output_item.added", "response.output_item.done"] {
+            self.emit(out, name, json!({ "output_index": output, "item": item }));
+        }
         self.output.insert(output, item);
     }
 

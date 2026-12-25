@@ -5,8 +5,8 @@ use super::types::{Answer, stop_reason};
 use crate::error::DecodeError;
 use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
-    Decoded, Format, Input, Item, Media, Output, Part, Response, Tool, ToolCall, ToolChoice,
-    ToolResult, call_id,
+    Decoded, Format, Input, Item, Media, Output, Part, Response, Search, Tool, ToolCall,
+    ToolChoice, ToolResult, call_id,
 };
 
 pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
@@ -182,6 +182,9 @@ fn assistant(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
                     out.reasoning = true;
                     return Ok(());
                 }
+                "advisor_tool_result" => return advice(&mut block, out),
+                "web_search_tool_result" => return found(&mut block, out),
+                "server_tool_use" => return hosted_call(&mut block, out),
                 other => {
                     return Err(DecodeError::unsupported(format!(
                         "assistant block `{other}`"
@@ -194,6 +197,66 @@ fn assistant(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
         |text| whole = Some(text),
     )?;
     out.request.items.extend(whole.map(Item::Assistant));
+    Ok(())
+}
+
+fn hosted_call(block: &mut Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> {
+    #[derive(Deserialize)]
+    struct Asked {
+        query: String,
+    }
+    match block.need::<String>("name")?.as_str() {
+        "advisor" => {
+            out.dropped.insert("content.server_tool_use".to_owned());
+        }
+        "web_search" => {
+            let asked: Asked = block.need("input")?;
+            let item = Item::Assistant(format!("(searched the web: {})", asked.query));
+            out.request.items.push(item);
+        }
+        other => return Err(DecodeError::unsupported(format!("a call of `{other}`"))),
+    }
+    Ok(())
+}
+
+// What the pages say is sealed for Anthropic; a search that failed brings no list.
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool
+fn found(block: &mut Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> {
+    #[derive(Deserialize)]
+    struct Found {
+        url: String,
+        title: String,
+    }
+    let content: &RawValue = block.need("content")?;
+    let text = if content.get().starts_with('[') {
+        let pages: Vec<Found> = serde_json::from_str(content.get())?;
+        let pages: Vec<String> = pages
+            .iter()
+            .map(|page| format!("{} {}", page.title, page.url))
+            .collect();
+        out.dropped.insert("content.encrypted_content".to_owned());
+        format!("(found: {})", pages.join(", "))
+    } else {
+        "(the search failed)".to_owned()
+    };
+    out.request.items.push(Item::Assistant(text));
+    Ok(())
+}
+
+// Some advisors seal their advice, and only Anthropic can open it.
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool
+fn advice(block: &mut Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> {
+    #[derive(Deserialize)]
+    struct Advice {
+        text: Option<String>,
+    }
+    let advice: Advice = block.need("content")?;
+    if let Some(text) = advice.text {
+        let item = Item::Assistant(format!("(asked an advisor: {text})"));
+        out.request.items.push(item);
+    } else {
+        out.dropped.insert("content.advisor_tool_result".to_owned());
+    }
     Ok(())
 }
 
@@ -321,25 +384,45 @@ fn tool(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
     tool.ignore(&["cache_control", "defer_loading"]);
     let kind = tool.kind()?;
     if !kind.is_empty() && kind != "custom" {
-        // These run at Anthropic; the other tools Anthropic defines run in the agent.
-        // https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools
-        let hosted = ["web_search", "web_fetch", "code_execution", "tool_search"];
-        if hosted.iter().any(|prefix| kind.starts_with(prefix)) {
-            out.dropped.insert(format!("tools.{kind}"));
-            return Ok(());
-        }
-        return Err(DecodeError::unsupported(format!("tool type `{kind}`")));
+        return hosted(&kind, tool, out);
+    }
+    // Anthropic lets a strict schema leave properties optional, which OpenAI refuses.
+    // https://developers.openai.com/api/docs/guides/function-calling
+    if tool.take("strict")? == Some(true) {
+        out.dropped.insert("tools.strict".to_owned());
     }
     let declared = Tool {
         name: tool.need("name")?,
         description: tool.take("description")?,
         input: Input::Json {
             schema: Some(tool.need("input_schema")?),
-            strict: tool.take("strict")?.unwrap_or(false),
+            strict: false,
         },
     };
     tool.finish(&mut out.dropped);
     out.request.declare(declared);
+    Ok(())
+}
+
+// These run at Anthropic; the other tools Anthropic defines run in the agent.
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools
+fn hosted(kind: &str, mut tool: Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> {
+    let is = |names: &[&str]| names.iter().any(|name| kind.starts_with(name));
+    if is(&["web_search"]) {
+        tool.ignore(&["name"]);
+        out.request.search = Some(Search::Anthropic {
+            allowed_domains: tool.take("allowed_domains")?,
+            blocked_domains: tool.take("blocked_domains")?,
+            user_location: tool.take("user_location")?,
+        });
+        tool.finish(&mut out.dropped);
+    } else if is(&["web_fetch", "code_execution"]) {
+        out.hosted.push(kind.to_owned());
+    } else if is(&["tool_search", "advisor"]) {
+        out.dropped.insert(format!("tools.{kind}"));
+    } else {
+        return Err(DecodeError::unsupported(format!("tool type `{kind}`")));
+    }
     Ok(())
 }
 
@@ -385,7 +468,7 @@ pub(crate) fn response(body: &[u8]) -> Result<Response, DecodeError> {
         id: answer.id,
         model: answer.model,
         output,
-        stop: stop_reason(&stop),
+        stop: stop_reason(&stop, answer.stop_details),
         usage: answer.usage.into(),
     })
 }

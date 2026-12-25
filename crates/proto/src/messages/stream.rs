@@ -3,9 +3,9 @@ use std::collections::{BTreeSet, VecDeque};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use super::encode::usage;
-use super::types::{Error, StreamEvent, stop_reason, stop_reason_name};
-use crate::ir::{Event, StopReason, Usage, call_id};
+use super::encode::{search_id, search_result, usage};
+use super::types::{Error, StreamEvent, stop_details, stop_reason, stop_reason_name};
+use crate::ir::{Event, Searched, StopReason, Usage, call_id};
 use crate::{
     Api,
     error::{DecodeError, ErrorBody, ErrorKind},
@@ -91,8 +91,10 @@ impl Decoder {
                     wire.merge_into(&mut self.usage);
                     out.push(Event::Usage(self.usage));
                 }
-                if let Some(reason) = event.delta.and_then(|delta| delta.stop_reason) {
-                    out.push(Event::End(stop_reason(&reason)));
+                if let Some(delta) = event.delta
+                    && let Some(reason) = delta.stop_reason
+                {
+                    out.push(Event::End(stop_reason(&reason, delta.stop_details)));
                 }
             }
             "error" => {
@@ -138,6 +140,8 @@ pub(crate) struct Encoder {
     blocks: VecDeque<Block>,
     stop: Option<StopReason>,
     usage: Usage,
+    id: String,
+    searches: usize,
 }
 
 impl Encoder {
@@ -173,6 +177,7 @@ impl Encoder {
                 }
                 self.close(out);
             }
+            Event::Searched(searched) => self.searched(&searched, out),
             Event::Usage(usage) => self.usage = usage,
             Event::End(stop) => self.stop = Some(stop),
             Event::Error(error) => self.fail(&error, out),
@@ -190,7 +195,7 @@ impl Encoder {
         if self.finished {
             return;
         }
-        let Some(stop) = self.stop else {
+        let Some(stop) = self.stop.take() else {
             self.fail(&ErrorBody::broke_off(), out);
             return;
         };
@@ -199,11 +204,14 @@ impl Encoder {
         }
         self.close(out);
         self.finished = true;
-        let delta = json!({ "stop_reason": stop_reason_name(stop), "stop_sequence": null });
+        let mut delta = json!({ "stop_reason": stop_reason_name(&stop), "stop_sequence": null });
+        if let (Some(details), Some(map)) = (stop_details(&stop), delta.as_object_mut()) {
+            map.insert("stop_details".to_owned(), details);
+        }
         emit(
             out,
             "message_delta",
-            json!({ "delta": delta, "usage": usage(self.usage) }),
+            json!({ "delta": delta, "usage": usage(self.usage, self.searches) }),
         );
         emit(out, "message_stop", json!({}));
     }
@@ -213,6 +221,7 @@ impl Encoder {
             return;
         }
         self.started = true;
+        id.clone_into(&mut self.id);
         let message = json!({
             "id": id,
             "type": "message",
@@ -221,7 +230,7 @@ impl Encoder {
             "content": [],
             "stop_reason": null,
             "stop_sequence": null,
-            "usage": usage(Usage::default()),
+            "usage": usage(Usage::default(), 0),
         });
         emit(out, "message_start", json!({ "message": message }));
     }
@@ -266,6 +275,30 @@ impl Encoder {
             "content_block_delta",
             json!({ "index": self.next_index, "delta": delta }),
         );
+    }
+
+    fn searched(&mut self, searched: &Searched, out: &mut Vec<Bytes>) {
+        self.searches = searched.queries.len();
+        let id = search_id(&self.id);
+        let call =
+            json!({ "type": "server_tool_use", "id": id, "name": "web_search", "input": {} });
+        let query = json!({ "query": searched.query() }).to_string();
+        self.whole(call, query, out);
+        self.whole(search_result(&id, searched), String::new(), out);
+    }
+
+    fn whole(&mut self, start: Value, text: String, out: &mut Vec<Bytes>) {
+        self.blocks.push_back(Block {
+            index: 0,
+            is_text: false,
+            start,
+            held: text,
+            is_whole: true,
+        });
+        if self.blocks.len() == 1 {
+            self.open(out);
+        }
+        self.close(out);
     }
 
     fn close(&mut self, out: &mut Vec<Bytes>) {

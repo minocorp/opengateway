@@ -148,7 +148,7 @@ fn unknown_content_makes_the_request_unreadable() {
         block(json!({ "type": "hologram" })),
         block(json!({ "type": "tool_result", "tool_use_id": "a", "content": [{ "type": "new" }] })),
         claude(
-            &json!([{ "role": "assistant", "content": [{ "type": "server_tool_use", "id": "a" }] }]),
+            &json!([{ "role": "assistant", "content": [{ "type": "server_tool_use", "id": "a", "name": "new" }] }]),
         ),
         json!({ "model": "m", "messages": [], "tools": [{ "type": "bash_20250124", "name": "bash" }] }),
     ];
@@ -400,12 +400,16 @@ fn structured_output_crosses_both_ways() {
 fn an_earlier_search_stays_in_the_conversation() {
     let body = codex(&json!([
         { "type": "web_search_call", "status": "completed", "action": { "type": "search", "query": "rust" } },
+        { "type": "web_search_call", "action": { "type": "search", "queries": ["a", "b"] } },
+        { "type": "web_search_call", "action": { "type": "open_page", "url": "https://rust-lang.org" } },
+        { "type": "web_search_call" },
     ]));
     let (body, _) = sent(Api::Responses, Vendor::Messages, &body);
-    assert_eq!(
-        body["messages"][0]["content"][0]["text"],
-        "(searched the web: rust)"
-    );
+    let said = |at: usize| &body["messages"][0]["content"][at]["text"];
+    assert_eq!(said(0), "(searched the web: rust)");
+    assert_eq!(said(1), "(searched the web: a, b)");
+    assert_eq!(said(2), "(searched the web: https://rust-lang.org)");
+    assert_eq!(said(3), "(searched the web)");
 }
 
 #[test]
@@ -422,7 +426,267 @@ fn only_the_chatgpt_backend_goes_without_a_limit_and_always_streams() {
 }
 
 #[test]
-fn a_messages_vendor_always_gets_a_limit() {
-    let (body, _) = sent(Api::Responses, Vendor::Messages, &codex(&json!("hi")));
-    assert_eq!(body["max_tokens"], 32_000);
+fn a_messages_vendor_always_gets_the_highest_limit_known_of_the_model() {
+    let limit = |model: &str| {
+        let to = To {
+            vendor: Vendor::Messages,
+            model,
+            conversation: None,
+        };
+        let body = codex(&json!("hi")).to_string();
+        let made = translate::request(Api::Responses, &to, body.as_bytes()).unwrap();
+        serde_json::from_slice::<Value>(&made.body).unwrap()["max_tokens"].clone()
+    };
+    assert_eq!(limit("claude-opus-5-6"), 128_000);
+    assert_eq!(limit("claude-haiku-4-5-20251001"), 64_000);
+    assert_eq!(limit("MiniMax-M4"), 128_000);
+    assert_eq!(limit("k3.2-flash"), 128_000);
+    assert_eq!(limit("step-5"), 32_000);
+}
+
+#[test]
+fn a_conversation_that_asked_an_advisor_goes_on_without_it() {
+    let asked = |content: Value| {
+        json!({ "role": "assistant", "content": [
+            { "type": "server_tool_use", "id": "s", "name": "advisor", "input": {} },
+            { "type": "advisor_tool_result", "tool_use_id": "s", "content": content },
+            { "type": "text", "text": "ok" },
+        ] })
+    };
+    let mut body = claude(&json!([
+        { "role": "user", "content": "one" },
+        asked(json!({ "type": "advisor_redacted_result", "encrypted_content": "x" })),
+        { "role": "user", "content": "two" },
+        asked(json!({ "type": "advisor_result", "text": "be careful" })),
+        { "role": "user", "content": "three" },
+    ]));
+    body["tools"] = json!([
+        { "type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-6" },
+        { "name": "a", "input_schema": { "type": "object" } },
+    ]);
+    let (body, notes) = sent(Api::Messages, Vendor::OtherMessages, &body);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][1]["content"][0]["text"], "ok");
+    assert_eq!(
+        body["messages"][3]["content"][0]["text"],
+        "(asked an advisor: be careful)"
+    );
+    assert_eq!(
+        notes,
+        ["dropped content.advisor_tool_result, content.server_tool_use, tools.advisor_20260301"]
+    );
+}
+
+#[test]
+fn tools_reach_a_responses_vendor_in_a_form_it_accepts() {
+    let mut body = claude(&hello());
+    body["tools"] = json!([
+        { "name": "a", "input_schema": { "type": "object", "additionalProperties": false } },
+        { "name": "b", "strict": true, "input_schema": { "type": "object",
+            "properties": { "x": { "type": "string" } }, "additionalProperties": false } },
+    ]);
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+    assert_eq!(
+        body["tools"][0]["parameters"],
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    );
+    assert_eq!(body["tools"][1]["strict"], false);
+    assert_eq!(notes, ["dropped max_tokens, tools.strict"]);
+}
+
+#[test]
+fn an_output_without_a_call_is_told_as_one() {
+    let body = codex(&json!([
+        { "type": "function_call_output", "namespace": "agent", "name": "goal_objective",
+          "output": "ship it" },
+        { "role": "user", "content": "go on" },
+    ]));
+    let (body, notes) = sent(Api::Responses, Vendor::Messages, &body);
+    let content = &body["messages"][0]["content"];
+    assert_eq!(content[0]["text"], "Output of agent.goal_objective:");
+    assert_eq!(content[1]["text"], "ship it");
+    assert_eq!(content[2]["text"], "go on");
+    assert_eq!(notes, [] as [String; 0]);
+}
+
+#[test]
+fn what_one_agent_tells_another_is_read_unless_it_is_sealed() {
+    let told = |part: Value| {
+        codex(&json!([
+            { "type": "agent_message", "author": "/root/a", "recipient": "/root", "content": [
+                { "type": "input_text", "text": "Sender: /root/a" }, part,
+            ] },
+        ]))
+    };
+    let (body, notes) = sent(
+        Api::Responses,
+        Vendor::Messages,
+        &told(json!({ "type": "input_text", "text": "done" })),
+    );
+    let content = &body["messages"][0]["content"];
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(content[0]["text"], "Sender: /root/a");
+    assert_eq!(content[1]["text"], "done");
+    assert_eq!(notes, [] as [String; 0]);
+
+    let sealed = told(json!({ "type": "encrypted_content", "encrypted_content": "x" }));
+    let result = translate(
+        Api::Responses,
+        Vendor::Messages,
+        sealed.to_string().as_bytes(),
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        DecodeError::Unsupported("a message that OpenAI sealed".to_owned())
+    );
+}
+
+#[test]
+fn further_results_of_a_call_do_not_become_results_of_their_own() {
+    let call = |id: &str| json!({ "type": "custom_tool_call", "call_id": id, "name": "exec", "input": "x" });
+    let output = |id: &str, text: &str| json!({ "type": "custom_tool_call_output", "call_id": id, "output": text });
+    let body = codex(&json!([
+        call("a"),
+        output("a", "still running"),
+        output("a", "yielded"),
+        call("b"),
+        output("a", "news"),
+        output("b", "done"),
+    ]));
+    let (body, _) = sent(Api::Responses, Vendor::Messages, &body);
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["content"].as_array().unwrap().len(), 1);
+    let first = &messages[1]["content"][0]["content"];
+    assert_eq!(first[0]["text"], "still running");
+    assert_eq!(first[1]["text"], "yielded");
+    let second = &messages[3]["content"];
+    assert_eq!(second[0]["tool_use_id"], "b");
+    assert_eq!(second[1]["text"], "Further output of an earlier call:");
+    assert_eq!(second[2]["text"], "news");
+}
+
+fn search() -> Value {
+    json!({ "model": "claude-opus-5-6", "max_tokens": 100,
+        "messages": [{ "role": "user", "content": "Perform a web search for the query: rust" }],
+        "tools": [{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8,
+            "allowed_domains": ["rust-lang.org"] }],
+        "tool_choice": { "type": "tool", "name": "web_search" } })
+}
+
+#[test]
+fn a_search_is_run_by_a_responses_vendor() {
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &search());
+    assert_eq!(
+        body["tools"],
+        json!([{ "type": "web_search", "filters": { "allowed_domains": ["rust-lang.org"] } }])
+    );
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(notes, ["dropped max_tokens, tools.max_uses"]);
+}
+
+#[test]
+fn a_question_that_only_a_hosted_tool_can_answer_is_not_answered_without_it() {
+    let refused = |client: Api, vendor: Vendor, body: &Value| {
+        let result = translate(client, vendor, body.to_string().as_bytes());
+        assert!(
+            matches!(result, Err(DecodeError::Unsupported(_))),
+            "{body}: {result:?}"
+        );
+    };
+    refused(Api::Messages, Vendor::Kimi, &search());
+    let mut fetch = claude(&hello());
+    fetch["tools"] = json!([{ "type": "web_fetch_20260318", "name": "web_fetch" }]);
+    refused(Api::Messages, Vendor::ChatGpt, &fetch);
+    let mut codex = codex(&json!("hi"));
+    codex["tools"] = json!([{ "type": "web_search" }]);
+    refused(Api::Responses, Vendor::Messages, &codex);
+
+    let mut body = search();
+    let own = json!({ "name": "a", "input_schema": { "type": "object" } });
+    body["tools"].as_array_mut().unwrap().push(own);
+    let (body, notes) = sent(Api::Messages, Vendor::Kimi, &body);
+    assert_eq!(body["tools"][0]["name"], "a");
+    assert_eq!(
+        notes,
+        ["dropped tool_choice, tools.max_uses, tools.web_search"]
+    );
+}
+
+#[test]
+fn a_search_chosen_beside_other_tools_is_offered_and_the_choice_named() {
+    let mut body = search();
+    let own = json!({ "name": "a", "input_schema": { "type": "object" } });
+    body["tools"].as_array_mut().unwrap().push(own);
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+    assert_eq!(body["tools"][1]["type"], "web_search");
+    assert_eq!(body.get("tool_choice"), None);
+    assert_eq!(notes, ["dropped max_tokens, tool_choice, tools.max_uses"]);
+}
+
+#[test]
+fn an_earlier_search_of_claude_stays_in_the_conversation() {
+    let body = claude(&json!([
+        { "role": "assistant", "content": [
+            { "type": "server_tool_use", "id": "s", "name": "web_search", "input": { "query": "rust" } },
+            { "type": "web_search_tool_result", "tool_use_id": "s", "content": [
+                { "type": "web_search_result", "title": "Rust", "url": "https://rust-lang.org",
+                  "encrypted_content": "x" },
+            ] },
+        ] },
+        { "role": "user", "content": "go on" },
+    ]));
+    let (body, notes) = sent(Api::Messages, Vendor::ChatGpt, &body);
+    assert_eq!(
+        body["input"][0]["content"][0]["text"],
+        "(searched the web: rust)"
+    );
+    assert_eq!(
+        body["input"][1]["content"][0]["text"],
+        "(found: Rust https://rust-lang.org)"
+    );
+    assert_eq!(notes, ["dropped content.encrypted_content, max_tokens"]);
+}
+
+#[test]
+fn codex_finds_tools_through_a_function_of_a_messages_vendor() {
+    let found = json!({ "type": "namespace", "name": "mcp__lab", "description": "lab", "tools": [
+        { "type": "function", "name": "add", "defer_loading": true, "parameters": { "type": "object" } },
+    ] });
+    let output = |id: &str, tools: Value| {
+        json!({ "type": "tool_search_output", "call_id": id, "status": "completed",
+            "execution": "client", "tools": tools })
+    };
+    let call = |id: &str| {
+        json!({ "type": "tool_search_call", "call_id": id, "status": "completed",
+            "execution": "client", "arguments": { "query": "add", "limit": 2 } })
+    };
+    let mut body = codex(&json!([
+        call("a"),
+        output("a", json!([found])),
+        call("b"),
+        output("b", json!([]))
+    ]));
+    body["tools"] = json!([{ "type": "tool_search", "execution": "client",
+        "description": "find", "parameters": { "type": "object" } }]);
+    let (body, notes) = sent(Api::Responses, Vendor::Messages, &body);
+    assert_eq!(body["tools"][0]["name"], "tool_search");
+    assert_eq!(body["tools"][1]["name"], "mcp__lab__add");
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"][0]["input"]["query"], "add");
+    let said = |at: usize| &messages[at]["content"][0]["content"][0]["text"];
+    assert_eq!(said(1), "Now available: mcp__lab");
+    assert_eq!(said(3), "No tool was found.");
+    assert_eq!(notes, [] as [String; 0]);
+}
+
+#[test]
+fn a_search_of_codex_is_run_by_openai_as_it_was_asked_for() {
+    let mut body = codex(&json!("hi"));
+    let asked = json!({ "type": "web_search", "external_web_access": false,
+        "filters": { "allowed_domains": ["rust-lang.org"] } });
+    body["tools"] = json!([asked]);
+    let (made, notes) = sent(Api::Responses, Vendor::ChatGpt, &body);
+    assert_eq!(made["tools"], json!([asked]));
+    assert_eq!(notes, [] as [String; 0]);
 }
