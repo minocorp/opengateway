@@ -348,21 +348,12 @@ fn what_names_a_server_only_returns_to_the_account_it_came_from() {
     let from_the_vendor = headers(&[("x-codex-turn-state", "abc"), ("x-codex-other", "no")]);
     let answer = answer_headers(7, &from_the_vendor);
     assert_eq!(answer.len(), 1);
-    let account = |id| Account {
-        id,
-        name: "C".to_owned(),
-        kind: Kind::ChatGptPlan,
-        sign_in: crate::book::SignIn {
-            token: crate::book::Secret::new("t"),
-            refresh: None,
-            expires_at: None,
-            identity: None,
-        },
-        other: None,
-        paused: false,
-    };
     let state = |id| {
-        let headers = relayed_headers(&account(id), &answer);
+        let account = Account {
+            id,
+            ..account(Kind::ChatGptPlan)
+        };
+        let headers = relayed_headers(&account, &answer);
         text(&headers, "x-codex-turn-state").to_owned()
     };
     assert_eq!(state(7), "abc");
