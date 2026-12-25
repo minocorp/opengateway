@@ -101,6 +101,10 @@ pub(super) enum Body<'a> {
     Text {
         text: &'a str,
     },
+    Thinking {
+        thinking: &'a str,
+        signature: &'a str,
+    },
     Image {
         source: Source<'a>,
     },

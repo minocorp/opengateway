@@ -4,7 +4,7 @@ pub(crate) mod sign_in;
 use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
-use proto::Api;
+use proto::{Api, translate};
 use serde_json::Value;
 
 use crate::book::{Account, Book, Share, Shares};
@@ -20,6 +20,21 @@ pub(crate) fn speaks(kind: Kind) -> Api {
     match kind {
         Kind::ClaudePlan | Kind::AnthropicKey | Kind::OtherPlan | Kind::OtherKey => Api::Messages,
         Kind::ChatGptPlan | Kind::OpenAiKey => Api::Responses,
+    }
+}
+
+pub(crate) fn dialect(kind: Kind, model: &str) -> translate::Vendor {
+    match kind {
+        Kind::ChatGptPlan => translate::Vendor::ChatGpt,
+        Kind::OpenAiKey => translate::Vendor::Responses,
+        Kind::ClaudePlan | Kind::AnthropicKey => translate::Vendor::Messages,
+        Kind::OtherPlan | Kind::OtherKey if model.starts_with("claude") => {
+            translate::Vendor::Messages
+        }
+        Kind::OtherPlan | Kind::OtherKey if model.starts_with("k3") || model.contains("kimi") => {
+            translate::Vendor::Kimi
+        }
+        Kind::OtherPlan | Kind::OtherKey => translate::Vendor::OtherMessages,
     }
 }
 

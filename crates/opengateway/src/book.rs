@@ -507,11 +507,11 @@ impl Book {
         Ok(accounts::settle(&locked(&self.db))?)
     }
 
-    pub(crate) fn renew(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<()> {
+    pub(crate) fn renew(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<Arc<Account>> {
         self.write_down(id, &sign_in)?;
         self.settle()?;
-        self.edit(id, |account| account.sign_in = sign_in);
-        Ok(())
+        self.edit(id, |account| account.sign_in = sign_in)
+            .context("the account was removed meanwhile")
     }
 
     pub(crate) fn sign_in_again(&self, id: AccountId, sign_in: SignIn) -> anyhow::Result<()> {

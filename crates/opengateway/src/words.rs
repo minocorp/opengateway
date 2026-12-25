@@ -35,6 +35,15 @@ impl View {
     }
 }
 
+// "A", "A and B", "A, B and C"
+pub(crate) fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
 fn is_out_only_by(seen: &Seen, test: fn(Why) -> bool) -> bool {
     !seen.account.paused && !seen.outs.is_empty() && seen.outs.iter().all(|out| test(out.why))
 }
@@ -46,7 +55,6 @@ pub(crate) fn nothing_left(
     zone: Option<&str>,
     address: &str,
 ) -> ErrorBody {
-    let usable = |seen: &&Seen| !seen.account.paused;
     if view.accounts.is_empty() {
         let message = format!("No plan yet. Open {address}/admin and add one.");
         return ErrorBody::new(403, ErrorKind::Permission, message);
@@ -58,16 +66,17 @@ pub(crate) fn nothing_left(
     {
         return ErrorBody::new(529, ErrorKind::Overloaded, "No account answers right now.");
     }
-    let sign_in = view
+    let signed_out: Vec<String> = view
         .accounts
         .iter()
-        .filter(usable)
-        .find(|seen| is_out_only_by(seen, |why| matches!(why, Why::SignIn | Why::Refused)))
-        .map(|seen| {
-            let label = seen.account.label();
-            format!(" {label} needs a new sign-in: {address}/admin")
-        })
-        .unwrap_or_default();
+        .filter(|seen| is_out_only_by(seen, |why| matches!(why, Why::SignIn | Why::Refused)))
+        .map(|seen| seen.account.label())
+        .collect();
+    let sign_in = match signed_out.as_slice() {
+        [] => String::new(),
+        [one] => format!(" {one} needs a new sign-in: {address}/admin"),
+        several => format!(" {} need a new sign-in: {address}/admin", list(several)),
+    };
     let clock = Clock::new(view.now, zone);
     if let Some((until, id)) = back {
         let mut error = ErrorBody::new(

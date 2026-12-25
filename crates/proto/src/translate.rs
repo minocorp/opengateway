@@ -15,6 +15,14 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
     Messages,
+    // Speaks the Messages API with models of its own, which think as they like: Kimi, MiniMax and
+    // Z.ai refuse a request that switches thinking off, and unknown levels of effort.
+    // https://www.kimi.com/code/docs/en/kimi-code/error-reference.html
+    // https://platform.minimax.io/docs/api-reference/text-anthropic-api
+    OtherMessages,
+    // Refuses an earlier tool call without the reasoning before it, which never crosses vendors.
+    // https://www.kimi.com/code/docs/en/kimi-code/error-reference.html
+    Kimi,
     Responses,
     ChatGpt,
 }
@@ -79,7 +87,7 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
     }
     let mut custom = BTreeSet::new();
     let body = match to.vendor {
-        Vendor::Messages => {
+        Vendor::Messages | Vendor::OtherMessages | Vendor::Kimi => {
             custom.extend(
                 request
                     .tools
@@ -87,7 +95,7 @@ pub fn request(client: Api, to: &To<'_>, body: &[u8]) -> Result<Translated, Deco
                     .filter(|tool| matches!(tool.input, Input::Text { .. }))
                     .map(|tool| tool.name.clone()),
             );
-            messages::encode_request(&request, to.model, &mut dropped, &mut notes)
+            messages::encode_request(&request, to.model, to.vendor, &mut dropped, &mut notes)
         }
         Vendor::Responses | Vendor::ChatGpt => responses::encode_request(
             &request,
@@ -121,7 +129,7 @@ fn note_dropped(dropped: Dropped, notes: &mut Vec<Note>) {
 // A whole answer of the vendor, in the client's form.
 pub fn answer(back: &Back, body: &[u8]) -> Result<Bytes, DecodeError> {
     let response = match back.vendor {
-        Vendor::Messages => messages::decode_response(body),
+        Vendor::Messages | Vendor::OtherMessages | Vendor::Kimi => messages::decode_response(body),
         Vendor::Responses | Vendor::ChatGpt => responses::decode_response(body),
     }?;
     encode(back, response)
@@ -146,7 +154,9 @@ enum Decoder {
 impl Decoder {
     fn new(vendor: Vendor) -> Self {
         match vendor {
-            Vendor::Messages => Self::Messages(messages::Decoder::default()),
+            Vendor::Messages | Vendor::OtherMessages | Vendor::Kimi => {
+                Self::Messages(messages::Decoder::default())
+            }
             Vendor::Responses | Vendor::ChatGpt => Self::Responses(responses::Decoder::default()),
         }
     }

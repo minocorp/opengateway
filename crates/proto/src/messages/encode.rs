@@ -8,19 +8,35 @@ use super::types::{
 };
 use crate::fields::Dropped;
 use crate::ir::{self, Input, Item, Media, Output, Part, Response};
-use crate::translate::Note;
+use crate::translate::{Note, Vendor};
 
 // The API refuses a request without `max_tokens`, which Codex does not send.
 // https://platform.claude.com/docs/en/api/messages
 const MAX_TOKENS: u32 = 32_000;
+const NOT_KEPT: &str = "The reasoning before this step was not kept.";
 
 pub(crate) fn request(
     request: &ir::Request,
     model: &str,
+    vendor: Vendor,
     dropped: &mut Dropped,
     notes: &mut Vec<Note>,
 ) -> serde_json::Result<Vec<u8>> {
-    let effort = request.effort.as_deref().and_then(|asked| {
+    let thinks_as_it_likes = matches!(vendor, Vendor::OtherMessages | Vendor::Kimi);
+    if thinks_as_it_likes {
+        let asked = [
+            ("effort", request.effort.is_some()),
+            ("thinking", request.thinking.is_some()),
+        ];
+        dropped.extend(
+            asked
+                .iter()
+                .filter(|(_, is)| *is)
+                .map(|(name, _)| (*name).to_owned()),
+        );
+    }
+    let effort = request.effort.as_deref().filter(|_| !thinks_as_it_likes);
+    let effort = effort.and_then(|asked| {
         let effort = match asked {
             "none" | "minimal" => "low",
             "low" | "medium" | "high" | "xhigh" | "max" => asked,
@@ -72,6 +88,18 @@ pub(crate) fn request(
         last.cache_control = Some(CacheControl::EPHEMERAL);
     }
     let mut messages = messages(&request.items)?;
+    if vendor == Vendor::Kimi {
+        for message in &mut messages {
+            let calls = |block: &Block<'_>| matches!(block.body, Body::ToolUse { .. });
+            if message.content.iter().any(calls) {
+                let reasoning = Body::Thinking {
+                    thinking: NOT_KEPT,
+                    signature: "",
+                };
+                message.content.insert(0, reasoning.into());
+            }
+        }
+    }
     // A vendor that refuses a prefilled answer still reads it as its own earlier turn.
     // https://platform.claude.com/docs/en/build-with-claude/working-with-messages
     if messages.last().is_some_and(|last| {
@@ -104,7 +132,7 @@ pub(crate) fn request(
         model,
         max_tokens: request.max_output_tokens.unwrap_or(MAX_TOKENS),
         stream: request.stream,
-        thinking: request.thinking.as_ref(),
+        thinking: request.thinking.as_ref().filter(|_| !thinks_as_it_likes),
         output_config: (effort.is_some() || format.is_some())
             .then_some(OutputConfig { effort, format }),
         temperature: request.temperature,
