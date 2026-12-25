@@ -326,6 +326,7 @@ fn every_vendor_says_in_its_own_words_that_a_question_is_too_long() {
     for words in [
         "prompt is too long: 1000001 tokens > 1000000 maximum",
         "Usage credits are required for long context requests.",
+        "Input token length too long",
         "Invalid request: Your request exceeded model token limit: 262144",
         "Prompt too long",
     ] {

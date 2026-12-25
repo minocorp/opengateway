@@ -363,8 +363,9 @@ const LONG_CONTEXT: &str = "required for long context";
 // Of Anthropic's plans, of Kimi and of Z.ai.
 // https://platform.kimi.ai/docs/api/errors
 // https://docs.z.ai/api-reference/api-code
-const TOO_LONG_ELSEWHERE: [&str; 3] = [
+const TOO_LONG_ELSEWHERE: [&str; 4] = [
     LONG_CONTEXT,
+    "token length too long",
     "exceeded model token limit",
     "Prompt too long",
 ];
