@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::to_bytes;
@@ -104,8 +105,13 @@ impl Drop for Lab {
 
 impl Lab {
     async fn new(name: &str, accounts: &[(&str, Kind)]) -> Self {
-        let folder =
-            std::env::temp_dir().join(format!("opengateway-relay-{name}-{}", std::process::id()));
+        // A writer that has not ended yet may still write into the folder of the lab before.
+        static LABS: AtomicUsize = AtomicUsize::new(0);
+        let lab = LABS.fetch_add(1, Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(format!(
+            "opengateway-relay-{name}-{}-{lab}",
+            std::process::id()
+        ));
         drop(std::fs::remove_dir_all(&folder));
         let vendor_state = Arc::new(Vendor::default());
         let router = Router::new()
