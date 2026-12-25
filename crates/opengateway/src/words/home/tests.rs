@@ -481,10 +481,9 @@ fn accounts_added_in_a_row_are_one_line() {
     facts.happened = vec![added("Claude B"), added("Claude A")];
     let told: Vec<String> = entries(&facts).map(|e| e.text.to_string()).collect();
     assert_eq!(told, ["Claude A and Claude B were added."]);
-    let looks = |computer: &str| Event::MayLook {
-        computer: computer.to_owned(),
+    facts.happened[0].event = Event::MayLook {
+        computer: "Safari on iPhone".to_owned(),
     };
-    facts.happened[0].event = looks("Safari on iPhone");
     let told: Vec<String> = entries(&facts).map(|e| e.text.to_string()).collect();
     assert_eq!(
         told,
