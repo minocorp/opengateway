@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use serde_json::value::RawValue;
 use serde_json::{json, value::to_raw_value};
@@ -7,7 +9,7 @@ use super::types::{
     stop_reason_name,
 };
 use crate::fields::Dropped;
-use crate::ir::{self, Input, Item, Media, Output, Part, Response};
+use crate::ir::{self, Input, Item, Media, Output, Part, Response, ToolResult};
 use crate::translate::{Note, Vendor};
 
 const NOT_KEPT: &str = "The reasoning before this step was not kept.";
@@ -201,8 +203,44 @@ fn text(text: &str) -> Option<Block<'_>> {
     (!text.trim().is_empty()).then(|| Body::Text { text }.into())
 }
 
+// Codex tells what a call says while it runs as further results of it, where Anthropic takes one.
+// https://github.com/openai/codex/blob/main/codex-rs/code-mode-protocol/src/description.rs
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tool-errors
+fn further<'a>(messages: &mut [Message<'a>], result: &'a ToolResult) -> Vec<Block<'a>> {
+    let more = result.parts.iter().filter_map(part);
+    let first = messages
+        .last_mut()
+        .into_iter()
+        .flat_map(|message| &mut message.content)
+        .find_map(|block| match &mut block.body {
+            Body::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } if *tool_use_id == result.id => Some((content, is_error)),
+            Body::ToolResult { .. }
+            | Body::Text { .. }
+            | Body::Thinking { .. }
+            | Body::Image { .. }
+            | Body::Document { .. }
+            | Body::ToolUse { .. } => None,
+        });
+    match first {
+        Some((content, is_error)) => {
+            content.extend(more);
+            *is_error |= result.is_error;
+            Vec::new()
+        }
+        None => text("Further output of an earlier call:")
+            .into_iter()
+            .chain(more)
+            .collect(),
+    }
+}
+
 fn messages(items: &[Item]) -> serde_json::Result<Vec<Message<'_>>> {
     let mut messages: Vec<Message<'_>> = Vec::new();
+    let mut answered = BTreeSet::new();
     for item in items {
         let (role, content): (_, Vec<Block<'_>>) = match item {
             Item::User(parts) => ("user", parts.iter().filter_map(part).collect()),
@@ -215,6 +253,9 @@ fn messages(items: &[Item]) -> serde_json::Result<Vec<Message<'_>>> {
                     input: input(&call.arguments, call.custom)?,
                 };
                 ("assistant", vec![body.into()])
+            }
+            Item::ToolResult(result) if !answered.insert(&result.id) => {
+                ("user", further(&mut messages, result))
             }
             Item::ToolResult(result) => {
                 let body = Body::ToolResult {

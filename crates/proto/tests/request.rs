@@ -533,3 +533,28 @@ fn what_one_agent_tells_another_is_read_unless_it_is_sealed() {
         DecodeError::Unsupported("a message that OpenAI sealed".to_owned())
     );
 }
+
+#[test]
+fn further_results_of_a_call_do_not_become_results_of_their_own() {
+    let call = |id: &str| json!({ "type": "custom_tool_call", "call_id": id, "name": "exec", "input": "x" });
+    let output = |id: &str, text: &str| json!({ "type": "custom_tool_call_output", "call_id": id, "output": text });
+    let body = codex(&json!([
+        call("a"),
+        output("a", "still running"),
+        output("a", "yielded"),
+        call("b"),
+        output("a", "news"),
+        output("b", "done"),
+    ]));
+    let (body, _) = sent(Api::Responses, Vendor::Messages, &body);
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["content"].as_array().unwrap().len(), 1);
+    let first = &messages[1]["content"][0]["content"];
+    assert_eq!(first[0]["text"], "still running");
+    assert_eq!(first[1]["text"], "yielded");
+    let second = &messages[3]["content"];
+    assert_eq!(second[0]["tool_use_id"], "b");
+    assert_eq!(second[1]["text"], "Further output of an earlier call:");
+    assert_eq!(second[2]["text"], "news");
+}
