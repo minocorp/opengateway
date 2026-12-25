@@ -42,6 +42,7 @@ ul{list-style:none;margin:0;padding:0}
 .paid .actions{padding-left:0}
 .actions p{margin:0;width:100%;color:var(--dim);font-size:14px}
 .actions p.ask{color:var(--ink);font-size:16px}
+.actions p.error{color:var(--act)}
 .actions .row{margin:0;width:100%;max-width:360px}
 .actions .btn,.actions button{min-height:40px;font-size:14px;padding:0 14px}
 .resume{position:absolute;right:28px;top:8px}
@@ -161,6 +162,7 @@ h2{margin-top:18px;font-size:15px;padding-bottom:4px}
 .paid .used .acc .note{grid-column:1/3;grid-row:2;text-align:left}
 .actions{padding-left:0}
 .resume{top:6px}
+.item:has(.resume) .st{padding-right:92px}
 .actions p,.actions .btn,.actions button,.resume button,.hint{font-size:15px}
 .today{margin:18px 0 10px}
 .summary{font-size:16px}

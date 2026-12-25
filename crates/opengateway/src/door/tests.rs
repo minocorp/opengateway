@@ -364,6 +364,10 @@ async fn a_stranger_gets_nothing_and_a_link_works_once() {
         .await
         .has("This page opens with a link from your server.");
     assert_eq!(lab.get("/admin/computers").await.status, 401);
+    let nowhere = lab.get("/admin/nowhere").await;
+    assert_eq!(nowhere.status, 404);
+    nowhere.has("There is no such page.");
+    lab.get("/v1/chat/completions").await.has("/v1/responses");
     let code = lab.door.codes.fresh(Opens::Page, crate::now()).unwrap();
     let path = format!("/admin/in/{code}");
     for _preview in 0..2 {

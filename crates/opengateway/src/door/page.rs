@@ -147,7 +147,7 @@ fn refused() -> Response {
     page(StatusCode::FORBIDDEN, "Not done", Renews::Never, &body)
 }
 
-fn missing() -> Response {
+pub(super) fn missing() -> Response {
     let body = html(
         "{}<p class=\"action\"><a class=\"btn\" href=\"/admin\">Home</a></p>",
         &[&heading("There is no such page.")],

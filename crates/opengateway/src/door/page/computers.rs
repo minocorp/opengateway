@@ -128,7 +128,7 @@ fn body(
     });
     let form = asks.then(|| {
         fixed(
-            "<form method=\"post\" action=\"/admin/computers/key\" class=\"fields\">\
+            "<form method=\"post\" action=\"/admin/computers/key#program\" class=\"fields\">\
              <label for=\"name\">Name of the program</label><div class=\"row\">\
              <input id=\"name\" name=\"name\" maxlength=\"30\" required autofocus>\
              <button>Make the key</button></div></form>",
@@ -146,8 +146,8 @@ fn body(
         "{}{}{}{}<section class=\"connect\"><h3>Connect {} computer</h3>\
          <p>On a computer with Claude Code or Codex, paste:</p>{}\
          <p class=\"hint\">Works once, for 10 minutes.</p>\
-         <div class=\"offer\"><p>A phone, to look at this page</p>{}</div>{}\
-         <div class=\"offer\"><p>Another program, such as opencode or a script</p>{}</div>{}{}\
+         <div class=\"offer\" id=\"phone\"><p>A phone, to look at this page</p>{}</div>{}\
+         <div class=\"offer\" id=\"program\"><p>Another program, such as opencode or a script</p>{}</div>{}{}\
          </section>",
         &[
             &notice,
@@ -199,7 +199,7 @@ pub(super) async fn shut(
 
 pub(super) async fn phone(State(door): State<Arc<Door>>, _: Owner) -> Result<Response, Broken> {
     let code = door.codes.fresh(Opens::Page, crate::now())?;
-    Ok(Redirect::to(&format!("/admin/computers?phone={code}")).into_response())
+    Ok(Redirect::to(&format!("/admin/computers?phone={code}#phone")).into_response())
 }
 
 #[derive(Deserialize)]
