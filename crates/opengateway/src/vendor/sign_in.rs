@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
-use super::{Vendors, Verdict, WORDS_KEPT, field, own_headers, refusal, said_in};
+use super::{Vendors, Verdict, WORDS_KEPT, field, millis, own_headers, refusal, said_in};
 use crate::book::{Account, Secret, SignIn};
 use crate::decide::{Kind, Trouble};
 
@@ -149,13 +149,12 @@ fn claims(jwt: &str) -> Option<Value> {
 
 fn from_tokens(tokens: &Value, now: i64) -> SignIn {
     let token = field(tokens, "/access_token");
-    let lasts = tokens.get("expires_in").and_then(Value::as_i64);
-    let expires_at = lasts.map(|seconds| now + seconds * 1_000).or_else(|| {
-        claims(token)?
-            .get("exp")?
-            .as_i64()
-            .map(|seconds| seconds * 1_000)
-    });
+    let time = |value: &Value| value.as_f64().and_then(millis);
+    let expires_at = tokens
+        .get("expires_in")
+        .and_then(time)
+        .map(|lasts| now + lasts)
+        .or_else(|| time(claims(token)?.get("exp")?));
     let refresh = field(tokens, "/refresh_token");
     let identity = claims(field(tokens, "/id_token")).and_then(|claims| {
         claims

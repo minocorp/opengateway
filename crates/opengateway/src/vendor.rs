@@ -284,9 +284,14 @@ fn text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
 }
 
 fn seconds(headers: &HeaderMap, name: &str) -> Option<i64> {
-    let value: f64 = text(headers, name).parse().ok()?;
-    #[expect(clippy::cast_possible_truncation, reason = "seconds of this century")]
-    Some((value * 1_000.0) as i64)
+    millis(text(headers, name).parse().ok()?)
+}
+
+// A vendor's date or duration. What lies beyond the year 5000 is neither.
+fn millis(seconds: f64) -> Option<i64> {
+    #[expect(clippy::cast_possible_truncation, reason = "within the range")]
+    let millis = (seconds * 1_000.0) as i64;
+    (0.0..1e11).contains(&seconds).then_some(millis)
 }
 
 fn field<'a>(body: &'a Value, pointer: &str) -> &'a str {
@@ -412,8 +417,8 @@ fn limit(kind: Kind, status: u16, headers: &HeaderMap, body: &Value, now: i64) -
         Kind::ChatGptPlan => (field(body, "/error/type") == "usage_limit_reached").then(|| {
             let until = body
                 .pointer("/error/resets_at")
-                .and_then(Value::as_i64)
-                .map(|at| at * 1_000)
+                .and_then(Value::as_f64)
+                .and_then(millis)
                 .or_else(|| seconds(headers, "retry-after").map(|after| now + after));
             Trouble::Limit {
                 until,
