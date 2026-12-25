@@ -89,11 +89,27 @@ pub(crate) fn nothing_left(
     };
     let clock = Clock::new(view.now, zone);
     if let Some((until, id)) = back {
+        // The limit of one model leaves the others of the same plan.
+        let only_one = view
+            .accounts
+            .iter()
+            .find(|seen| seen.account.id == id)
+            .and_then(|seen| {
+                let mut models = seen.outs.iter().map(|out| out.model.as_deref());
+                models
+                    .clone()
+                    .all(|m| m.is_some())
+                    .then(|| models.next()?)?
+            });
+        let what = only_one.map_or_else(
+            || "Every plan is used up.".to_owned(),
+            |model| format!("{model} is used up. Other models still answer."),
+        );
         let mut error = ErrorBody::new(
             429,
             ErrorKind::UsageLimit,
             format!(
-                "Every plan is used up. {} is back first, at {} ({}). Then type \"continue\".{no_money}{sign_in}",
+                "{what} {} is back first, at {} ({}). Then type \"continue\".{no_money}{sign_in}",
                 view.label(id).unwrap_or_default(),
                 clock.when(until),
                 clock.distance(until),

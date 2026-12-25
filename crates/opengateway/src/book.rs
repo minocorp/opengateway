@@ -28,6 +28,7 @@ use history::{CONVERSATIONS_KEPT, Write, Writer};
 const AN_AGENT_IS_WORKING: i64 = 5 * 60_000;
 const A_STOPPED_AGENT_WAITS: i64 = 12 * 3_600_000;
 const SHARES_SAVED_EVERY: i64 = 10_000;
+const EXTRA_BELIEVED: i64 = 3_600_000;
 const CONVERSATION_TOUCHED_EVERY: i64 = 86_400_000;
 const FORGOTTEN_EVERY: usize = 1_000;
 const CLAUDE_READS: u64 = 1_000_000;
@@ -164,7 +165,9 @@ impl State {
                             .max_by_key(|w| w.window_minutes)
                             .and_then(|w| w.ends_at)
                     }),
-                    extra_until: shares.and_then(|s| s.extra_until),
+                    // Only an answer shows that a window was refilled early.
+                    extra_until: shares
+                        .and_then(|s| Some(s.extra_until?.min(s.seen_at + EXTRA_BELIEVED))),
                     paused: a.paused,
                 }
             })
@@ -309,6 +312,24 @@ impl Book {
             .iter()
             .find(|a| a.id == account)
             .is_some_and(|a| decide::has_model(a, model, &accounts))
+    }
+
+    pub(crate) fn without_model(&self, model: &str) -> Vec<AccountId> {
+        let accounts = locked(&self.state).for_the_rule();
+        accounts
+            .iter()
+            .filter(|a| !decide::has_model(a, model, &accounts))
+            .map(|a| a.id)
+            .collect()
+    }
+
+    pub(crate) fn is_back(&self, call: &Call<'_>) {
+        let mut state = locked(&self.state);
+        if is_back(&mut state.outs, call) {
+            self.save_outs(&state);
+            drop(state);
+            self.changed.notify_waiters();
+        }
     }
 
     pub(crate) fn failed(&self, call: &Call<'_>, trouble: Trouble, words: Option<String>) {
