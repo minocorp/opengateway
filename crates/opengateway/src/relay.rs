@@ -515,7 +515,7 @@ impl Relay {
         let whole_history = || sealed::len(ask.api, &ask.body);
         let mut cannot_read = Vec::new();
         let mut last_words: Option<Said> = None;
-        let mut not_included = None;
+        let mut not_included: Option<(Arc<Account>, Option<Said>)> = None;
         let mut unsealed = Vec::new();
         let mut sign_in_refused = Vec::new();
         let mut was_silent = false;

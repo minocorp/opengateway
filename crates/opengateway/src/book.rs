@@ -325,7 +325,7 @@ impl Book {
 
     pub(crate) fn is_back(&self, call: &Call<'_>) {
         let mut state = locked(&self.state);
-        if is_back(&mut state.outs, call) {
+        if decide::is_back(&mut state.outs, call) {
             self.save_outs(&state);
             drop(state);
             self.changed.notify_waiters();

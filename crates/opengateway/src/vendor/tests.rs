@@ -224,7 +224,7 @@ fn shares_of_one_account_do_not_reach_the_agent() {
         ("anthropic-ratelimit-unified-status", "allowed"),
         ("set-cookie", "a=b"),
     ]);
-    let answered = answer_headers(&from);
+    let answered = answer_headers(1, &from);
     assert_eq!(answered.len(), 1);
     assert_eq!(text(&answered, "request-id"), "req_1");
 }
