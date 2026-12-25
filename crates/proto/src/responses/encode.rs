@@ -235,6 +235,11 @@ pub(super) fn call_item(id: &str, call: &ToolCall, status: &str, back: &Back) ->
     let mut item = json!({ "type": kind, "id": id, "call_id": call.id, "status": status });
     if let Some(map) = item.as_object_mut() {
         map.insert(key.to_owned(), call.arguments.as_str().into());
+        if !call.custom {
+            // Codex takes what one agent tells another for sealed unless this says otherwise.
+            // https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/router.rs
+            map.insert("encrypted_function_args".to_owned(), json!([]));
+        }
         if let Some((space, name)) = back.namespaces.get(&call.name) {
             map.insert("namespace".to_owned(), space.as_str().into());
             map.insert("name".to_owned(), name.as_str().into());

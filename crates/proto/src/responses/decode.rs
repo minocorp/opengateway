@@ -205,6 +205,13 @@ fn item(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
                 out.request.items.push(Item::User(parts));
             }
         }
+        // The text names who wrote it and to whom.
+        // https://github.com/openai/codex/blob/main/codex-rs/core/src/session_prefix.rs
+        "agent_message" => {
+            item.ignore(&["author", "recipient"]);
+            let parts = content(item.need("content")?, &mut out.dropped)?;
+            out.request.items.push(Item::User(parts));
+        }
         "additional_tools" => {
             item.ignore(&["role"]);
             for raw in item.need::<Vec<&RawValue>>("tools")? {
@@ -277,6 +284,9 @@ fn content(raw: &RawValue, dropped: &mut Dropped) -> Result<Vec<Part>, DecodeErr
                     media: media(&url)?,
                     title: part.take("filename")?,
                 }
+            }
+            "encrypted_content" => {
+                return Err(DecodeError::unsupported("a message that OpenAI sealed"));
             }
             other => return Err(DecodeError::unsupported(format!("content part `{other}`"))),
         });

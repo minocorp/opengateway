@@ -143,6 +143,8 @@ fn a_claude_answer_reaches_codex_with_its_tools_named_back() {
     assert_eq!(output[1]["input"], "*** Begin");
     assert_eq!(output[2]["namespace"], "mcp__lab");
     assert_eq!(output[2]["name"], "add");
+    assert_eq!(output[1].get("encrypted_function_args"), None);
+    assert_eq!(output[2]["encrypted_function_args"], json!([]));
     assert_eq!(answer["usage"]["input_tokens"], 8);
 }
 

@@ -501,3 +501,35 @@ fn an_output_without_a_call_is_told_as_one() {
     assert_eq!(content[2]["text"], "go on");
     assert_eq!(notes, [] as [String; 0]);
 }
+
+#[test]
+fn what_one_agent_tells_another_is_read_unless_it_is_sealed() {
+    let told = |part: Value| {
+        codex(&json!([
+            { "type": "agent_message", "author": "/root/a", "recipient": "/root", "content": [
+                { "type": "input_text", "text": "Sender: /root/a" }, part,
+            ] },
+        ]))
+    };
+    let (body, notes) = sent(
+        Api::Responses,
+        Vendor::Messages,
+        &told(json!({ "type": "input_text", "text": "done" })),
+    );
+    let content = &body["messages"][0]["content"];
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(content[0]["text"], "Sender: /root/a");
+    assert_eq!(content[1]["text"], "done");
+    assert_eq!(notes, [] as [String; 0]);
+
+    let sealed = told(json!({ "type": "encrypted_content", "encrypted_content": "x" }));
+    let result = translate(
+        Api::Responses,
+        Vendor::Messages,
+        sealed.to_string().as_bytes(),
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        DecodeError::Unsupported("a message that OpenAI sealed".to_owned())
+    );
+}
