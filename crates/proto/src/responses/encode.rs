@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use super::types::{Filters, Format, Item, Part, Reasoning, Request, Text, Tool};
 use crate::fields::Dropped;
-use crate::ir::{self, Input, Media, Output, Response, Searched, StopReason, ToolCall, Usage};
+use crate::ir::{
+    self, Input, Media, Output, Response, Search, Searched, StopReason, ToolCall, Usage,
+};
 use crate::translate::{Back, Note, Vendor};
 
 pub(crate) fn request(
@@ -52,13 +54,9 @@ pub(crate) fn request(
         .iter()
         .map(tool)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    tools.extend(request.search.as_ref().map(|search| Tool::WebSearch {
-        filters: Filters {
-            allowed_domains: search.allowed_domains.as_deref(),
-            blocked_domains: search.blocked_domains.as_deref(),
-        },
-        user_location: search.user_location.as_deref(),
-    }));
+    if let Some(asked) = &request.search {
+        tools.push(search(asked)?);
+    }
     let tool_choice = request
         .tool_choice
         .as_ref()
@@ -102,10 +100,27 @@ fn with_properties(schema: &RawValue) -> serde_json::Result<Cow<'_, RawValue>> {
     to_raw_value(&fields).map(Cow::Owned)
 }
 
-fn tool(tool: &ir::Tool) -> serde_json::Result<Tool<'_>> {
+fn search(search: &Search) -> serde_json::Result<Box<RawValue>> {
+    match search {
+        Search::Anthropic {
+            allowed_domains,
+            blocked_domains,
+            user_location,
+        } => to_raw_value(&Tool::WebSearch {
+            filters: Filters {
+                allowed_domains: allowed_domains.as_deref(),
+                blocked_domains: blocked_domains.as_deref(),
+            },
+            user_location: user_location.as_deref(),
+        }),
+        Search::OpenAi(raw) => Ok(raw.clone()),
+    }
+}
+
+fn tool(tool: &ir::Tool) -> serde_json::Result<Box<RawValue>> {
     let name = &tool.name;
     let description = tool.description.as_deref();
-    Ok(match &tool.input {
+    to_raw_value(&match &tool.input {
         Input::Json { schema, strict } => Tool::Function {
             name,
             description,

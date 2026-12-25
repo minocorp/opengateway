@@ -101,12 +101,16 @@ pub(crate) enum Input {
     },
 }
 
-// The web search that the vendor runs by itself, and what it is limited to.
+// The web search that the vendor runs by itself.
 #[derive(Debug)]
-pub(crate) struct Search {
-    pub(crate) allowed_domains: Option<Vec<String>>,
-    pub(crate) blocked_domains: Option<Vec<String>>,
-    pub(crate) user_location: Option<Box<RawValue>>,
+pub(crate) enum Search {
+    Anthropic {
+        allowed_domains: Option<Vec<String>>,
+        blocked_domains: Option<Vec<String>>,
+        user_location: Option<Box<RawValue>>,
+    },
+    // As it was asked for: a limit that gets lost would let it reach further than it may.
+    OpenAi(Box<RawValue>),
 }
 
 impl Request {

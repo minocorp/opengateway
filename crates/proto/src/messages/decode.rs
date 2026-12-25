@@ -410,7 +410,7 @@ fn hosted(kind: &str, mut tool: Fields<'_>, out: &mut Decoded) -> Result<(), Dec
     let is = |names: &[&str]| names.iter().any(|name| kind.starts_with(name));
     if is(&["web_search"]) {
         tool.ignore(&["name"]);
-        out.request.search = Some(Search {
+        out.request.search = Some(Search::Anthropic {
             allowed_domains: tool.take("allowed_domains")?,
             blocked_domains: tool.take("blocked_domains")?,
             user_location: tool.take("user_location")?,

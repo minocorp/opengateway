@@ -679,3 +679,14 @@ fn codex_finds_tools_through_a_function_of_a_messages_vendor() {
     assert_eq!(said(3), "No tool was found.");
     assert_eq!(notes, [] as [String; 0]);
 }
+
+#[test]
+fn a_search_of_codex_is_run_by_openai_as_it_was_asked_for() {
+    let mut body = codex(&json!("hi"));
+    let asked = json!({ "type": "web_search", "external_web_access": false,
+        "filters": { "allowed_domains": ["rust-lang.org"] } });
+    body["tools"] = json!([asked]);
+    let (made, notes) = sent(Api::Responses, Vendor::ChatGpt, &body);
+    assert_eq!(made["tools"], json!([asked]));
+    assert_eq!(notes, [] as [String; 0]);
+}

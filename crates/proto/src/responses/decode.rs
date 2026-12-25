@@ -5,8 +5,8 @@ use super::types::{Action, Annotation, Answer, AnswerItem, Error};
 use crate::error::{DecodeError, ErrorBody, ErrorKind};
 use crate::fields::{Content, Dropped, Fields};
 use crate::ir::{
-    Decoded, Format, Input, Item, Media, Output, Page, Part, Response, Searched, StopReason,
-    TOOL_SEARCH, Tool, ToolCall, ToolChoice, ToolResult, call_id,
+    Decoded, Format, Input, Item, Media, Output, Page, Part, Response, Search, Searched,
+    StopReason, TOOL_SEARCH, Tool, ToolCall, ToolChoice, ToolResult, call_id,
 };
 
 pub(crate) fn request(body: &str) -> Result<Decoded, DecodeError> {
@@ -109,8 +109,11 @@ fn tool(raw: &RawValue, space: Option<&str>, out: &mut Decoded) -> Result<(), De
         TOOL_SEARCH if space.is_none() => return tool_search(tool, out),
         // These run at OpenAI.
         // https://platform.openai.com/docs/guides/tools
-        kind @ ("web_search" | "web_search_preview" | "file_search" | "code_interpreter"
-        | "image_generation" | "mcp") => {
+        "web_search" | "web_search_2025_08_26" | "web_search_preview" => {
+            out.request.search = Some(Search::OpenAi(raw.to_owned()));
+            return Ok(());
+        }
+        kind @ ("file_search" | "code_interpreter" | "image_generation" | "mcp") => {
             out.hosted.push(kind.to_owned());
             return Ok(());
         }
