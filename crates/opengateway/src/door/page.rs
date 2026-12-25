@@ -206,22 +206,33 @@ impl FromRequestParts<Arc<Door>> for Owner {
         parts: &mut Parts,
         door: &Arc<Door>,
     ) -> impl Future<Output = Result<Self, Response>> + Send {
-        std::future::ready(Self::of(parts, door))
+        let owner = Self::of(parts, door).map_err(|no| match no {
+            No::Foreign => refused(),
+            No::Locked => locked(),
+            No::Broken(error) => Broken(error).into_response(),
+        });
+        std::future::ready(owner)
     }
 }
 
+enum No {
+    Foreign,
+    Locked,
+    Broken(anyhow::Error),
+}
+
 impl Owner {
-    fn of(parts: &Parts, door: &Door) -> Result<Self, Response> {
+    fn of(parts: &Parts, door: &Door) -> Result<Self, No> {
         if parts.method == Method::POST && !session::is_from_here(&parts.headers) {
-            return Err(refused());
+            return Err(No::Foreign);
         }
-        let computer = signed_in(door, &parts.headers).ok_or_else(locked)?;
+        let computer = signed_in(door, &parts.headers).ok_or(No::Locked)?;
         let zone = zone_of(&parts.headers).map(str::to_owned);
         let kept = door.is_reached(&parts.headers).and_then(|()| match &zone {
             Some(zone) => door.book().is_in_zone(computer.id, zone),
             None => Ok(()),
         });
-        kept.map_err(|error| Broken(error).into_response())?;
+        kept.map_err(No::Broken)?;
         Ok(Self {
             headers: parts.headers.clone(),
             zone: zone.or(computer.zone),

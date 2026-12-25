@@ -251,7 +251,7 @@ fn a_whole_answer_clears_the_account() {
         model: "claude-x",
         sent_at,
     };
-    assert!(answered(&mut outs, &call(-1)).is_empty());
+    assert_eq!(answered(&mut outs, &call(-1)).len(), 0);
     assert_eq!(answered(&mut outs, &call(1)).len(), 1);
     assert_eq!(outs.len(), 1);
 }

@@ -111,11 +111,7 @@ impl State {
                 decide::Account {
                     id: a.id,
                     kind: a.kind,
-                    models: a
-                        .other
-                        .as_ref()
-                        .map(|o| o.models.clone())
-                        .unwrap_or_default(),
+                    models: a.other.as_ref().map_or_default(|o| o.models.clone()),
                     reads: match a.kind {
                         Kind::ClaudePlan | Kind::AnthropicKey => CLAUDE_READS,
                         Kind::ChatGptPlan | Kind::OpenAiKey => GPT_READS,
@@ -590,10 +586,12 @@ impl Book {
         zone: Option<&str>,
     ) -> anyhow::Result<Computer> {
         let mut state = locked(&self.state);
-        let name = std::iter::once(wanted.to_owned())
-            .chain((2..).map(|n| format!("{wanted} {n}")))
-            .find(|name| state.computers.iter().all(|c| c.name != *name))
-            .unwrap_or_default();
+        let mut name = wanted.to_owned();
+        let mut number = 1_usize;
+        while state.computers.iter().any(|c| c.name == name) {
+            number += 1;
+            name = format!("{wanted} {number}");
+        }
         let key_hash = hashed(key);
         let id = accounts::add_computer(&locked(&self.db), &name, role, key_hash, zone)?;
         let computer = Computer {

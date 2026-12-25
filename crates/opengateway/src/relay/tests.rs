@@ -188,15 +188,11 @@ fn question(model: &str) -> Value {
 }
 
 fn events(frames: &[Value]) -> Reply {
-    let body = frames
-        .iter()
-        .map(|data| {
-            format!(
-                "event: {}\ndata: {data}\n\n",
-                data["type"].as_str().unwrap()
-            )
-        })
-        .collect();
+    let mut body = String::new();
+    for data in frames {
+        let event = data["type"].as_str().unwrap();
+        body += &["event: ", event, "\ndata: ", &data.to_string(), "\n\n"].concat();
+    }
     Reply {
         status: 200,
         headers: vec![("content-type", "text/event-stream".to_owned())],

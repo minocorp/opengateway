@@ -73,7 +73,7 @@ fn days<T>(
     let day = |item: &T| facts.clock.day(at(item));
     let mut sections: Vec<Html> = items
         .chunk_by(|a, b| day(a) == day(b))
-        .map(|chunk| section(&chunk.first().map(&day).unwrap_or_default(), chunk))
+        .map(|chunk| section(&chunk.first().map_or_default(&day), chunk))
         .collect();
     let has_today = items.first().is_some_and(|item| day(item) == "Today");
     if today.is_some() && !has_today {

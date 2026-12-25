@@ -11,7 +11,8 @@ use super::{Owner, Renews, command, missing, page as document};
 use crate::door::session::Opens;
 use crate::door::{Broken, Door, join_line};
 use crate::words::Facts;
-use crate::words::home::{self, Action, Headline, Row, Tone};
+use crate::words::home::{self, Action, Headline, Tone};
+use crate::words::rows::{self, Row};
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct Shown {
@@ -97,7 +98,7 @@ fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
     let is_open = shown.open == Some(row.id);
     let here = html("/admin?open={}", &[&row.id]);
     let seen = facts.view.accounts.iter().find(|s| s.account.id == row.id);
-    let vendor = seen.map(home::vendor_of).unwrap_or_default();
+    let vendor = seen.map_or_default(home::vendor_of);
     if is_open && shown.doing == "remove" {
         let ends = if row.kind.is_paid() {
             html("This does not end the key at {}.", &[&vendor])
@@ -128,7 +129,7 @@ fn actions(facts: &Facts, row: &Row, shown: &Shown) -> Html {
         .iter()
         .map(|sentence| html("<p>{}</p>", &[sentence]))
         .collect();
-    let name = seen.map(|s| s.account.name.as_str()).unwrap_or_default();
+    let name = seen.map_or_default(|s| s.account.name.as_str());
     if is_open && shown.doing == "rename" {
         let wrong = (!shown.wrong.is_empty()).then(|| {
             html(
@@ -241,7 +242,7 @@ fn body(
     let title: Vec<String> = headline.title.iter().map(ToString::to_string).collect();
     let title = title.join(" ").trim_end_matches('.').to_owned();
     let header = header(door, facts, &headline, address)?;
-    let accounts = home::accounts(facts);
+    let accounts = rows::accounts(facts);
     let widest = accounts
         .plans
         .iter()

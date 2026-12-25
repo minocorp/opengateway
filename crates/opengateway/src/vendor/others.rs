@@ -115,14 +115,13 @@ pub(super) fn trouble(status: u16, headers: &HeaderMap, body: &Value, now: i64) 
     match number(body) {
         // https://docs.z.ai/api-reference/api-code
         1304 | 1308 | 1310 | 1316..=1321 => Some(limit(window(message), false)),
-        1113 => Some(Trouble::NoMoney),
-        1309 | 1311 | 1313..=1315 => Some(Trouble::Refused),
         // The five hours of MiniMax count for some of its models only.
         // https://platform.minimax.io/docs/api-reference/errorcode
         2056 => Some(limit(FIVE_HOURS, true)),
         2067 => Some(limit(None, false)),
-        1008 | 2053 => Some(Trouble::NoMoney),
-        2057 | 2061 | 2068 => Some(Trouble::Refused),
+        // The first of Z.ai, the others of MiniMax.
+        1008 | 1113 | 2053 => Some(Trouble::NoMoney),
+        1309 | 1311 | 1313..=1315 | 2057 | 2061 | 2068 => Some(Trouble::Refused),
         _ => None,
     }
 }

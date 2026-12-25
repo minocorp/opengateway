@@ -1,9 +1,8 @@
 use super::time::{Clock, plural};
 use super::{Facts, Text};
-use crate::book::{Doing, Event, Happened, PaidUse, Seen, Working};
+use crate::book::{Doing, Event, Happened, Seen, Working};
 use crate::decide::{AccountId, Kind, Out, Why, may_serve};
 
-const AN_HOUR: i64 = 3_600_000;
 const SOON: i64 = 14 * 86_400_000;
 const AT_ABOUT_THE_SAME_TIME: i64 = 600_000;
 const CLAUDE_CODE: &str = "Claude Code";
@@ -65,7 +64,7 @@ impl Headline {
 
 // What keeps an account as a whole from answering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(super) enum State {
     Free,
     Paused,
     SignedOut {
@@ -170,7 +169,7 @@ pub(crate) fn vendor_of(seen: &Seen) -> &str {
     }
 }
 
-fn limit_name(window: Option<u32>) -> &'static str {
+pub(super) fn limit_name(window: Option<u32>) -> &'static str {
     match window {
         Some(300) => "5-hour limit",
         Some(10_080) => "weekly limit",
@@ -178,17 +177,17 @@ fn limit_name(window: Option<u32>) -> &'static str {
     }
 }
 
-fn is_working(working: &Working) -> bool {
+pub(super) fn is_working(working: &Working) -> bool {
     working.doing != Doing::Stopped
 }
 
-struct Home<'a> {
-    facts: &'a Facts,
-    accounts: Vec<(&'a Seen, State)>,
+pub(super) struct Home<'a> {
+    pub(super) facts: &'a Facts,
+    pub(super) accounts: Vec<(&'a Seen, State)>,
 }
 
 impl<'a> Home<'a> {
-    fn new(facts: &'a Facts) -> Self {
+    pub(super) fn new(facts: &'a Facts) -> Self {
         let accounts = facts
             .view
             .accounts
@@ -198,7 +197,7 @@ impl<'a> Home<'a> {
         Self { facts, accounts }
     }
 
-    fn clock(&self) -> &Clock {
+    pub(super) fn clock(&self) -> &Clock {
         &self.facts.clock
     }
 
@@ -223,7 +222,7 @@ impl<'a> Home<'a> {
         }
     }
 
-    fn open(&self) -> impl Iterator<Item = &'a Seen> {
+    pub(super) fn open(&self) -> impl Iterator<Item = &'a Seen> {
         self.accounts
             .iter()
             .filter(|(_, state)| self.is_open(*state))
@@ -231,7 +230,7 @@ impl<'a> Home<'a> {
     }
 
     // The soonest time an account that may serve this program is back.
-    fn back(&self, test: impl Fn(&Seen) -> bool) -> Option<(i64, &'a Seen)> {
+    pub(super) fn back(&self, test: impl Fn(&Seen) -> bool) -> Option<(i64, &'a Seen)> {
         self.accounts
             .iter()
             .filter(|(seen, _)| test(seen))
@@ -664,11 +663,10 @@ impl<'a> Home<'a> {
                 .iter()
                 .find(|answer| answer.program == program)
                 .and_then(|answer| answer.answered.as_ref())
-                .map(|model| {
+                .map_or_default(|model| {
                     let until = if back.is_some() { " until then" } else { "" };
                     format!(" {program} gets {model}{until}.")
-                })
-                .unwrap_or_default();
+                });
             Some(Headline::new(Tone::Out, title).line(format!("{used_up}{gets}")))
         })
     }
@@ -683,8 +681,7 @@ impl<'a> Home<'a> {
             .facts
             .recent
             .first()
-            .map(|answer| format!(" Last answer {}.", self.clock().when(answer.at)))
-            .unwrap_or_default();
+            .map_or_default(|answer| format!(" Last answer {}.", self.clock().when(answer.at)));
         Headline::new(Tone::On, "Ready.")
             .line(format!("No agent is working.{last}"))
             .lines(self.moved())
@@ -707,283 +704,6 @@ pub(crate) fn headline(facts: &Facts) -> Headline {
         .or_else(|| home.on_a_paid_key())
         .or_else(|| home.on_another_vendor())
         .unwrap_or_else(|| home.calm())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Meter {
-    pub(crate) name: String,
-    pub(crate) left: u8,
-    pub(crate) note: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub(crate) id: AccountId,
-    pub(crate) label: String,
-    pub(crate) kind: Kind,
-    pub(crate) tone: Tone,
-    // Empty for a paid key, whose note says it all.
-    pub(crate) status: String,
-    // The status where there is little room.
-    pub(crate) short: Option<String>,
-    pub(crate) note: String,
-    pub(crate) meters: Vec<Meter>,
-    // What is said once the row is opened.
-    pub(crate) about: Vec<String>,
-    pub(crate) paused: bool,
-}
-
-fn window_name(minutes: u32) -> String {
-    match minutes {
-        10_080 => "week".to_owned(),
-        _ => format!("{} hours", minutes / 60),
-    }
-}
-
-// A window that has ended says nothing about the one that runs now.
-fn meters(facts: &Facts, seen: &Seen) -> Vec<Meter> {
-    let now = facts.view.now;
-    let Some(shares) = &seen.shares else {
-        return Vec::new();
-    };
-    let mut windows: Vec<_> = shares
-        .windows
-        .iter()
-        .filter(|w| w.ends_at.is_none_or(|end| end > now))
-        .collect();
-    windows.sort_by_key(|w| w.window_minutes);
-    windows
-        .into_iter()
-        .map(|window| {
-            let note = if now - shares.seen_at > AN_HOUR {
-                format!("as of {}", facts.clock.short(shares.seen_at))
-            } else {
-                window
-                    .ends_at
-                    .map(|end| format!("refills {}", facts.clock.short(end)))
-                    .unwrap_or_default()
-            };
-            Meter {
-                name: window_name(window.window_minutes),
-                left: window.left,
-                note,
-            }
-        })
-        .collect()
-}
-
-fn family(model: &str) -> &str {
-    if model.starts_with("claude") {
-        "Claude"
-    } else if model.starts_with("gpt") {
-        "GPT"
-    } else {
-        model
-    }
-}
-
-fn paid_note(paid: Option<&PaidUse>) -> String {
-    let Some(paid) = paid.filter(|p| p.questions > 0) else {
-        return "not used today".to_owned();
-    };
-    let count = usize::try_from(paid.questions).unwrap_or(0);
-    let for_whom = paid
-        .asked_by
-        .first()
-        .map(|(program, model)| format!(", for {program} asking for {}", family(model)))
-        .unwrap_or_default();
-    format!("{} today{for_whom}", plural(count, "question"))
-}
-
-impl Home<'_> {
-    fn row(&self, seen: &Seen, state: State) -> Row {
-        let clock = self.clock();
-        let account = &seen.account;
-        let label = account.label();
-        let agents = |test: fn(&Working) -> bool| {
-            self.facts
-                .view
-                .working
-                .iter()
-                .filter(|w| w.account == Some(account.id) && test(w))
-                .count()
-        };
-        let working = agents(is_working);
-        let waiting = agents(|w| matches!(w.doing, Doing::Waiting { .. }));
-        let is_paid = account.kind.is_paid();
-        let mut row = Row {
-            id: account.id,
-            label: label.clone(),
-            kind: account.kind,
-            tone: Tone::Quiet,
-            status: String::new(),
-            short: None,
-            note: String::new(),
-            meters: Vec::new(),
-            about: Vec::new(),
-            paused: account.paused,
-        };
-        match state {
-            State::Paused => row.status = "Paused".to_owned(),
-            State::SignedOut { since } => {
-                row.tone = Tone::Act;
-                row.status = if is_paid { "Key refused" } else { "Signed out" }.to_owned();
-                row.note = format!("since {}", clock.when(since));
-            }
-            State::Refused { since } => {
-                row.tone = Tone::Out;
-                row.status = format!("Refused since {}", clock.when(since));
-            }
-            State::NoMoney => {
-                row.tone = Tone::Act;
-                row.status = "No money left".to_owned();
-            }
-            State::UsedUp { until, window } => {
-                row.tone = Tone::Out;
-                row.status = "Used up".to_owned();
-                if let Some(until) = until {
-                    let (when, distance) = (clock.when(until), clock.distance(until));
-                    row.status = format!("Used up until {when} ({distance})");
-                    if when != clock.time(until) {
-                        let short = format!(
-                            "Used up until {} {} ({})",
-                            clock.short(until),
-                            clock.time(until),
-                            distance.trim_start_matches("in "),
-                        );
-                        row.short = Some(short);
-                    }
-                }
-                row.note = limit_name(window).to_owned();
-                if waiting > 0 {
-                    row.note = format!("{} \u{b7} {} waiting", row.note, plural(waiting, "agent"));
-                }
-            }
-            State::Silent { since, .. } => {
-                row.tone = Tone::Out;
-                row.status = format!("No answer since {}", clock.when(since));
-            }
-            State::Free if working > 0 => {
-                row.tone = Tone::On;
-                row.status = format!("Working for {}", plural(working, "agent"));
-            }
-            State::Free => row.status = "Ready".to_owned(),
-        }
-        if matches!(state, State::Free) {
-            row.meters = meters(self.facts, seen);
-        }
-        for out in &seen.outs {
-            if let Some(model) = &out.model
-                && out.why == Why::Limit
-            {
-                let until = out
-                    .time_is_named
-                    .then(|| format!(" until {}", clock.when(out.until)))
-                    .unwrap_or_default();
-                row.about.push(format!("{model} is used up{until}."));
-            }
-        }
-        let paid = self.facts.paid.iter().find(|p| p.account == label);
-        if is_paid {
-            row.about.push(paid.map_or_else(
-                || "Not used yet.".to_owned(),
-                |paid| {
-                    let day = match clock.day(paid.last_at).as_str() {
-                        "Today" => "today".to_owned(),
-                        "Yesterday" => "yesterday".to_owned(),
-                        _ => clock.date(paid.last_at),
-                    };
-                    format!("Last used {day} at {}.", clock.time(paid.last_at))
-                },
-            ));
-        }
-        if let Some(other) = &account.other {
-            row.about
-                .push(format!("Steps in with {}.", other.steps_in_with));
-        }
-        if let State::UsedUp { window, .. } = state {
-            for meter in meters(self.facts, seen) {
-                let of_this_limit = window.is_some_and(|w| window_name(w) == meter.name);
-                if !of_this_limit && meter.left > 0 {
-                    row.about.push(format!(
-                        "Of the other limit, {} {}% left.",
-                        meter.name, meter.left
-                    ));
-                }
-            }
-        }
-        if account.sign_in.refresh.is_none()
-            && let Some(ends) = account.sign_in.expires_at
-        {
-            row.about
-                .push(format!("This sign-in ends on {}.", clock.date(ends)));
-        }
-        if is_paid {
-            if row.status.is_empty() || matches!(state, State::Free) {
-                let steps_in = account
-                    .other
-                    .as_ref()
-                    .map(|o| format!("steps in with {}, ", o.steps_in_with))
-                    .unwrap_or_default();
-                row.note = format!("{steps_in}{}", paid_note(paid));
-            } else {
-                row.note = std::mem::take(&mut row.status);
-            }
-            row.status = String::new();
-            row.short = None;
-            if row.tone == Tone::On || row.tone == Tone::Out {
-                row.tone = Tone::Quiet;
-            }
-        } else if let Some(other) = &account.other
-            && matches!(state, State::Free)
-        {
-            row.note = format!("steps in with {}", other.steps_in_with);
-        }
-        row
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Accounts {
-    // Said above the plans when nothing is left.
-    pub(crate) heading: Option<&'static str>,
-    pub(crate) plans: Vec<Row>,
-    pub(crate) paid: Vec<Row>,
-}
-
-pub(crate) fn accounts(facts: &Facts) -> Accounts {
-    let home = Home::new(facts);
-    let nothing_left = !home.accounts.is_empty() && home.open().next().is_none();
-    let mut plans: Vec<_> = home
-        .accounts
-        .iter()
-        .filter(|(seen, _)| !seen.account.kind.is_paid())
-        .collect();
-    if nothing_left {
-        plans.sort_by_key(|(_, state)| match *state {
-            State::UsedUp { until, .. } => until.unwrap_or(i64::MAX - 1),
-            State::Silent { until, .. } => until,
-            State::Free
-            | State::Paused
-            | State::SignedOut { .. }
-            | State::Refused { .. }
-            | State::NoMoney => i64::MAX,
-        });
-    }
-    let comes_back = home.back(|seen| !seen.account.kind.is_paid()).is_some();
-    Accounts {
-        heading: (nothing_left && comes_back).then_some("In the order they come back"),
-        plans: plans
-            .into_iter()
-            .map(|(seen, state)| home.row(seen, *state))
-            .collect(),
-        paid: home
-            .accounts
-            .iter()
-            .filter(|(seen, _)| seen.account.kind.is_paid())
-            .map(|(seen, state)| home.row(seen, *state))
-            .collect(),
-    }
 }
 
 // "Today 312 questions were answered, 5 of them after a move. None failed."

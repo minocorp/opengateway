@@ -14,7 +14,8 @@ use tokio::task::JoinHandle;
 use super::session::Opens;
 use super::{Door, join_line};
 use crate::words::history::{self, Entry};
-use crate::words::home::{self, Action, Row};
+use crate::words::home::{self, Action};
+use crate::words::rows::{self, Row};
 use crate::words::{Facts, computers};
 
 const SOCKET: &str = "socket";
@@ -130,7 +131,7 @@ fn summary(door: &Door, facts: &Facts) -> anyhow::Result<String> {
             join_line(&door.address().unwrap_or_default(), &code)
         )?;
     }
-    let accounts = home::accounts(facts);
+    let accounts = rows::accounts(facts);
     if !accounts.plans.is_empty() {
         writeln!(out)?;
         if let Some(heading) = accounts.heading {
@@ -214,11 +215,8 @@ fn log(door: &Door, facts: &Facts, wanted: &str) -> anyhow::Result<String> {
         let answered = answer
             .answered
             .as_ref()
-            .map(|model| format!(" \u{2192} {model}"))
-            .unwrap_or_default();
-        let why = history::why_moved(answer)
-            .map(|why| format!("  {why}"))
-            .unwrap_or_default();
+            .map_or_default(|model| format!(" \u{2192} {model}"));
+        let why = history::why_moved(answer).map_or_default(|why| format!("  {why}"));
         writeln!(
             out,
             "  {} {}  {}  {}  {}{answered}  {}{why}",

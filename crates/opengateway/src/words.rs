@@ -1,6 +1,7 @@
 pub(crate) mod computers;
 pub(crate) mod history;
 pub(crate) mod home;
+pub(crate) mod rows;
 mod text;
 pub(crate) mod time;
 

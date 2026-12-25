@@ -171,7 +171,7 @@ pub(crate) fn command(words: &[String]) -> anyhow::Result<String> {
         [] | ["log", ..] => terminal::ask(&home()?, &words),
         [unknown, ..] => {
             let address = home().and_then(|home| terminal::ask(&home, &["address"]));
-            let at = address.map(|at| format!(": {at}")).unwrap_or_default();
+            let at = address.map_or_default(|at| format!(": {at}"));
             anyhow::bail!(
                 "There is no command \"{unknown}\". Plans are added on the page{at}\n\
                  For a link that opens it, run: opengateway"

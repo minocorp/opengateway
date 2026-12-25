@@ -49,7 +49,7 @@ fn went_on(agents: &[Agent], text: Text) -> Text {
 }
 
 fn went_out(account: &str, reason: Reason, model: Option<&str>) -> Text {
-    let of = model.map(|m| format!(" for {m}")).unwrap_or_default();
+    let of = model.map_or_default(|m| format!(" for {m}"));
     let name = || Text::default().account(account);
     match reason.why {
         Why::Limit => name().say(format!(
@@ -114,15 +114,12 @@ fn stopped(facts: &Facts, happened: &Happened, until: Option<i64>) -> Text {
 }
 
 fn failed(facts: &Facts, happened: &Happened, failure: &Failure) -> Entry {
-    let went_on = happened
-        .went_on_at
-        .map(|at| {
-            format!(
-                " The conversation went on at {}.",
-                facts.clock.time_with_seconds(at)
-            )
-        })
-        .unwrap_or_default();
+    let went_on = happened.went_on_at.map_or_default(|at| {
+        format!(
+            " The conversation went on at {}.",
+            facts.clock.time_with_seconds(at)
+        )
+    });
     let said = (!failure.words.is_empty()).then(|| {
         let who = format!(
             "{}\u{2019}s words ({})",
@@ -253,21 +250,17 @@ pub(crate) fn entry_text(entry: &Entry) -> String {
     let said = entry
         .said
         .as_ref()
-        .map(|(who, words)| format!(" {who}: {words}"))
-        .unwrap_or_default();
+        .map_or_default(|(who, words)| format!(" {who}: {words}"));
     let meta = entry
         .meta
         .as_ref()
-        .map(|meta| format!(" {meta}"))
-        .unwrap_or_default();
+        .map_or_default(|meta| format!(" {meta}"));
     format!("{}{said}{meta}", entry.text)
 }
 
 pub(crate) fn answer_text(facts: &Facts, answer: &Answer) -> String {
     let answered = answer.answered.as_deref().unwrap_or_default();
-    let why = why_moved(answer)
-        .map(|why| why.to_string())
-        .unwrap_or_default();
+    let why = why_moved(answer).map_or_default(|why| why.to_string());
     format!(
         "{} 200 {} {} {} {answered} {} {why}",
         facts.clock.time_with_seconds(answer.at),

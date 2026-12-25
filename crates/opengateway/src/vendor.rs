@@ -148,7 +148,7 @@ pub(crate) fn authorize(account: &Account, headers: &mut HeaderMap) {
     match account.kind {
         Kind::AnthropicKey => set(headers, "x-api-key", token),
         Kind::OpenAiKey | Kind::OtherPlan | Kind::OtherKey => {
-            set(headers, "authorization", &format!("Bearer {token}"))
+            set(headers, "authorization", &format!("Bearer {token}"));
         }
         Kind::ChatGptPlan => {
             set(headers, "authorization", &format!("Bearer {token}"));

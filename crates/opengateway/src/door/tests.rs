@@ -30,7 +30,11 @@ async fn vendor(Of(vendor): Of<Arc<Vendor>>, uri: Uri, headers: HeaderMap) -> Re
     let token = key(&headers).unwrap_or_default();
     let refused = says(401, &json!({ "error": { "message": "invalid x-api-key" } }));
     match uri.path() {
-        "/v1/models" | "/openai/models" if token.ends_with("bad") => refused,
+        "/v1/models" | "/openai/models" | "/v1/messages" | "/other/v1/messages"
+            if token.ends_with("bad") =>
+        {
+            refused
+        }
         "/v1/models" | "/openai/models" => {
             let mut response = says(200, &json!({ "data": [{ "id": "claude-opus-5-6" }] }));
             let organization = format!("org-{token}").parse().unwrap();
@@ -39,7 +43,6 @@ async fn vendor(Of(vendor): Of<Arc<Vendor>>, uri: Uri, headers: HeaderMap) -> Re
                 .insert("anthropic-organization-id", organization);
             response
         }
-        "/v1/messages" | "/other/v1/messages" if token.ends_with("bad") => refused,
         "/v1/messages" | "/other/v1/messages" => says(
             200,
             &json!({ "id": "m", "type": "message", "role": "assistant", "model": "claude-opus-5-6",

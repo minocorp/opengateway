@@ -304,8 +304,7 @@ impl Vendors {
             .get("models")
             .or_else(|| body.get("data"))
             .and_then(Value::as_array)
-            .map(|models| models.iter().collect())
-            .unwrap_or_default();
+            .map_or_default(|models| models.iter().collect());
         match account.kind {
             Kind::ChatGptPlan => {
                 listed.retain(|m| m.get("visibility").is_none_or(|v| v == "list"));
