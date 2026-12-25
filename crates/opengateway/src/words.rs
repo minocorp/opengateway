@@ -126,3 +126,9 @@ pub(crate) fn unknown_key(address: &str) -> ErrorBody {
     );
     ErrorBody::new(401, ErrorKind::Authentication, message)
 }
+
+pub(crate) fn no_such_address() -> ErrorBody {
+    let message = "OpenGateway answers at /v1/messages (the Anthropic Messages API) and at \
+                   /v1/responses (the OpenAI Responses API).";
+    ErrorBody::new(404, ErrorKind::InvalidRequest, message)
+}

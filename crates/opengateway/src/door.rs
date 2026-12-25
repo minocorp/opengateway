@@ -20,7 +20,6 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use proto::Api;
-use proto::error::{ErrorBody, ErrorKind};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -164,10 +163,7 @@ async fn nothing_here(uri: Uri) -> Response {
     if !uri.path().starts_with("/v1") {
         return page::missing();
     }
-    let message = "OpenGateway answers at /v1/messages (the Anthropic Messages API) and at \
-                   /v1/responses (the OpenAI Responses API).";
-    let error = ErrorBody::new(404, ErrorKind::InvalidRequest, message);
-    refusal(Api::Responses, &error).into_response()
+    refusal(Api::Responses, &words::no_such_address()).into_response()
 }
 
 fn home() -> anyhow::Result<PathBuf> {
