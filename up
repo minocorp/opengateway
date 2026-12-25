@@ -11,9 +11,11 @@ main() {
     { [ -n "${OPENGATEWAY_IMAGE:-}" ] && docker image inspect "$image" >/dev/null 2>&1; } ||
     stop "Cannot get $image. Nothing was changed."
 
-  # A machine that lost its power during an update still has the old one under this name.
-  docker container inspect opengateway >/dev/null 2>&1 ||
-    docker rename opengateway-old opengateway >/dev/null 2>&1 || true
+  # An update that lost its power left this one behind, the last that was seen to work.
+  if docker container inspect opengateway-old >/dev/null 2>&1; then
+    docker rm -f opengateway >/dev/null 2>&1 || true
+    docker rename opengateway-old opengateway
+  fi
 
   address=$(own_address)
   # Only this one, also because OrbStack does not answer at that of Tailscale when it is to listen
@@ -37,7 +39,6 @@ main() {
   trap 'exit 1' HUP INT TERM
   if docker container inspect opengateway >/dev/null 2>&1; then
     old=opengateway-old
-    docker rm -f "$old" >/dev/null 2>&1 || true
     docker stop opengateway >/dev/null
     docker rename opengateway "$old"
   fi
@@ -47,7 +48,7 @@ main() {
     "$image" $command >/dev/null || stop "OpenGateway did not start."
 
   tries=0
-  until curl -fsS -m 5 "http://$listen:8787/healthz" >/dev/null 2>&1 &&
+  until curl -fsS --noproxy '*' -m 5 "http://$listen:8787/healthz" >/dev/null 2>&1 &&
     said=$(docker exec opengateway opengateway 2>/dev/null); do
     tries=$((tries + 1))
     if [ "$tries" -ge 30 ]; then
@@ -67,7 +68,7 @@ main() {
         "Install Tailscale on this machine and run this line again, or put an HTTPS proxy in front of port 8787 and open the link at its address."
       ;;
     *)
-      printf '\n%s\n' "The link opens inside this machine's network." \
+      printf '\n%s\n' "The link opens inside this machine's network. If it does not, its firewall has to let port 8787 through; from the internet that port should stay closed." \
         "To come from elsewhere, install Tailscale here, run \`docker rm -f opengateway\` and this line again (your plans stay; each computer needs its line once more), or put an HTTPS proxy in front of port 8787."
       ;;
   esac
