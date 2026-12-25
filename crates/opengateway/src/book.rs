@@ -3,6 +3,7 @@ mod history;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -209,8 +210,13 @@ pub(crate) struct Asked<'a> {
 impl Book {
     pub(crate) fn open(home: &Path) -> anyhow::Result<Self> {
         fs::create_dir_all(home).with_context(|| format!("cannot make {}", home.display()))?;
-        fs::set_permissions(home, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("cannot protect {}", home.display()))?;
+        match fs::set_permissions(home, fs::Permissions::from_mode(0o700)) {
+            // A volume of Kubernetes belongs to root. The files in it are closed to others anyway.
+            Err(error) if error.kind() != ErrorKind::PermissionDenied => {
+                return Err(error).with_context(|| format!("cannot protect {}", home.display()));
+            }
+            Ok(()) | Err(_) => {}
+        }
         // SQLite gives the files beside a database the permissions of the database.
         for name in ["accounts.db", "history.db", "lock"] {
             let path = home.join(name);
