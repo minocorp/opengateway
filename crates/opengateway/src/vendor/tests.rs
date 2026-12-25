@@ -320,3 +320,18 @@ fn what_names_a_server_only_returns_to_the_account_it_came_from() {
     assert_eq!(state(7), "abc");
     assert_eq!(state(8), "");
 }
+
+#[test]
+fn every_vendor_says_in_its_own_words_that_a_question_is_too_long() {
+    for words in [
+        "prompt is too long: 1000001 tokens > 1000000 maximum",
+        "Usage credits are required for long context requests.",
+        "Invalid request: Your request exceeded model token limit: 262144",
+        "Prompt too long",
+    ] {
+        let body = json!({ "error": { "message": words } }).to_string();
+        assert!(is_about_length(body.as_bytes()), "{words}");
+    }
+    let other = json!({ "error": { "message": "max_tokens is too large" } }).to_string();
+    assert!(!is_about_length(other.as_bytes()));
+}

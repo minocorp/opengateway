@@ -360,6 +360,14 @@ pub(crate) const TOO_LONG: &str = "prompt is too long";
 // Claude Code shortens the conversation when it reads this.
 // https://github.com/anthropics/claude-code/issues/61869
 const LONG_CONTEXT: &str = "required for long context";
+// Of Anthropic's plans, of Kimi and of Z.ai.
+// https://platform.kimi.ai/docs/api/errors
+// https://docs.z.ai/api-reference/api-code
+const TOO_LONG_ELSEWHERE: [&str; 3] = [
+    LONG_CONTEXT,
+    "exceeded model token limit",
+    "Prompt too long",
+];
 
 fn error_of(data: &Value) -> &Value {
     data.pointer("/response/error")
@@ -372,7 +380,9 @@ pub(crate) fn is_about_length(body: &[u8]) -> bool {
     let error = error_of(&body);
     field(error, "/code") == "context_length_exceeded"
         || field(error, "/message").starts_with(TOO_LONG)
-        || field(error, "/message").contains(LONG_CONTEXT)
+        || TOO_LONG_ELSEWHERE
+            .iter()
+            .any(|words| field(error, "/message").contains(words))
 }
 
 // https://github.com/openai/codex/issues/56164
