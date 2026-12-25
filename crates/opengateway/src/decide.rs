@@ -303,6 +303,8 @@ pub(crate) fn record(
     now: i64,
 ) -> Option<Out> {
     let why = trouble.why();
+    // What was written down before the clock was set back says nothing about now.
+    outs.retain(|out| out.since <= now);
     let is_known = outs
         .iter()
         .filter(|out| out.covers(call.account, call.model))

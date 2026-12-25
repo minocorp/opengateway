@@ -108,7 +108,7 @@ impl World {
     }
 
     // The trouble, and whether the answer had already begun.
-    fn call(&mut self, index: usize, now: i64) -> Result<(), (Trouble, bool)> {
+    fn call(&mut self, index: usize, now: i64) -> Heard {
         if index >= 4 {
             return Ok(());
         }
@@ -155,173 +155,233 @@ const KINDS: [Kind; 6] = [
 const TROUBLE: usize = 6;
 const TRIES: usize = 4;
 
+type Heard = Result<(), (Trouble, bool)>;
+
+#[derive(Clone, Copy)]
+enum Step {
+    Ask,
+    Hear {
+        account: AccountId,
+        sent_at: i64,
+        heard: Heard,
+    },
+}
+
 struct Agent {
     is_claude_code: bool,
     turns_left: usize,
     last: Option<AccountId>,
+    step: Step,
+    turn_began: i64,
+    asked_at: i64,
+    tries: usize,
+}
+
+impl Agent {
+    fn new(is_claude_code: bool) -> Self {
+        Self {
+            is_claude_code,
+            turns_left: 0,
+            last: None,
+            step: Step::Ask,
+            turn_began: 0,
+            asked_at: 0,
+            tries: 0,
+        }
+    }
+
+    fn model(&self) -> &'static str {
+        if self.is_claude_code {
+            "claude-x"
+        } else {
+            "gpt-x"
+        }
+    }
+}
+
+enum Turn {
+    GoesOn(i64),
+    Ended(Option<AccountId>),
+}
+
+struct Pool {
+    world: World,
+    accounts: Vec<Account>,
+    outs: Vec<Out>,
+}
+
+impl Pool {
+    fn step(&mut self, agent: &mut Agent, now: i64) -> Turn {
+        let model = agent.model();
+        match std::mem::replace(&mut agent.step, Step::Ask) {
+            Step::Ask => {
+                let question = Question {
+                    model,
+                    claude_code: agent.is_claude_code,
+                    tokens: 10_000,
+                    patience_until: agent.asked_at + 240_000,
+                    cannot_read: &[],
+                    last: agent.last,
+                    called_invalid_by: None,
+                };
+                let account = match decide(&question, &self.accounts, &self.outs, now) {
+                    Choice::Wait(until) => return Turn::GoesOn(until),
+                    Choice::Refuse(_) | Choice::TooLong(_) => return Turn::Ended(None),
+                    Choice::Send { account, knock } => {
+                        if knock {
+                            knocked(&mut self.outs, account, now);
+                        }
+                        account
+                    }
+                };
+                let index = usize::try_from(account).unwrap();
+                let heard = self.world.call(index, now);
+                if index < 4 {
+                    let week = self.world.scale.windows[1];
+                    self.accounts[index].ends_at = Some(self.world.plans[index].began[1] + week);
+                }
+                agent.step = Step::Hear {
+                    account,
+                    sent_at: now,
+                    heard,
+                };
+                let is_silent = matches!(heard, Err((Trouble::Silent, _)));
+                Turn::GoesOn(now + if is_silent { 90 * SECOND } else { 20 })
+            }
+            Step::Hear {
+                account,
+                sent_at,
+                heard,
+            } => {
+                let call = Call {
+                    account,
+                    model,
+                    sent_at,
+                };
+                let Err((trouble, has_begun)) = heard else {
+                    answered(&mut self.outs, &call);
+                    return Turn::Ended(Some(account));
+                };
+                record(&mut self.outs, &call, trouble, now);
+                if !has_begun {
+                    return Turn::GoesOn(now);
+                }
+                agent.tries += 1;
+                agent.asked_at = now + 300;
+                if agent.tries == TRIES {
+                    Turn::Ended(None)
+                } else {
+                    Turn::GoesOn(agent.asked_at)
+                }
+            }
+        }
+    }
 }
 
 fn id(index: usize) -> AccountId {
     AccountId::try_from(index).unwrap()
 }
 
-#[expect(clippy::too_many_lines, reason = "one simulated week")]
+// One thing that goes wrong with one of the plans.
+fn trouble(pool: &mut Pool, dice: &mut Dice, now: i64, is_somebody_banned: &mut bool) {
+    let target = dice.below(4);
+    let state = match dice.below(10) {
+        0..=3 => State::Overloaded,
+        4 => State::SignedOut,
+        5 => State::Breaking,
+        6 if !*is_somebody_banned => State::Banned,
+        6 | 7 => State::Silent,
+        8 => {
+            pool.world.plans[target].used[0] = 0;
+            return;
+        }
+        // The gateway starts anew.
+        _ => {
+            pool.outs
+                .retain(|out| !matches!(out.why, Why::Outage | Why::Silent));
+            return;
+        }
+    };
+    let lasts = dice.between(pool.world.scale.trouble_lasts);
+    let plan = &mut pool.world.plans[target];
+    if plan.state != State::Banned {
+        *is_somebody_banned |= state == State::Banned;
+        plan.state = state;
+        plan.back_at = now + lasts;
+    }
+}
+
 fn week(seed: u64, scale: Scale) -> Score {
     let mut dice = Dice(seed);
-    let mut world = World {
-        scale,
-        plans: [Plan {
-            state: State::Healthy,
-            back_at: 0,
-            began: [0; 2],
-            used: [0; 2],
-        }; 4],
+    let plan = Plan {
+        state: State::Healthy,
+        back_at: 0,
+        began: [0; 2],
+        used: [0; 2],
     };
-    let mut accounts: Vec<Account> = (0..6).map(|i| account(id(i), KINDS[i])).collect();
-    let mut outs = Vec::new();
+    let mut pool = Pool {
+        world: World {
+            scale,
+            plans: [plan; 4],
+        },
+        accounts: (0..6).map(|i| account(id(i), KINDS[i])).collect(),
+        outs: Vec::new(),
+    };
     let mut score = Score::default();
-    let mut agents: Vec<Agent> = (0..6)
-        .map(|i| Agent {
-            is_claude_code: i < 4,
-            turns_left: 0,
-            last: None,
-        })
-        .collect();
+    let mut agents: Vec<Agent> = (0..6).map(|i| Agent::new(i < 4)).collect();
     let mut queue: BinaryHeap<_> = (0..6).map(|agent| Reverse((0, agent))).collect();
     queue.push(Reverse((dice.between(scale.trouble_every), TROUBLE)));
     let mut unhealthy_at = [i64::MIN / 2; 6];
     let mut is_somebody_banned = false;
 
-    while let Some(Reverse((start, who))) = queue.pop() {
-        if start >= scale.length {
-            break;
-        }
-        let observe = |world: &mut World, unhealthy_at: &mut [i64; 6], now: i64| {
-            for (index, slot) in unhealthy_at.iter_mut().enumerate() {
-                if !world.is_healthy(index, now) {
-                    *slot = now;
-                }
-            }
-        };
+    while let Some(Reverse((now, who))) = queue.pop()
+        && now < scale.length
+    {
         if who == TROUBLE {
-            let target = dice.below(4);
-            let state = match dice.below(10) {
-                0..=3 => Some(State::Overloaded),
-                4 => Some(State::SignedOut),
-                5 => Some(State::Breaking),
-                6 if !is_somebody_banned => Some(State::Banned),
-                6 | 7 => Some(State::Silent),
-                8 => None,
-                _ => {
-                    outs.retain(|out: &Out| !matches!(out.why, Why::Outage | Why::Silent));
-                    None
-                }
-            };
-            let lasts = dice.between(scale.trouble_lasts);
-            let plan = &mut world.plans[target];
-            match state {
-                Some(state) if plan.state != State::Banned => {
-                    is_somebody_banned |= state == State::Banned;
-                    plan.state = state;
-                    plan.back_at = start + lasts;
-                }
-                Some(_) => {}
-                None => plan.used[0] = 0,
+            trouble(&mut pool, &mut dice, now, &mut is_somebody_banned);
+            queue.push(Reverse((now + dice.between(scale.trouble_every), TROUBLE)));
+        }
+        for (index, slot) in unhealthy_at.iter_mut().enumerate() {
+            if !pool.world.is_healthy(index, now) {
+                *slot = now;
             }
-            observe(&mut world, &mut unhealthy_at, start);
-            queue.push(Reverse((
-                start + dice.between(scale.trouble_every),
-                TROUBLE,
-            )));
+        }
+        let Some(agent) = agents.get_mut(who) else {
             continue;
-        }
-        observe(&mut world, &mut unhealthy_at, start);
-        let agent = &mut agents[who];
-        if agent.turns_left == 0 {
-            agent.turns_left = 4 + dice.below(16);
-            agent.last = None;
-        }
-        let model = if agent.is_claude_code {
-            "claude-x"
-        } else {
-            "gpt-x"
         };
-        let mut now = start;
-        let mut answered_by = None;
-        'tries: for _ in 0..TRIES {
-            let asked_at = now;
-            loop {
-                let question = Question {
-                    model,
-                    claude_code: agent.is_claude_code,
-                    tokens: 10_000,
-                    patience_until: asked_at + 240_000,
-                    cannot_read: &[],
-                    last: agent.last,
-                    called_invalid_by: None,
-                };
-                let account = match decide(&question, &accounts, &outs, now) {
-                    Choice::Wait(until) => {
-                        now = until;
-                        observe(&mut world, &mut unhealthy_at, now);
-                        continue;
-                    }
-                    Choice::Refuse(_) | Choice::TooLong(_) => break 'tries,
-                    Choice::Send { account, knock } => {
-                        if knock {
-                            knocked(&mut outs, account, now);
-                        }
-                        account
-                    }
-                };
-                let call = Call {
-                    account,
-                    model,
-                    sent_at: now,
-                };
-                now += 20;
-                let index = usize::try_from(account).unwrap();
-                let result = world.call(index, now);
-                if index < 4 {
-                    accounts[index].ends_at = Some(world.plans[index].began[1] + scale.windows[1]);
-                }
-                match result {
-                    Ok(()) => {
-                        answered(&mut outs, &call);
-                        answered_by = Some(account);
-                        break 'tries;
-                    }
-                    Err((trouble, has_begun)) => {
-                        if trouble == Trouble::Silent {
-                            now += 90_000;
-                        }
-                        record(&mut outs, &call, trouble, now);
-                        if has_begun {
-                            now += 300;
-                            continue 'tries;
-                        }
-                    }
-                }
+        let answered_by = match pool.step(agent, now) {
+            Turn::GoesOn(at) => {
+                queue.push(Reverse((at, who)));
+                continue;
             }
-        }
-        observe(&mut world, &mut unhealthy_at, now);
+            Turn::Ended(answered_by) => answered_by,
+        };
         score.turns += 1;
         let first = if agent.is_claude_code { 0 } else { 2 };
+        let free_since =
+            |from: usize, to: usize, at: i64| unhealthy_at[from..to].iter().any(|bad| *bad < at);
+        let mut next = now + dice.between(scale.think);
         if let Some(account) = answered_by {
             agent.last = Some(account);
-            agent.turns_left -= 1;
-            let a_plan_was_free = unhealthy_at[first..4].iter().any(|at| *at < start - MINUTE);
-            if account >= 4 && a_plan_was_free {
+            agent.turns_left = agent.turns_left.saturating_sub(1);
+            if account >= 4 && free_since(first, 4, agent.turn_began - MINUTE) {
                 score.paid_without_need += 1;
             }
         } else {
             agent.turns_left = 0;
-            if unhealthy_at[first..].iter().any(|at| *at < start) {
+            next += 3 * SECOND;
+            if free_since(first, 6, agent.turn_began) {
                 score.wrong_stops += 1;
             }
-            now += 3_000;
         }
-        queue.push(Reverse((now + dice.between(scale.think), who)));
+        if agent.turns_left == 0 {
+            agent.turns_left = 4 + dice.below(16);
+            agent.last = None;
+        }
+        agent.tries = 0;
+        agent.turn_began = next;
+        agent.asked_at = next;
+        queue.push(Reverse((next, who)));
     }
     score
 }

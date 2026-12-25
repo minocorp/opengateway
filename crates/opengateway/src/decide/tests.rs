@@ -313,6 +313,8 @@ fn a_clock_that_is_set_back_ends_what_was_out() {
     fail(&mut outs, A, Trouble::Outage, HOUR, HOUR);
     assert_eq!(decide(&claude(), &accounts(), &outs, HOUR), send(B));
     assert_eq!(decide(&claude(), &accounts(), &outs, 0), send(A));
+    fail(&mut outs, A, Trouble::Outage, 1, 2);
+    assert_eq!(decide(&claude(), &accounts(), &outs, 2), send(B));
 }
 
 #[test]
