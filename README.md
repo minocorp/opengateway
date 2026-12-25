@@ -20,7 +20,7 @@ It prints a link. Open it and add your plans, then paste the line the page shows
 The same command updates OpenGateway and keeps your plans. For a new link: `docker exec opengateway opengateway`
 
 > [!WARNING]
-> Anthropic made plan sign-ins for its own programs and does not say whether you may keep one on your own server; OpenAI does not allow getting around its limits. A vendor can close an account. Only use plans of your own, for yourself. API keys are the sanctioned way.
+> Using a plan here puts that account at risk. [Anthropic](https://www.anthropic.com/legal/aup) prohibits services that route requests through consumer subscriptions. [OpenAI](https://openai.com/policies/row-terms-of-use/) prohibits getting around its limits, and its rules for connected apps count rotating accounts as that. Neither makes an exception for your own plans on your own server. Use only plans of your own, for yourself. Both allow gateways with API keys.
 
 ## Who answers
 
