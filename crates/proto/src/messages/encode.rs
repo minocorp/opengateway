@@ -1,18 +1,17 @@
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use serde_json::value::RawValue;
-use serde_json::{json, value::to_raw_value};
+use serde_json::{Value, json, value::to_raw_value};
 
 use super::types::{
     Block, Body, CacheControl, Format, Message, OutputConfig, Request, Source, Tool, ToolChoice,
-    stop_reason_name,
+    stop_details, stop_reason_name,
 };
 use crate::fields::Dropped;
-use crate::ir::{self, Input, Item, Media, Output, Part, Response};
+use crate::ir::{self, Input, Item, Media, Output, Part, Response, Searched, ToolResult, call_id};
 use crate::translate::{Note, Vendor};
 
-// The API refuses a request without `max_tokens`, which Codex does not send.
-// https://platform.claude.com/docs/en/api/messages
-const MAX_TOKENS: u32 = 32_000;
 const NOT_KEPT: &str = "The reasoning before this step was not kept.";
 
 pub(crate) fn request(
@@ -134,7 +133,9 @@ pub(crate) fn request(
     }
     serde_json::to_vec(&Request {
         model,
-        max_tokens: request.max_output_tokens.unwrap_or(MAX_TOKENS),
+        max_tokens: request
+            .max_output_tokens
+            .unwrap_or_else(|| most_tokens(model)),
         stream: request.stream,
         thinking: request.thinking.as_ref().filter(|_| !thinks_as_it_likes),
         output_config: (effort.is_some() || format.is_some())
@@ -147,6 +148,24 @@ pub(crate) fn request(
         system,
         messages,
     })
+}
+
+// The API refuses a request without `max_tokens`, which Codex does not send. Thinking counts toward
+// it, and Codex gives a turn up that reaches it, so it is the most a model is known to allow.
+// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+// https://opencode.ai/inference/go/v1/models
+fn most_tokens(model: &str) -> u32 {
+    let model = model.to_ascii_lowercase();
+    let is_known = ["claude", "glm", "k3", "kimi", "minimax"]
+        .iter()
+        .any(|family| model.starts_with(family));
+    if !is_known {
+        32_000
+    } else if model.contains("-4-5") {
+        64_000
+    } else {
+        128_000
+    }
 }
 
 // The grammar of a freeform tool is all that says how its text has to look.
@@ -191,8 +210,44 @@ fn text(text: &str) -> Option<Block<'_>> {
     (!text.trim().is_empty()).then(|| Body::Text { text }.into())
 }
 
+// Codex tells what a call says while it runs as further results of it, where Anthropic takes one.
+// https://github.com/openai/codex/blob/main/codex-rs/code-mode-protocol/src/description.rs
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tool-errors
+fn further<'a>(messages: &mut [Message<'a>], result: &'a ToolResult) -> Vec<Block<'a>> {
+    let more = result.parts.iter().filter_map(part);
+    let first = messages
+        .last_mut()
+        .into_iter()
+        .flat_map(|message| &mut message.content)
+        .find_map(|block| match &mut block.body {
+            Body::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } if *tool_use_id == result.id => Some((content, is_error)),
+            Body::ToolResult { .. }
+            | Body::Text { .. }
+            | Body::Thinking { .. }
+            | Body::Image { .. }
+            | Body::Document { .. }
+            | Body::ToolUse { .. } => None,
+        });
+    match first {
+        Some((content, is_error)) => {
+            content.extend(more);
+            *is_error |= result.is_error;
+            Vec::new()
+        }
+        None => text("Further output of an earlier call:")
+            .into_iter()
+            .chain(more)
+            .collect(),
+    }
+}
+
 fn messages(items: &[Item]) -> serde_json::Result<Vec<Message<'_>>> {
     let mut messages: Vec<Message<'_>> = Vec::new();
+    let mut answered = BTreeSet::new();
     for item in items {
         let (role, content): (_, Vec<Block<'_>>) = match item {
             Item::User(parts) => ("user", parts.iter().filter_map(part).collect()),
@@ -205,6 +260,9 @@ fn messages(items: &[Item]) -> serde_json::Result<Vec<Message<'_>>> {
                     input: input(&call.arguments, call.custom)?,
                 };
                 ("assistant", vec![body.into()])
+            }
+            Item::ToolResult(result) if !answered.insert(&result.id) => {
+                ("user", further(&mut messages, result))
             }
             Item::ToolResult(result) => {
                 let body = Body::ToolResult {
@@ -276,34 +334,65 @@ struct Answer<'a> {
     kind: &'static str,
     role: &'static str,
     model: &'a str,
-    content: Vec<Block<'a>>,
+    content: Vec<Box<RawValue>>,
     stop_reason: &'static str,
     stop_sequence: Option<&'a str>,
-    usage: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_details: Option<Value>,
+    usage: Value,
 }
 
-pub(super) fn usage(usage: ir::Usage) -> serde_json::Value {
-    json!({
+pub(super) fn usage(usage: ir::Usage, searches: usize) -> Value {
+    let mut value = json!({
         "input_tokens": usage.input_uncached,
         "cache_creation_input_tokens": usage.cache_write,
         "cache_read_input_tokens": usage.cache_read,
         "output_tokens": usage.output,
-    })
+    });
+    if let Some(map) = value.as_object_mut()
+        && searches > 0
+    {
+        let hosted = json!({ "web_search_requests": searches });
+        map.insert("server_tool_use".to_owned(), hosted);
+    }
+    value
+}
+
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool
+pub(super) fn search_id(answer: &str) -> String {
+    call_id(format!("srvtoolu_{answer}"))
+}
+
+pub(super) fn search_result(id: &str, searched: &Searched) -> Value {
+    let pages: Vec<Value> = searched
+        .pages
+        .iter()
+        .map(|page| {
+            json!({ "type": "web_search_result", "title": page.title, "url": page.url,
+                "encrypted_content": "", "page_age": null })
+        })
+        .collect();
+    json!({ "type": "web_search_tool_result", "tool_use_id": id, "content": pages })
 }
 
 pub(crate) fn response(response: &Response) -> serde_json::Result<Bytes> {
     let mut content = Vec::new();
+    let mut searches = 0;
     for item in &response.output {
         match item {
-            Output::Text(value) => content.push(Body::Text { text: value }.into()),
-            Output::ToolCall(call) => content.push(
-                Body::ToolUse {
-                    id: &call.id,
-                    name: &call.name,
-                    input: input(&call.arguments, call.custom)?,
-                }
-                .into(),
-            ),
+            Output::Text(value) => content.push(to_raw_value(&Body::Text { text: value })?),
+            Output::ToolCall(call) => content.push(to_raw_value(&Body::ToolUse {
+                id: &call.id,
+                name: &call.name,
+                input: input(&call.arguments, call.custom)?,
+            })?),
+            Output::Searched(searched) => {
+                searches = searched.queries.len();
+                let id = search_id(&response.id);
+                content.push(to_raw_value(&json!({ "type": "server_tool_use", "id": id,
+                    "name": "web_search", "input": { "query": searched.query() } }))?);
+                content.push(to_raw_value(&search_result(&id, searched))?);
+            }
         }
     }
     serde_json::to_vec(&Answer {
@@ -312,9 +401,10 @@ pub(crate) fn response(response: &Response) -> serde_json::Result<Bytes> {
         role: "assistant",
         model: &response.model,
         content,
-        stop_reason: stop_reason_name(response.stop),
+        stop_reason: stop_reason_name(&response.stop),
         stop_sequence: None,
-        usage: usage(response.usage),
+        stop_details: stop_details(&response.stop),
+        usage: usage(response.usage, searches),
     })
     .map(Bytes::from)
 }

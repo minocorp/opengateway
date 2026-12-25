@@ -10,6 +10,8 @@ use proto::{Api, sse};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
+use crate::vendor;
+
 const EVERY: Duration = Duration::from_secs(10);
 
 pub(super) type Work = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
@@ -52,7 +54,9 @@ async fn ending(api: Api, response: Response<Body>) -> Bytes {
         .ok()
         .and_then(|v| v.pointer("/error/message")?.as_str().map(str::to_owned))
         .unwrap_or_else(|| "No account answered.".to_owned());
-    let kind = if status == 400 {
+    let kind = if vendor::is_about_length(&body) {
+        ErrorKind::TooLong
+    } else if status == 400 {
         ErrorKind::InvalidRequest
     } else {
         ErrorKind::Server
@@ -134,6 +138,20 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(text.starts_with("event: ping"), "{text}");
         assert!(text.contains("\"used up\""), "{text}");
+    }
+
+    #[tokio::test]
+    async fn codex_hears_that_a_question_is_too_long_after_the_stream_is_open() {
+        let refusal = Response::builder()
+            .status(400)
+            .body(Body::from(
+                r#"{"error":{"message":"prompt is too long: 9"}}"#,
+            ))
+            .unwrap();
+        let response = open(Api::Responses, Box::pin(async { refusal }));
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("context_length_exceeded"), "{text}");
     }
 
     #[tokio::test(start_paused = true)]

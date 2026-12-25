@@ -321,7 +321,12 @@ fn in_the_clients_form(client: Api, status: u16, body: &[u8]) -> Said {
     } else {
         words.clone()
     };
-    let error = ErrorBody::new(status, ErrorKind::InvalidRequest, message);
+    let kind = if is_about_length {
+        ErrorKind::TooLong
+    } else {
+        ErrorKind::InvalidRequest
+    };
+    let error = ErrorBody::new(status, kind, message);
     Said {
         status,
         words,
