@@ -28,7 +28,7 @@ ul{list-style:none;margin:0;padding:0}
 .out>details .st{color:var(--out)}.act>details .st{color:var(--act)}.idle>details .st{color:var(--dim);font-weight:400}
 .acc .note{display:block;color:var(--dim);font-size:14px;line-height:20px}
 .narrow{display:none}
-.meter{display:grid;grid-template-columns:48px 1fr 62px 80px;align-items:center;gap:8px;font-size:13px;line-height:20px;color:var(--dim);white-space:nowrap}
+.meter{display:grid;grid-template-columns:48px 1fr 62px minmax(80px,auto);align-items:center;gap:8px;font-size:13px;line-height:20px;color:var(--dim);white-space:nowrap}
 .meter svg{width:100%;height:8px;border-radius:2px;background:var(--track);fill:var(--on)}
 .meter.low svg{fill:var(--out)}
 .meter em{font-style:normal;text-align:right;color:var(--ink)}
@@ -82,14 +82,14 @@ h2+.choices{margin-top:0;border-top:0}
 .steps p{margin:0 0 10px}
 .big{font:600 34px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.06em;margin:4px 0 14px}
 .error{color:var(--act);font-weight:550;margin:10px 0 0}
-.machines li{display:grid;grid-template-columns:1fr 1fr auto;align-items:center;gap:12px;min-height:64px;border-bottom:1px solid var(--line)}
+.machines li{position:relative;display:grid;grid-template-columns:1fr 1fr auto;align-items:center;grid-template-rows:minmax(64px,auto);column-gap:12px;border-bottom:1px solid var(--line)}
 .machines b{font-weight:600}.machines span{color:var(--dim)}
 .machines{margin-top:24px;border-top:1px solid var(--line)}
 .machines summary{list-style:none;cursor:pointer}
 .machines summary::-webkit-details-marker{display:none}
 .machines details[open]{grid-column:1/-1;padding-bottom:14px}
-.machines details[open] summary{float:right}
-.machines details p{clear:both;margin:0 0 10px;padding-top:10px}
+.machines details[open] summary{position:absolute;top:13px;right:0}
+.machines details p{margin:0 0 10px}
 .machines .buttons{margin:0}
 .offer+form.fields{margin-top:0}
 .views{margin:0}
@@ -109,10 +109,10 @@ h2+.choices{margin-top:0;border-top:0}
 .views a{display:inline-flex;align-items:center;min-height:40px;padding:0 12px;border-radius:8px;text-decoration:none;color:var(--dim);font-weight:550;white-space:nowrap}
 .views a:hover{color:var(--ink)}
 .views a[aria-current]{background:var(--tint);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
-.answers li{display:grid;grid-template-columns:68px 72px 90px 1fr 82px 44px;column-gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px;align-items:baseline}
+.answers li{display:grid;grid-template-columns:68px 72px 90px 1fr 116px 44px;column-gap:10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:14px;align-items:baseline}
 .answers time,.answers .prog,.answers .sec{color:var(--dim)}
 .answers .sec{text-align:right}
-.answers .acct{font-weight:600;white-space:nowrap}
+.answers .acct{font-weight:600}
 .answers .model{overflow-wrap:anywhere}
 .answers .br{display:none}
 .answers .why{grid-column:4/-1;color:var(--out);font-size:13px}
@@ -160,7 +160,7 @@ h2{margin-top:18px;font-size:15px;padding-bottom:4px}
 .acc .note{font-size:15px;line-height:21px}
 .wide{display:none}
 .narrow{display:inline}
-.meter{grid-template-columns:54px 1fr 66px 92px;font-size:15px;gap:6px;line-height:21px}
+.meter{grid-template-columns:54px 1fr 66px minmax(92px,auto);font-size:15px;gap:6px;line-height:21px}
 .paid .acc{min-height:44px;padding:5px 0}
 .paid .who{grid-column:1}
 .paid .acc .side{grid-column:2;grid-row:1;text-align:right}
@@ -192,8 +192,8 @@ h2{margin-top:18px;font-size:15px;padding-bottom:4px}
 .choices a::after{grid-column:2;grid-row:1/span 2}
 .choices a:not(:has(span))::after{grid-row:1}
 .choices a span{grid-column:1}
-.machines li{grid-template-columns:1fr auto;row-gap:0;padding:10px 0}
-.machines b{grid-column:1}.machines span{grid-column:1;grid-row:2}.machines details{grid-column:2;grid-row:1/span 2}.machines details[open]{grid-column:1/-1;grid-row:auto}
+.machines li{grid-template-columns:1fr auto;grid-template-rows:auto;row-gap:0;padding:10px 0}
+.machines b{grid-column:1}.machines span{grid-column:1;grid-row:2}.machines details{grid-column:2;grid-row:1/span 2}.machines details[open]{grid-column:1/-1;grid-row:auto}.machines details p{padding-top:8px}
 .cmd{flex-direction:column;align-items:stretch;padding:12px}
 }
 .n10{--name:11ch}.n11{--name:12ch}.n12{--name:13ch}.n13{--name:14ch}.n14{--name:15ch}.n15{--name:16ch}.n16{--name:17ch}.n17{--name:18ch}.n18{--name:19ch}.n19{--name:20ch}.n20{--name:21ch}.n21{--name:22ch}.n22{--name:23ch}.n23{--name:24ch}.n24{--name:25ch}.n25{--name:26ch}.n26{--name:27ch}

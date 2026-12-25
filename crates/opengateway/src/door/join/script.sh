@@ -1,3 +1,4 @@
+#!/bin/sh
 # Sets up Claude Code and Codex to use your OpenGateway.
 main() {
   set -eu
@@ -107,7 +108,7 @@ merge() {
 
 put() {
   mkdir -p "$(dirname "$2")"
-  cat "$1" >"$2.new.$$" && mv -f "$2.new.$$" "$2" || stop "Cannot write $2."
+  { cat "$1" >"$2.new.$$" && mv -f "$2.new.$$" "$2"; } || stop "Cannot write $2."
 }
 
 # Runs a program with a question, for at most 90 seconds. Its input must not be this script.
