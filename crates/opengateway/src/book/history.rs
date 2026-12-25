@@ -247,9 +247,9 @@ pub(super) fn open(path: &Path, now: i64) -> anyhow::Result<(Writer, Learned)> {
 }
 
 fn learned(db: &Connection, now: i64) -> rusqlite::Result<Learned> {
-    // A refused sign-in is not over when its time is: see `still_stands`.
+    // Not everything is over when its time is: see `still_stands`.
     let outs = db
-        .prepare("SELECT * FROM out WHERE until > ?1 OR why IN ('\"sign_in\"', '\"refused\"')")?
+        .prepare("SELECT * FROM out WHERE until > ?1 OR why IN ('\"sign_in\"', '\"refused\"', '\"no_money\"')")?
         .query_map([now], |row| {
             let since = row.get("since")?;
             Ok(Out {

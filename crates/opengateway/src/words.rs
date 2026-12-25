@@ -130,7 +130,7 @@ pub(crate) fn nothing_left(
         );
         return ErrorBody::new(429, ErrorKind::UsageLimit, message);
     }
-    let message = if sign_in.is_empty() {
+    let message = if no_money.is_empty() && sign_in.is_empty() {
         format!("No account can answer this. See {address}/admin")
     } else {
         format!("No account can answer.{no_money}{sign_in}")
