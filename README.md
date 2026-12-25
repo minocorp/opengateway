@@ -48,6 +48,7 @@ Without the server your agents stand still. An update takes seconds, and they as
 - **HTTPS proxy.** The owner's page is everything under `/admin`; computers need only `/v1` and `/join`.
 - **In the terminal.** `docker exec opengateway opengateway` says what is happening, `docker exec opengateway opengateway log` what happened.
 - **Without Docker.** Take the program from the [releases](https://github.com/minocorp/opengateway/releases) and run `opengateway serve --listen <address>:8787`. Its data is in `~/.opengateway`.
+- **Kubernetes.** One copy at a time, as user 65532, with a volume at `/data`, `/healthz` for the probes, and the address your computers use in `OPENGATEWAY_ADDRESS`.
 - **Built here.** `gh attestation verify <file> --repo minocorp/opengateway`, or `gh attestation verify oci://ghcr.io/minocorp/opengateway --repo minocorp/opengateway` for the image.
 
 ## Development
