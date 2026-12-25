@@ -6,7 +6,7 @@ use axum::body::to_bytes;
 use axum::extract::State;
 use axum::http::Uri;
 use axum::routing::any;
-use futures_util::{StreamExt as _, stream};
+use futures_util::stream;
 use serde_json::{Value, json};
 
 use super::*;
