@@ -398,6 +398,7 @@ async fn another_vendor_goes_on_and_says_who_it_is() {
     let (status, text) = lab.claude().await;
     assert_eq!(status, 200);
     assert!(text.contains("from C") && text.contains("gpt-x"), "{text}");
+    assert!(text.contains("event: message_stop"), "{text}");
     let seen = lab.last_seen();
     assert_eq!(seen.json()["model"], "gpt-x");
     let agent = header(&seen.headers, "user-agent").unwrap();
@@ -1296,6 +1297,26 @@ async fn an_answer_without_the_last_blank_line_is_whole_and_half_an_event_is_not
         assert_eq!(text.contains("message_stop"), is_whole, "{text}");
         assert_eq!(text.contains("event: error"), !is_whole, "{text}");
     }
+}
+
+#[tokio::test]
+async fn thinking_moves_between_claude_plans_as_it_is() {
+    let lab = Lab::new("thinking", &PLANS).await;
+    lab.script("A", vec![claude_says("one"), is_used_up()]);
+    lab.script("B", vec![claude_says("two")]);
+    let mut body = question("claude-x");
+    body["messages"] = json!([
+        { "role": "user", "content": "hi" },
+        { "role": "assistant", "content": [
+            { "type": "thinking", "thinking": "", "signature": "of A" },
+            { "type": "text", "text": "one" },
+        ] },
+        { "role": "user", "content": "go on" },
+    ]);
+    lab.claude().await;
+    lab.ask(Api::Messages, &CLAUDE_CODE, &body).await;
+    assert_eq!(lab.asked(), ["A", "A", "B"]);
+    assert_eq!(lab.last_seen().body, body.to_string());
 }
 
 #[test]
