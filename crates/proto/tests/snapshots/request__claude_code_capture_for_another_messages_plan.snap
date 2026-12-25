@@ -235,10 +235,7 @@ expression: "json!({ \"body\": body, \"notes\": notes })"
         "role": "user"
       }
     ],
-    "model": "claude-opus-5-6",
-    "output_config": {
-      "effort": "medium"
-    },
+    "model": "k3.2-flash",
     "stream": true,
     "system": [
       {
@@ -253,9 +250,6 @@ expression: "json!({ \"body\": body, \"notes\": notes })"
         "type": "text"
       }
     ],
-    "thinking": {
-      "type": "adaptive"
-    },
     "tools": [
       {
         "description": "Executes a bash command and returns its output.\n\n- `cd` carr…",
@@ -326,6 +320,6 @@ expression: "json!({ \"body\": body, \"notes\": notes })"
   },
   "notes": [
     "earlier reasoning left out",
-    "dropped context_management"
+    "dropped context_management, effort, thinking"
   ]
 }

@@ -271,13 +271,7 @@ fn outgoing(vendors: &Vendors, ask: &Ask, sending: &Sending<'_>) -> Result<Outgo
     }
     let conversation = ask.conversation.as_deref();
     let to = To {
-        vendor: match account.kind {
-            Kind::ChatGptPlan => translate::Vendor::ChatGpt,
-            Kind::OpenAiKey => translate::Vendor::Responses,
-            Kind::ClaudePlan | Kind::AnthropicKey | Kind::OtherPlan | Kind::OtherKey => {
-                translate::Vendor::Messages
-            }
-        },
+        vendor: vendor::dialect(account.kind, &sending.model),
         model: &sending.model,
         conversation,
     };

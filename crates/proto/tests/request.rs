@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 fn translate(client: Api, vendor: Vendor, body: &[u8]) -> Result<Translated, DecodeError> {
     let model = match vendor {
         Vendor::Messages => "claude-opus-5-6",
+        Vendor::OtherMessages | Vendor::Kimi => "k3.2-flash",
         Vendor::Responses | Vendor::ChatGpt => "gpt-6.1-sol",
     };
     let to = To {
@@ -55,8 +56,36 @@ fn claude_code_capture_for_a_chatgpt_plan() {
 }
 
 #[test]
+fn a_vendor_that_thinks_as_it_likes_is_told_nothing_about_thinking() {
+    let mut body = claude(&json!([
+        { "role": "user", "content": "hello" },
+        { "role": "assistant", "content": [
+            { "type": "text", "text": "looking" },
+            { "type": "tool_use", "id": "t", "name": "read", "input": {} },
+        ] },
+        { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t", "content": "x" }] },
+    ]));
+    body["thinking"] = json!({ "type": "disabled" });
+    body["output_config"] = json!({ "effort": "medium" });
+    let (other, notes) = sent(Api::Messages, Vendor::OtherMessages, &body);
+    assert!(other.get("thinking").is_none() && other.get("output_config").is_none());
+    assert!(
+        notes.contains(&"dropped effort, thinking".to_owned()),
+        "{notes:?}"
+    );
+    let first = |body: &Value| body["messages"][1]["content"][0]["type"].clone();
+    assert_eq!(first(&other), "text");
+    let (kimi, _) = sent(Api::Messages, Vendor::Kimi, &body);
+    assert_eq!(first(&kimi), "thinking");
+}
+
+#[test]
 fn claude_code_capture_for_another_messages_plan() {
-    let (body, notes) = sent(Api::Messages, Vendor::Messages, &fixture("claude-tools"));
+    let (body, notes) = sent(
+        Api::Messages,
+        Vendor::OtherMessages,
+        &fixture("claude-tools"),
+    );
     assert_json_snapshot!(json!({ "body": body, "notes": notes }));
 }
 
