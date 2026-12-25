@@ -323,9 +323,9 @@ fn render(
                  <textarea id=\"token\" name=\"token\" autocomplete=\"off\" spellcheck=\"false\" \
                  required>{}</textarea>{}{}<p><button>{}</button></p></li></ol></form>\
                  <p class=\"hint\">Is another Claude plan signed in in that browser? Open the page \
-                 in a private window.</p><p class=\"hint\">Anthropic made plan sign-ins for its own \
-                 programs. It does not say whether you may keep one on your own server, and it can \
-                 close an account.</p>",
+                 in a private window.</p><p class=\"hint\">Anthropic prohibits services that route \
+                 requests through a plan and makes no exception for a server of your own. It can \
+                 close the account.</p>",
                 &[
                     &action,
                     &command("claude setup-token"),
@@ -833,7 +833,9 @@ async fn chatgpt(
          <p class=\"hint\" role=\"status\">This page goes on by itself.</p>\
          <noscript><p class=\"hint\">Without scripts, reload it once you have approved.</p>\
          </noscript></li></ol><p class=\"hint\">Is another ChatGPT plan signed in in that \
-         browser? Open the page in a private window.</p>",
+         browser? Open the page in a private window.</p><p class=\"hint\">OpenAI prohibits getting \
+         around its limits, and going on with another plan may count as that. It can close the \
+         account.</p>",
         &[
             &way_back(again),
             &heading(&title),

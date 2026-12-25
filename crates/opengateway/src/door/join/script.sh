@@ -27,7 +27,7 @@ main() {
     *zoneinfo/*) zone=${zone##*zoneinfo/} ;;
     *) zone=$(cat /etc/timezone 2>/dev/null || true) ;;
   esac
-  { grep -ho 'og_[A-Za-z0-9]*' "$claude" "$codex" 2>/dev/null || true; } | head -n 1 | tr -d '\n' >"$work/old"
+  { grep -ho 'og_[A-Za-z0-9]\{40\}' "$claude" "$codex" 2>/dev/null || true; } | head -n 1 | tr -d '\n' >"$work/old"
   key=$(fetch "$work/key" --data-urlencode "name=$name" --data-urlencode "zone=${TZ:-$zone}" \
     --data-urlencode "old@$work/old" "$gate/join/$code")
 
@@ -50,8 +50,8 @@ main() {
     { cp -p "$file" "$file.new.$$" && chmod 600 "$file.new.$$" && mv "$file.new.$$" "$copy"; } ||
       stop "Cannot keep a copy of $file. $so_far"
   done
-  so_far="Your settings are changed already. Run the line again."
   put "$work/claude" "$claude"
+  so_far="Claude Code is set up, Codex is not. For a new line open $gate/admin/computers"
   put "$work/codex" "$codex"
 
   cd "$work"
@@ -67,7 +67,7 @@ main() {
   fi
   so_far="The settings are written."
   authorize "$key"
-  fetch "$work/done" --get -H "@$work/authorization" \
+  fetch "$work/done" --get -K "$work/authorization" \
     --data-urlencode "wanted=$name" -d "claude=$claude_said" -d "codex=$codex_said" -d "kept=$kept" \
     "$gate/join/done"
   for said in "$work"/*.said; do
@@ -75,6 +75,10 @@ main() {
     program=${said##*/}
     echo "What ${program%.said} printed:"
     tail -n 5 "$said"
+  done
+  for file in "$claude" "$codex"; do
+    git -C "$(dirname "$file")" ls-files --error-unmatch "$file" >/dev/null 2>&1 || continue
+    echo "$file is kept in git and holds the key of this computer now. Do not publish it."
   done
   for variable in ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX; do
     eval "set_to=\${$variable:-}"
@@ -114,11 +118,11 @@ fetch() {
 
 # A key in an argument would be seen by everybody on this computer.
 authorize() {
-  printf 'Authorization: Bearer %s\n' "$1" >"$work/authorization"
+  printf 'header = "Authorization: Bearer %s"\n' "$1" >"$work/authorization"
 }
 
 without_key() {
-  sed 's/og_[A-Za-z0-9]*//g' "$1"
+  sed 's/og_[A-Za-z0-9]\{40\}//g' "$1"
 }
 
 merge() {
@@ -126,20 +130,19 @@ merge() {
   [ -f "$present" ] || present=/dev/null
   [ -r "$present" ] || stop "Cannot read $2. Nothing was changed."
   authorize "$3"
-  fetch "$4" -H "@$work/authorization" -H 'Content-Type: text/plain' \
+  fetch "$4" -K "$work/authorization" -H 'Content-Type: text/plain' \
     --data-binary "@$present" "$gate/join/$1" >/dev/null
 }
 
 put() {
-  mkdir -p "$(dirname "$2")"
-  { cat "$1" >"$2.new.$$" && mv -f "$2.new.$$" "$2"; } || stop "Cannot write $2."
+  { mkdir -p "$(dirname "$2")" && cat "$1" >"$2.new.$$" && mv -f "$2.new.$$" "$2"; } || stop "Cannot write $2. $so_far"
 }
 
 # Runs a program with a question, for at most 90 seconds. Its input must not be this script.
 ask() {
   "$@" </dev/null >"$work/$1.said" 2>&1 &
   asking=$!
-  (sleep 90 && kill "$asking") >/dev/null 2>&1 &
+  (sleep 90 && kill "$asking" && sleep 5 && kill -9 "$asking") >/dev/null 2>&1 &
   watching=$!
   if wait "$asking"; then
     rm -f "$work/$1.said"
