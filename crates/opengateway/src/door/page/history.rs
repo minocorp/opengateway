@@ -7,8 +7,8 @@ use axum::response::Response;
 use serde::Deserialize;
 
 use super::html::{Html, fixed, html};
-use super::{Owner, Renews, heading, now_link, page as document};
-use crate::book::{Answer, Doing};
+use super::{Owner, Renews, heading, home_link, page as document};
+use crate::book::Answer;
 use crate::door::{Broken, Door};
 use crate::words::history::{self, Entry, Weight};
 use crate::words::{Facts, Text};
@@ -23,7 +23,7 @@ pub(super) struct Asked {
     q: String,
 }
 
-fn entry(facts: &Facts, entry: &Entry, of_failures: bool) -> Html {
+fn entry(facts: &Facts, entry: &Entry) -> Html {
     let weight = match entry.weight {
         Weight::Told => "",
         Weight::Routine => " class=\"routine\"",
@@ -37,53 +37,37 @@ fn entry(facts: &Facts, entry: &Entry, of_failures: bool) -> Html {
         .meta
         .as_ref()
         .map(|meta| html("<p class=\"sub\">{}</p>", &[meta]));
-    let because = entry
-        .because
-        .filter(|_| of_failures)
-        .map(|words| html("<p class=\"sub\">{}</p>", &[&words]));
     html(
-        "<li{}><time>{}</time><div><p>{}</p>{}{}{}</div></li>",
+        "<li{}><time>{}</time><div><p>{}</p>{}{}</div></li>",
         &[
             &fixed(weight),
             &facts.clock.time(entry.at),
             &entry.text,
             &said,
             &meta,
-            &because,
         ],
     )
 }
 
-// One section for each day, the newest first. `today` is said beside the day that is today, even
-// when nothing is listed for it.
+// One section for each day, the newest first.
 fn days<T>(
     facts: &Facts,
     list: &'static str,
     items: &[T],
     at: impl Fn(&T) -> i64,
     row: impl Fn(&T) -> Html,
-    today: Option<&'static str>,
 ) -> Html {
-    let section = |day: &str, items: &[T]| {
-        let calm = today
-            .filter(|_| day == "Today")
-            .map(|words| html("<span class=\"calm\">{}</span>", &[&words]));
-        let rows: Html = items.iter().map(&row).collect();
-        html(
-            "<section><h2>{}{}</h2><ul class=\"{}\">{}</ul></section>",
-            &[&day, &calm, &list, &rows],
-        )
-    };
     let day = |item: &T| facts.clock.day(at(item));
-    let mut sections: Vec<Html> = items
+    items
         .chunk_by(|a, b| day(a) == day(b))
-        .map(|chunk| section(&chunk.first().map_or_default(&day), chunk))
-        .collect();
-    let has_today = items.first().is_some_and(|item| day(item) == "Today");
-    if today.is_some() && !has_today {
-        sections.insert(0, section("Today", &[]));
-    }
-    sections.into_iter().collect()
+        .map(|items| {
+            let rows: Html = items.iter().map(&row).collect();
+            html(
+                "<section><h2>{}</h2><ul class=\"{}\">{}</ul></section>",
+                &[&items.first().map(&day), &list, &rows],
+            )
+        })
+        .collect()
 }
 
 fn answer(facts: &Facts, answer: &Answer) -> Html {
@@ -112,21 +96,14 @@ fn answer(facts: &Facts, answer: &Answer) -> Html {
 }
 
 fn answers(facts: &Facts, found: &[Answer]) -> Html {
-    days(
-        facts,
-        "answers",
-        found,
-        |a| a.at,
-        |a| answer(facts, a),
-        None,
-    )
+    days(facts, "answers", found, |a| a.at, |a| answer(facts, a))
 }
 
 fn tools(asked: &Asked, failures: usize) -> Html {
     let views: Html = [
         ("", Html::default(), "What happened", None),
         ("failed", fixed("?view=failed"), "Failed", Some(failures)),
-        ("answers", fixed("?view=answers"), "Every answer", None),
+        ("answers", fixed("?view=answers"), "Answers", None),
     ]
     .into_iter()
     .map(|(view, query, label, count)| {
@@ -150,24 +127,21 @@ fn tools(asked: &Asked, failures: usize) -> Html {
 }
 
 fn found(facts: &Facts, wanted: &str, answered: &[Answer]) -> Html {
-    let entries: Vec<Entry> = history::entries(facts)
+    let mut entries: Vec<Entry> = history::entries(facts)
         .filter(|entry| history::matches(wanted, &history::entry_text(entry)))
-        .take(SHOWN)
+        .take(SHOWN + 1)
         .collect();
+    let has_more = entries.len() > SHOWN || answered.len() > SHOWN;
+    entries.truncate(SHOWN);
+    let answered = answered.get(..SHOWN).unwrap_or(answered);
     let n = entries.len() + answered.len();
     let count = match n {
+        n if has_more => html("The newest {} matches for “{}”.", &[&n, &wanted]),
         0 => html("Nothing kept matches “{}”.", &[&wanted]),
         1 => html("1 match for “{}”.", &[&wanted]),
         n => html("{} matches for “{}”.", &[&n, &wanted]),
     };
-    let listed = days(
-        facts,
-        "ev",
-        &entries,
-        |e| e.at,
-        |e| entry(facts, e, true),
-        None,
-    );
+    let listed = days(facts, "ev", &entries, |e| e.at, |e| entry(facts, e));
     let answered = (!answered.is_empty()).then(|| {
         html(
             "<p class=\"summary\">Answers</p>{}",
@@ -198,7 +172,7 @@ fn body(facts: &Facts, asked: &Asked, answered: &[Answer]) -> Html {
             .is_ok_and(|n| n > 0 && n < facts.today.questions)
             .then(|| {
                 html(
-                    "<p class=\"empty\">The newest {} of {} today.</p>",
+                    "<p class=\"empty\">The newest {} of {} today. Search finds older ones.</p>",
                     &[&of_today, &facts.today.questions],
                 )
             });
@@ -211,37 +185,23 @@ fn body(facts: &Facts, asked: &Asked, answered: &[Answer]) -> Html {
         if failures.is_empty() {
             fixed("<p class=\"empty\">Nothing has failed.</p>")
         } else {
-            days(
-                facts,
-                "ev",
-                &failures,
-                |e| e.at,
-                |e| entry(facts, e, true),
-                None,
-            )
+            let why = history::why_no_other_account(facts)
+                .map(|words| html("<p class=\"empty\">{}</p>", &[&words]));
+            let listed = days(facts, "ev", &failures, |e| e.at, |e| entry(facts, e));
+            html("{}{}", &[&why, &listed])
         }
     } else {
         let entries: Vec<Entry> = history::entries(facts).take(SHOWN * 2).collect();
-        let stopped = facts.view.working.iter().any(|w| w.doing == Doing::Stopped);
-        let calm = (facts.today.questions > 0 && facts.today.failed == 0 && !stopped)
-            .then_some("Nothing failed.");
-        if entries.is_empty() && calm.is_none() {
+        if entries.is_empty() {
             fixed("<p class=\"empty\">Nothing has happened yet.</p>")
         } else {
-            days(
-                facts,
-                "ev",
-                &entries,
-                |e| e.at,
-                |e| entry(facts, e, false),
-                calm,
-            )
+            days(facts, "ev", &entries, |e| e.at, |e| entry(facts, e))
         }
     };
     html(
         "{}{}{}{}{}",
         &[
-            &now_link(),
+            &home_link(),
             &heading("History"),
             &summary,
             &tools(asked, failures.len()),
@@ -263,7 +223,7 @@ pub(super) async fn page(
         let history = door.book().history.clone();
         let facts = facts.clone();
         tokio::task::spawn_blocking(move || {
-            history.read()?.answers(i64::MAX, SHOWN, |answer| {
+            history.read()?.answers(i64::MAX, SHOWN + 1, |answer| {
                 history::matches(&wanted, &history::answer_text(&facts, answer))
             })
         })

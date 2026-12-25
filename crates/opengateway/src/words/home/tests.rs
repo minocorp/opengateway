@@ -219,7 +219,7 @@ fn a_lost_sign_in_is_the_one_thing_to_do() {
     moved(&mut facts, "Claude B", Why::SignIn, "Claude A");
     assert_says(
         &facts,
-        "Everything is running. One thing to do: sign in to Claude B again.",
+        "Everything is running. One thing to do: sign\u{a0}in to Claude B again.",
         &["Anthropic refused its sign-in at 01:30. Its work went on with Claude A."],
     );
     assert_eq!(
@@ -243,7 +243,7 @@ fn a_sign_in_that_ends_is_named_two_weeks_before() {
     Arc::make_mut(&mut seen.account).sign_in.expires_at = Some(NOW + 14 * 24 * HOUR);
     assert_eq!(
         said(&headline(&facts)).0,
-        "Everything is running. By 8 January: sign in to Claude B again."
+        "Everything is running. By 8 January: sign\u{a0}in to Claude B again."
     );
 }
 
@@ -340,6 +340,7 @@ fn nothing_left() {
         "Your agents have stopped.",
         &[
             "Claude Code can go on at 03:33 with Claude A, Codex at 04:03 with ChatGPT C.",
+            "Sooner: add money to Anthropic key P.",
             "Then type \u{201c}continue\u{201d} in each agent.",
         ],
     );
@@ -351,6 +352,151 @@ fn nothing_left() {
         today(&facts).unwrap(),
         "Today 312 requests were answered, 5 of them after a change of account."
     );
+}
+
+#[test]
+fn a_sign_in_that_would_free_stopped_agents_is_offered() {
+    let mut facts = all_out();
+    facts.view.accounts[1].outs.clear();
+    keep_out(&mut facts, 2, Why::SignIn, NOW - MINUTE, NOW);
+    facts.view.working = vec![agent("Claude Code", 1, Doing::Stopped)];
+    assert_says(
+        &facts,
+        "Your agents have stopped.",
+        &[
+            "Claude Code can go on at 03:33 with Claude A.",
+            "Sooner: sign\u{a0}in to Claude B again.",
+            "Then type \u{201c}continue\u{201d} in each agent.",
+        ],
+    );
+    assert_eq!(
+        headline(&facts).action,
+        Action::SignIn(2, "Sign in to Claude B again".to_owned())
+    );
+    // A Claude plan would not help Codex.
+    facts.view.working = vec![agent("Codex", 3, Doing::Stopped)];
+    assert_eq!(headline(&facts).action, Action::Add);
+}
+
+#[test]
+fn a_vendor_that_refuses_all_plans_is_named_when_agents_have_stopped_too() {
+    let mut facts = facts();
+    keep_out(&mut facts, 1, Why::SignIn, NOW - 4 * MINUTE, NOW);
+    keep_out(&mut facts, 2, Why::SignIn, NOW - 3 * MINUTE, NOW);
+    use_up(&mut facts, 3, NOW + 149 * MINUTE);
+    keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
+    facts.view.working = vec![agent("Claude Code", 1, Doing::Stopped)];
+    assert_says(
+        &facts,
+        "Your agents have stopped.",
+        &[
+            "Anthropic refuses all your plans since 01:30. That is probably not your sign-ins: \
+             this version of OpenGateway may be too old for Claude.",
+            "Claude Code can go on at 04:03 with ChatGPT C.",
+            "Then type \u{201c}continue\u{201d} in each agent.",
+        ],
+    );
+    assert_eq!(headline(&facts).action, Action::Update);
+}
+
+#[test]
+fn a_stop_without_a_time_says_who_was_refused() {
+    let mut facts = facts();
+    facts.view.accounts.remove(1);
+    keep_out(&mut facts, 1, Why::SignIn, NOW - MINUTE, NOW);
+    keep_out(&mut facts, 3, Why::SignIn, NOW - MINUTE, NOW);
+    keep_out(&mut facts, 4, Why::NoMoney, NOW, NOW + HOUR);
+    facts.view.working = vec![agent("Claude Code", 1, Doing::Stopped)];
+    assert_says(
+        &facts,
+        "Your agents have stopped.",
+        &["Claude A and ChatGPT C were refused."],
+    );
+    assert_eq!(
+        headline(&facts).action,
+        Action::SignIn(1, "Sign in to Claude A again".to_owned())
+    );
+}
+
+#[test]
+fn a_sign_in_to_renew_does_not_hide_a_paid_key() {
+    let mut facts = facts();
+    keep_out(&mut facts, 1, Why::SignIn, NOW - 4 * MINUTE, NOW);
+    moved(&mut facts, "Claude A", Why::SignIn, "Anthropic key P");
+    use_up(&mut facts, 2, NOW + 209 * MINUTE);
+    use_up(&mut facts, 3, NOW + 149 * MINUTE);
+    assert_says(
+        &facts,
+        "Running on your paid Anthropic key P. One thing to do: sign\u{a0}in to Claude A again.",
+        &[
+            "No plan can answer. ChatGPT C is back at 04:03.",
+            "Anthropic refused its sign-in at 01:30. Its work went on with Anthropic key P.",
+        ],
+    );
+    let seen = &mut facts.view.accounts[0];
+    seen.outs.clear();
+    Arc::make_mut(&mut seen.account).sign_in.expires_at = Some(NOW + 24 * HOUR);
+    use_up(&mut facts, 1, NOW + 119 * MINUTE);
+    assert_eq!(
+        said(&headline(&facts)).0,
+        "Running on your paid Anthropic key P. By 26 December: sign\u{a0}in to Claude A again."
+    );
+}
+
+#[test]
+fn nothing_is_said_to_run_while_nobody_works() {
+    let mut facts = facts();
+    facts.view.working.clear();
+    let seen = &mut facts.view.accounts[1];
+    Arc::make_mut(&mut seen.account).sign_in.expires_at = Some(NOW + 24 * HOUR);
+    assert_says(
+        &facts,
+        "Ready. By 26 December: sign\u{a0}in to Claude B again.",
+        &["No agent is working."],
+    );
+}
+
+#[test]
+fn an_outage_promises_no_time() {
+    let mut facts = facts();
+    for id in 1..=4 {
+        keep_out(
+            &mut facts,
+            id,
+            Why::Outage,
+            NOW - id * MINUTE,
+            NOW + id * 1_000,
+        );
+    }
+    facts.view.working = vec![agent("Claude Code", 1, Doing::Waiting)];
+    assert_says(
+        &facts,
+        "Your agents are waiting.",
+        &["No account has answered since 01:33. They go on by themselves as soon as one does."],
+    );
+    let accounts = accounts(&facts);
+    assert_eq!(accounts.heading, None);
+    let order: Vec<&str> = accounts.plans.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(order, ["Claude A", "Claude B", "ChatGPT C"]);
+}
+
+#[test]
+fn an_outage_keeps_the_time_it_began() {
+    let mut facts = facts();
+    moved(&mut facts, "Claude A", Why::Outage, "Claude B");
+    keep_out(&mut facts, 1, Why::Outage, NOW - MINUTE, NOW + MINUTE);
+    facts.view.accounts[0].outs[0].times = 3;
+    assert_eq!(accounts(&facts).plans[0].status, "No answer since 01:30");
+}
+
+#[test]
+fn paused_accounts_need_no_other_account() {
+    let mut facts = facts();
+    for seen in &mut facts.view.accounts {
+        Arc::make_mut(&mut seen.account).paused = true;
+    }
+    assert_says(&facts, "Nothing can answer.", &["Every account is paused."]);
+    assert_eq!(headline(&facts).action, Action::None);
 }
 
 #[test]
@@ -369,10 +515,27 @@ fn free_again_after_a_stop_until_they_ask() {
     ];
     assert_says(
         &facts,
-        "Claude A is back.",
+        "Claude A can answer.",
         &[
-            "2 agents stopped at 01:33 and wait for you.",
-            "Type \u{201c}continue\u{201d} in each.",
+            "2 Claude Code agents stopped at 01:33 and wait for you. Type \u{201c}continue\u{201d} in each.",
+        ],
+    );
+}
+
+#[test]
+fn a_plan_added_after_a_stop_frees_some_and_the_others_are_told_when() {
+    let mut facts = all_out();
+    facts.view.accounts.push(account(5, "E", Kind::ClaudePlan));
+    facts.view.working = vec![
+        agent("Codex", 3, Doing::Stopped),
+        agent("Claude Code", 1, Doing::Stopped),
+    ];
+    assert_says(
+        &facts,
+        "Claude E can answer.",
+        &[
+            "1 Claude Code agent stopped at 01:33 and waits for you. Type \u{201c}continue\u{201d} in it.",
+            "Codex can go on at 04:03 with ChatGPT C.",
         ],
     );
 }
@@ -465,6 +628,36 @@ fn a_paid_key_says_for_whom_it_was_used_today() {
         "12 requests today, for opencode asking for Claude"
     );
     assert_eq!(row.about, ["Last used today at 00:41."]);
+    facts.paid[0].asked_by = vec![("Claude Code".to_owned(), "claude-opus-5-6".to_owned())];
+    assert_eq!(
+        accounts(&facts).paid[0].note,
+        "12 requests today, for Claude Code"
+    );
+}
+
+#[test]
+fn another_vendors_plan_has_a_key_and_says_once_with_what_it_steps_in() {
+    let mut facts = facts();
+    let mut other = account(5, "E", Kind::OtherPlan);
+    Arc::make_mut(&mut other.account).other = Some(crate::book::Other {
+        vendor: "MiniMax".to_owned(),
+        address: "https://minimax.example".to_owned(),
+        models: vec!["MiniMax-M4".to_owned()],
+        steps_in_with: "MiniMax-M4".to_owned(),
+        reads: 200_000,
+    });
+    facts.view.accounts.push(other);
+    let row = accounts(&facts).plans.pop().unwrap();
+    assert_eq!(row.note, "steps in with MiniMax-M4");
+    assert_eq!(row.about, Vec::<String>::new());
+    keep_out(&mut facts, 5, Why::SignIn, NOW - MINUTE, NOW);
+    let row = accounts(&facts).plans.pop().unwrap();
+    assert_eq!(row.status, "Key refused");
+    assert_eq!(row.about, ["Steps in with MiniMax-M4."]);
+    assert_eq!(
+        headline(&facts).action,
+        Action::SignIn(5, "Paste a new key for MiniMax E".to_owned())
+    );
 }
 
 #[test]
