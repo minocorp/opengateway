@@ -298,6 +298,25 @@ curl -sSf -o /dev/null -A codex_exec/1 -H "Authorization: Bearer $key" \
 }
 
 #[tokio::test]
+async fn an_offered_name_that_was_taken_meanwhile_does_not_matter() {
+    let mut lab = Lab::new("offered").await;
+    lab.sign_in().await;
+    let form = |token, name, offered| [("token", token), ("name", name), ("offered", offered)];
+    let first = form("sk-ant-oat01-AAA", "A", "A");
+    let second = form("sk-ant-oat01-BBB", "A", "A");
+    lab.post("/admin/add/claude", &first).await;
+    lab.post("/admin/add/claude", &second)
+        .await
+        .goes_to("/admin/added/2");
+    lab.get("/admin").await.has("Claude <b>B</b>");
+    let chosen = form("sk-ant-oat01-CCC", "A", "C");
+    lab.post("/admin/add/claude", &chosen)
+        .await
+        .has("Another account already has that name.")
+        .has("name=\"offered\" value=\"\"");
+}
+
+#[tokio::test]
 async fn a_key_cannot_move_the_owners_link_to_another_server() {
     let mut lab = Lab::new("host").await;
     lab.sign_in().await;

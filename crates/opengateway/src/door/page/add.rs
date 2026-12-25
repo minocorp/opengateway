@@ -189,19 +189,30 @@ impl Typed {
             .find(|(name, value)| name == field && !value.trim().is_empty())
             .map_or("", |(_, value)| value.trim())
     }
+
+    // Empty unless the owner chose one: what the form offered may have been taken meanwhile.
+    fn name(&self) -> &str {
+        let name = self.get("name");
+        if name == self.get("offered") {
+            ""
+        } else {
+            name
+        }
+    }
 }
 
 fn named(door: &Door, way: Way, typed: &Typed, wrong: bool) -> anyhow::Result<Html> {
-    let name = match typed.get("name") {
-        "" => next_name(door, Way::PAID.contains(&way))?,
-        name => name.to_owned(),
+    let next = next_name(door, Way::PAID.contains(&way))?;
+    let (name, offered) = match typed.name() {
+        "" => (next.as_str(), next.as_str()),
+        chosen => (chosen, ""),
     };
     let open = wrong.then(|| fixed(" open"));
     Ok(html(
         "<details class=\"named\"{}><summary>It will be called <span>{} <b>{}</b></span>\
          <u>Change</u></summary><input name=\"name\" value=\"{}\" maxlength=\"12\" \
-         aria-label=\"Name\"></details>",
-        &[&open, &product(way.kind()), &name, &name],
+         aria-label=\"Name\"><input type=\"hidden\" name=\"offered\" value=\"{}\"></details>",
+        &[&open, &product(way.kind()), &name, &name, &offered],
     ))
 }
 
@@ -582,7 +593,7 @@ pub(super) async fn add(
     let Some(sign_in) = given(way, &typed) else {
         return again(nothing_pasted(way));
     };
-    let name = typed.get("name");
+    let name = typed.name();
     if !name.is_empty()
         && let Err(wrong) = check_name(&door.book().view(), name, None)
     {
