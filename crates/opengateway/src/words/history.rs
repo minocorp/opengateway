@@ -30,10 +30,14 @@ fn limit_of(window: Option<u32>) -> &'static str {
     }
 }
 
-// "Claude" of "Claude B", "Anthropic" of "Anthropic key P".
+// The company that speaks: "Anthropic" of "Claude B" and of "Anthropic key P".
 fn who_is(label: &str) -> &str {
-    let vendor = label.rsplit_once(' ').map_or(label, |(vendor, _)| vendor);
-    vendor.strip_suffix(" key").unwrap_or(vendor)
+    let product = label.rsplit_once(' ').map_or(label, |(product, _)| product);
+    match product.strip_suffix(" key").unwrap_or(product) {
+        "Claude" => "Anthropic",
+        "ChatGPT" => "OpenAI",
+        other => other,
+    }
 }
 
 fn went_on(agents: &[Agent], text: Text) -> Text {
@@ -280,6 +284,6 @@ mod tests {
         assert!(matches("a", "Claude A reached its limit"));
         assert!(!matches("a", "Claude B was paused"));
         assert!(matches("opus", "claude-opus-5-6"));
-        assert!(matches("400", "Claude’s words (400): no"));
+        assert!(matches("400", "Anthropic’s words (400): no"));
     }
 }

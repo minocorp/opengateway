@@ -164,6 +164,19 @@ fn everything_runs_and_says_who_took_over() {
 }
 
 #[test]
+fn heirs_stand_in_the_order_of_those_they_took_over_from() {
+    let mut facts = facts();
+    use_up(&mut facts, 1, NOW + HOUR);
+    use_up(&mut facts, 4, NOW + HOUR);
+    moved(&mut facts, "ChatGPT D", Why::Limit, "ChatGPT C");
+    moved(&mut facts, "Claude A", Why::Limit, "Claude B");
+    assert_eq!(
+        said(&headline(&facts)).1[1],
+        "Claude A and ChatGPT D are used up. Their work went on with Claude B and ChatGPT C."
+    );
+}
+
+#[test]
 fn nothing_is_said_to_have_moved_without_a_record() {
     let mut facts = facts();
     use_up(&mut facts, 1, NOW + HOUR);
@@ -242,7 +255,7 @@ fn a_vendor_that_refuses_all_plans_at_once_is_not_blamed_on_the_sign_ins() {
         &facts,
         "Running on ChatGPT.",
         &[
-            "Claude refuses all your plans since 01:30. That is probably not your sign-ins: \
+            "Anthropic refuses all your plans since 01:30. That is probably not your sign-ins: \
            this version of OpenGateway may be too old for Claude.",
         ],
     );

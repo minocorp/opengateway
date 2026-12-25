@@ -380,11 +380,11 @@ impl<'a> Home<'a> {
     // Every plan of one vendor refused within minutes is hardly the owner's sign-ins.
     fn refused_by_a_vendor(&self) -> Option<Headline> {
         [
-            (Kind::ClaudePlan, "Claude", "ChatGPT"),
-            (Kind::ChatGptPlan, "ChatGPT", "Claude"),
+            (Kind::ClaudePlan, "Claude", "Anthropic", "ChatGPT"),
+            (Kind::ChatGptPlan, "ChatGPT", "OpenAI", "Claude"),
         ]
         .into_iter()
-        .find_map(|(kind, vendor, other)| {
+        .find_map(|(kind, product, company, other)| {
             let mut plans = 0;
             let refused: Vec<i64> = self
                 .accounts
@@ -417,8 +417,8 @@ impl<'a> Home<'a> {
             Some(
                 Headline::new(Tone::Out, title)
                     .line(format!(
-                        "{vendor} refuses all your plans since {}. That is probably not your \
-                         sign-ins: this version of OpenGateway may be too old for {vendor}.",
+                        "{company} refuses all your plans since {}. That is probably not your \
+                         sign-ins: this version of OpenGateway may be too old for {product}.",
                         self.clock().when(first)
                     ))
                     .action(Action::Update),
@@ -498,13 +498,14 @@ impl<'a> Home<'a> {
         if used.is_empty() {
             return None;
         }
-        let mut to: Vec<String> = used
-            .iter()
-            .flat_map(|label| went_on(self.facts, label, Why::Limit))
-            .filter(|label| !used.contains(label))
-            .collect();
-        to.sort();
-        to.dedup();
+        let mut to: Vec<String> = Vec::new();
+        for label in &used {
+            for heir in went_on(self.facts, label, Why::Limit) {
+                if !used.contains(&heir) && !to.contains(&heir) {
+                    to.push(heir);
+                }
+            }
+        }
         let (are, their) = if used.len() > 1 {
             ("are", "Their")
         } else {

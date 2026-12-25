@@ -51,8 +51,8 @@ pub(crate) enum Tried {
 pub(crate) struct Joined {
     pub(crate) name: String,
     pub(crate) wanted: String,
-    pub(crate) claude: Tried,
-    pub(crate) codex: Tried,
+    pub(crate) claude: Option<Tried>,
+    pub(crate) codex: Option<Tried>,
     pub(crate) kept_old: bool,
 }
 
@@ -76,14 +76,18 @@ pub(crate) fn joined(joined: &Joined) -> String {
             joined.wanted
         ));
     }
-    let claude = through("Claude Code", &joined.claude);
-    let codex = through("Codex", &joined.codex);
-    let are_short =
-        matches!(joined.claude, Tried::Answered(_)) && matches!(joined.codex, Tried::Answered(_));
+    let both = [("Claude Code", &joined.claude), ("Codex", &joined.codex)];
+    let tried: Vec<String> = both
+        .iter()
+        .filter_map(|(program, tried)| Some(through(program, tried.as_ref()?)))
+        .collect();
+    let are_short = both
+        .iter()
+        .all(|(_, tried)| matches!(tried, Some(Tried::Answered(_))));
     if are_short {
-        lines.push(format!("{claude} {codex}"));
+        lines.push(tried.join(" "));
     } else {
-        lines.extend([claude, codex]);
+        lines.extend(tried);
     }
     if joined.kept_old {
         lines.push("Your old settings are kept beside the new ones (.before-opengateway).".into());

@@ -301,6 +301,13 @@ async fn a_stranger_gets_nothing_and_a_link_works_once() {
     assert_eq!(lab.post(&path, &[]).await.status, 401);
 
     lab.cookie = first.cookie.split(';').next().unwrap().to_owned();
+    let again = lab.door.codes.fresh(Opens::Page, crate::now()).unwrap();
+    let said = lab.post(&format!("/admin/in/{again}"), &[]).await;
+    said.goes_to("/admin");
+    assert_eq!(said.cookie, "");
+    assert!(!lab.door.codes.is_open(&again, Opens::Page, crate::now()));
+    assert_eq!(lab.door.book().view().computers.len(), 1);
+
     let page_key = lab.cookie.split_once('=').unwrap().1.to_owned();
     assert_eq!(lab.asks_with(&page_key).await, 401);
     let without_origin = lab
@@ -500,6 +507,7 @@ async fn the_pasted_line_sets_both_agents_up_and_shutting_out_ends_it() {
     let (ran, said) = lab.paste("sh", &line, &[]).await;
     assert!(!ran);
     assert!(said.contains("This line no longer works."), "{said}");
+    assert_eq!(lab.get("/join/done").await.status, 401);
 
     let shell = if std::path::Path::new("/bin/dash").exists() {
         "dash"
@@ -539,6 +547,13 @@ async fn the_pasted_line_sets_both_agents_up_and_shutting_out_ends_it() {
         .and_then(|rest| rest.split('"').next())
         .unwrap();
     assert_eq!(lab.asks_with(key).await, 200);
+    let bare = lab
+        .http
+        .get(format!("{}/join/done", lab.at))
+        .bearer_auth(key);
+    let said = lab.send(bare).await;
+    assert_eq!(said.status, 200);
+    said.has("This computer is \"").has("Restart agents");
     let first = lab.door.book().view().computers;
     let first = first.iter().find(|c| c.role == Role::Computer).unwrap();
     lab.get("/admin/computers")

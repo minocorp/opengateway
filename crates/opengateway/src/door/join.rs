@@ -137,12 +137,13 @@ async fn codex(State(door): State<Arc<Door>>, headers: HeaderMap, present: Strin
     merge(&door, &headers, &present, file, settings::codex)
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Done {
     wanted: String,
     claude: String,
     codex: String,
-    kept: u8,
+    kept: String,
 }
 
 // The history is written behind the answer, so it may need a moment.
@@ -167,15 +168,20 @@ async fn done(
         return Ok(plain(StatusCode::UNAUTHORIZED, GONE.to_owned()));
     };
     let tried = async |said: &str, program: &str| match said {
-        "ok" => answered_by(&door, &computer.name, program).await,
-        "failed" => Ok(Tried::Failed),
-        _ => Ok(Tried::NotInstalled),
+        "ok" => answered_by(&door, &computer.name, program).await.map(Some),
+        "failed" => Ok(Some(Tried::Failed)),
+        "missing" => Ok(Some(Tried::NotInstalled)),
+        _ => Ok(None),
     };
     let said = Joined {
         claude: tried(&done.claude, "Claude Code").await?,
         codex: tried(&done.codex, "Codex").await?,
-        kept_old: done.kept > 0,
-        wanted: name_of(&done.wanted),
+        kept_old: done.kept == "1",
+        wanted: if done.wanted.is_empty() {
+            computer.name.clone()
+        } else {
+            name_of(&done.wanted)
+        },
         name: computer.name,
     };
     Ok(plain(StatusCode::OK, joined(&said)))
