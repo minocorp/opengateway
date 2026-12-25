@@ -182,6 +182,15 @@ fn assistant(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
                     out.reasoning = true;
                     return Ok(());
                 }
+                "advisor_tool_result" => return advice(&mut block, out),
+                "server_tool_use" => {
+                    let name: String = block.need("name")?;
+                    if name != "advisor" {
+                        return Err(DecodeError::unsupported(format!("a call of `{name}`")));
+                    }
+                    out.dropped.insert("content.server_tool_use".to_owned());
+                    return Ok(());
+                }
                 other => {
                     return Err(DecodeError::unsupported(format!(
                         "assistant block `{other}`"
@@ -194,6 +203,23 @@ fn assistant(content: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
         |text| whole = Some(text),
     )?;
     out.request.items.extend(whole.map(Item::Assistant));
+    Ok(())
+}
+
+// Some advisors seal their advice, and only Anthropic can open it.
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool
+fn advice(block: &mut Fields<'_>, out: &mut Decoded) -> Result<(), DecodeError> {
+    #[derive(Deserialize)]
+    struct Advice {
+        text: Option<String>,
+    }
+    let advice: Advice = block.need("content")?;
+    if let Some(text) = advice.text {
+        let item = Item::Assistant(format!("(asked an advisor: {text})"));
+        out.request.items.push(item);
+    } else {
+        out.dropped.insert("content.advisor_tool_result".to_owned());
+    }
     Ok(())
 }
 
@@ -323,7 +349,13 @@ fn tool(raw: &RawValue, out: &mut Decoded) -> Result<(), DecodeError> {
     if !kind.is_empty() && kind != "custom" {
         // These run at Anthropic; the other tools Anthropic defines run in the agent.
         // https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools
-        let hosted = ["web_search", "web_fetch", "code_execution", "tool_search"];
+        let hosted = [
+            "web_search",
+            "web_fetch",
+            "code_execution",
+            "tool_search",
+            "advisor",
+        ];
         if hosted.iter().any(|prefix| kind.starts_with(prefix)) {
             out.dropped.insert(format!("tools.{kind}"));
             return Ok(());

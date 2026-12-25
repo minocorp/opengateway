@@ -148,7 +148,7 @@ fn unknown_content_makes_the_request_unreadable() {
         block(json!({ "type": "hologram" })),
         block(json!({ "type": "tool_result", "tool_use_id": "a", "content": [{ "type": "new" }] })),
         claude(
-            &json!([{ "role": "assistant", "content": [{ "type": "server_tool_use", "id": "a" }] }]),
+            &json!([{ "role": "assistant", "content": [{ "type": "server_tool_use", "id": "a", "name": "new" }] }]),
         ),
         json!({ "model": "m", "messages": [], "tools": [{ "type": "bash_20250124", "name": "bash" }] }),
     ];
@@ -435,4 +435,37 @@ fn a_messages_vendor_always_gets_the_highest_limit_of_the_model() {
     };
     assert_eq!(limit("claude-opus-5-6"), 128_000);
     assert_eq!(limit("claude-haiku-4-5-20251001"), 64_000);
+}
+
+#[test]
+fn a_conversation_that_asked_an_advisor_goes_on_without_it() {
+    let asked = |content: Value| {
+        json!({ "role": "assistant", "content": [
+            { "type": "server_tool_use", "id": "s", "name": "advisor", "input": {} },
+            { "type": "advisor_tool_result", "tool_use_id": "s", "content": content },
+            { "type": "text", "text": "ok" },
+        ] })
+    };
+    let mut body = claude(&json!([
+        { "role": "user", "content": "one" },
+        asked(json!({ "type": "advisor_redacted_result", "encrypted_content": "x" })),
+        { "role": "user", "content": "two" },
+        asked(json!({ "type": "advisor_result", "text": "be careful" })),
+        { "role": "user", "content": "three" },
+    ]));
+    body["tools"] = json!([
+        { "type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-6" },
+        { "name": "a", "input_schema": { "type": "object" } },
+    ]);
+    let (body, notes) = sent(Api::Messages, Vendor::OtherMessages, &body);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][1]["content"][0]["text"], "ok");
+    assert_eq!(
+        body["messages"][3]["content"][0]["text"],
+        "(asked an advisor: be careful)"
+    );
+    assert_eq!(
+        notes,
+        ["dropped content.advisor_tool_result, content.server_tool_use, tools.advisor_20260301"]
+    );
 }
