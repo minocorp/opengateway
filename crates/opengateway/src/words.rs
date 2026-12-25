@@ -45,6 +45,7 @@ fn after_a_move(day: Day) -> String {
 // What an agent prints when nobody can answer.
 pub(crate) fn nothing_left(
     view: &View,
+    model: &str,
     back: Option<(i64, AccountId)>,
     zone: Option<&str>,
     address: &str,
@@ -88,12 +89,29 @@ pub(crate) fn nothing_left(
         format!(" {who} {need} a new sign-in: {address}/admin")
     };
     let clock = Clock::new(view.now, zone);
+    // The limit of one model leaves the others of the same plan.
+    let is_only_this_model = view.accounts.iter().any(|seen| {
+        !seen.account.paused
+            && seen
+                .outs
+                .iter()
+                .any(|out| out.model.as_deref() == Some(model))
+            && seen
+                .outs
+                .iter()
+                .all(|out| out.why == Why::Limit && out.model.is_some())
+    });
+    let what = if is_only_this_model {
+        format!("{model} is used up, other models still answer")
+    } else {
+        "Every plan is used up".to_owned()
+    };
     if let Some((until, id)) = back {
         let mut error = ErrorBody::new(
             429,
             ErrorKind::UsageLimit,
             format!(
-                "Every plan is used up. {} is back first, at {} ({}). Then type \"continue\".{no_money}{sign_in}",
+                "{what}. {} is back first, at {} ({}). Then type \"continue\".{no_money}{sign_in}",
                 view.label(id).unwrap_or_default(),
                 clock.when(until),
                 clock.distance(until),
@@ -108,7 +126,7 @@ pub(crate) fn nothing_left(
         .any(|seen| is_out_only_by(seen, |why| why == Why::Limit))
     {
         let message = format!(
-            "Every plan is used up, and none says until when. Type \"continue\" in a while.{no_money}{sign_in}"
+            "{what}, and none says until when. Type \"continue\" in a while.{no_money}{sign_in}"
         );
         return ErrorBody::new(429, ErrorKind::UsageLimit, message);
     }

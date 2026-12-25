@@ -58,8 +58,6 @@ pub(super) struct Sending<'a> {
     pub(super) translated: bool,
     pub(super) model: String,
     pub(super) sealed_from: usize,
-    // The conversation was with another account until now.
-    pub(super) is_new_here: bool,
     pub(super) silence: Duration,
     pub(super) left: Option<Left>,
 }
@@ -104,11 +102,14 @@ impl Pending {
             return;
         };
         let trouble = match verdict {
-            Verdict::Out(trouble) => trouble,
-            Verdict::SignInRefused => Trouble::SignIn,
-            Verdict::Sealed | Verdict::Invalid => Trouble::Outage,
+            Verdict::Out(trouble) => Some(trouble),
+            Verdict::SignInRefused => Some(Trouble::SignIn),
+            // About the question, which is no trouble for anybody else.
+            Verdict::Sealed | Verdict::Invalid | Verdict::NoSuchModel | Verdict::TooMuch => None,
         };
-        self.book.failed(&self.call(), trouble, None);
+        if let Some(trouble) = trouble {
+            self.book.failed(&self.call(), trouble, None);
+        }
         self.book.happened(Event::BrokeOff(Failure {
             computer: self.asker.computer.clone(),
             program: self.asker.program.clone(),
@@ -278,14 +279,8 @@ fn outgoing(vendors: &Vendors, ask: &Ask, sending: &Sending<'_>) -> Result<Outgo
     let unsealed = sealed::without(ask.api, &ask.body, sending.sealed_from).map(Bytes::from);
     let body = unsealed.unwrap_or_else(|| ask.body.clone());
     if !sending.translated {
-        let mut headers = vendor::relayed_headers(account, &ask.headers);
-        if sending.is_new_here {
-            // It names the server that holds this turn, which is one of the account before.
-            // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
-            headers.remove("x-codex-turn-state");
-        }
         return Ok(Outgoing {
-            headers,
+            headers: vendor::relayed_headers(account, &ask.headers),
             body,
             url: format!("{}{}", vendors.url(account), ask.query),
             back: None,
@@ -379,7 +374,6 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
         sealed_from,
         silence,
         left,
-        is_new_here: _,
     } = sending;
     let kind = account.kind;
     let sent_at = crate::now();
@@ -448,6 +442,7 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
             Err((cut, said)) => return failed(cut, said),
         };
         belongs();
+        relay.book.is_back(&pending.call());
         event_stream(Body::from_stream(reading.stream(held, is_whole, pending)))
     } else {
         let whole = match (is_stream, outgoing.back) {
@@ -479,7 +474,7 @@ pub(super) async fn attempt(relay: &Relay, ask: &Ask, sending: Sending<'_>) -> O
             answer.headers_mut().insert("x-opengateway-note", notes);
         }
     } else {
-        for (name, value) in &vendor::answer_headers(&headers) {
+        for (name, value) in &vendor::answer_headers(account.id, &headers) {
             answer.headers_mut().insert(name, value.clone());
         }
     }
