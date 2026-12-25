@@ -228,7 +228,7 @@ pub(super) fn response_object(
     id: &str,
     model: &str,
     stop: Option<StopReason>,
-    output: &[Value],
+    output: &[impl serde::Serialize],
     usage: Option<Usage>,
 ) -> Value {
     let (status, error, incomplete) = match stop {

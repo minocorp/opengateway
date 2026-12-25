@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -116,13 +116,26 @@ fn error_body(error: Error) -> ErrorBody {
     ErrorBody::new(status, kind, error.message)
 }
 
+#[derive(Debug)]
+struct Block {
+    // The index of the vendor.
+    index: u32,
+    is_text: bool,
+    start: Value,
+    // What came while an earlier block was open.
+    held: String,
+    is_whole: bool,
+}
+
+// Claude's blocks come one after the other, while OpenAI may write several items at once.
+// https://platform.claude.com/docs/en/build-with-claude/streaming
 #[derive(Debug, Default)]
 pub(crate) struct Encoder {
     started: bool,
     finished: bool,
     next_index: u32,
-    // The block of the vendor that is open, and its index for the client.
-    open: Option<(u32, u32, &'static str)>,
+    // The first is open for the client, the others wait for it to close.
+    blocks: VecDeque<Block>,
     stop: Option<StopReason>,
     usage: Usage,
 }
@@ -135,35 +148,30 @@ impl Encoder {
         match event {
             Event::Start { id, model } => self.start(&id, &model, out),
             Event::Text { index } => {
-                let block = json!({ "type": "text", "text": "" });
-                self.open(index, "text", &block, out);
+                self.begin(index, true, json!({ "type": "text", "text": "" }), out);
             }
             Event::Tool {
                 index, id, name, ..
             } => {
-                let block = json!({ "type": "tool_use", "id": id, "name": name, "input": {} });
-                self.open(index, "tool", &block, out);
+                let start = json!({ "type": "tool_use", "id": id, "name": name, "input": {} });
+                self.begin(index, false, start, out);
             }
             Event::Delta { index, text } => {
-                if let Some((open, at, kind)) = self.open
-                    && open == index
-                {
-                    let delta = if kind == "text" {
-                        json!({ "type": "text_delta", "text": text })
-                    } else {
-                        json!({ "type": "input_json_delta", "partial_json": text })
-                    };
-                    emit(
-                        out,
-                        "content_block_delta",
-                        json!({ "index": at, "delta": delta }),
-                    );
+                match self.blocks.iter().position(|block| block.index == index) {
+                    Some(0) => self.delta(&text, out),
+                    Some(at) => {
+                        if let Some(block) = self.blocks.get_mut(at) {
+                            block.held.push_str(&text);
+                        }
+                    }
+                    None => {}
                 }
             }
             Event::Stop { index } => {
-                if self.open.is_some_and(|(open, ..)| open == index) {
-                    self.close(out);
+                if let Some(block) = self.blocks.iter_mut().find(|block| block.index == index) {
+                    block.is_whole = true;
                 }
+                self.close(out);
             }
             Event::Usage(usage) => self.usage = usage,
             Event::End(stop) => self.stop = Some(stop),
@@ -186,6 +194,9 @@ impl Encoder {
             self.fail(&ErrorBody::broke_off(), out);
             return;
         };
+        for block in &mut self.blocks {
+            block.is_whole = true;
+        }
         self.close(out);
         self.finished = true;
         let delta = json!({ "stop_reason": stop_reason_name(stop), "stop_sequence": null });
@@ -215,21 +226,57 @@ impl Encoder {
         emit(out, "message_start", json!({ "message": message }));
     }
 
-    fn open(&mut self, index: u32, kind: &'static str, block: &Value, out: &mut Vec<Bytes>) {
-        self.close(out);
-        let at = self.next_index;
-        self.next_index += 1;
-        self.open = Some((index, at, kind));
+    fn begin(&mut self, index: u32, is_text: bool, start: Value, out: &mut Vec<Bytes>) {
+        self.blocks.push_back(Block {
+            index,
+            is_text,
+            start,
+            held: String::new(),
+            is_whole: false,
+        });
+        if self.blocks.len() == 1 {
+            self.open(out);
+        }
+    }
+
+    fn open(&mut self, out: &mut Vec<Bytes>) {
+        let Some(block) = self.blocks.front_mut() else {
+            return;
+        };
+        let start = std::mem::take(&mut block.start);
+        let held = std::mem::take(&mut block.held);
         emit(
             out,
             "content_block_start",
-            json!({ "index": at, "content_block": block }),
+            json!({ "index": self.next_index, "content_block": start }),
+        );
+        if !held.is_empty() {
+            self.delta(&held, out);
+        }
+    }
+
+    fn delta(&self, text: &str, out: &mut Vec<Bytes>) {
+        let delta = if self.blocks.front().is_some_and(|block| block.is_text) {
+            json!({ "type": "text_delta", "text": text })
+        } else {
+            json!({ "type": "input_json_delta", "partial_json": text })
+        };
+        emit(
+            out,
+            "content_block_delta",
+            json!({ "index": self.next_index, "delta": delta }),
         );
     }
 
     fn close(&mut self, out: &mut Vec<Bytes>) {
-        if let Some((_, at, _)) = self.open.take() {
-            emit(out, "content_block_stop", json!({ "index": at }));
+        while self.blocks.pop_front_if(|block| block.is_whole).is_some() {
+            emit(
+                out,
+                "content_block_stop",
+                json!({ "index": self.next_index }),
+            );
+            self.next_index += 1;
+            self.open(out);
         }
     }
 }

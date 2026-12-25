@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 use serde_json::{Value, json};
 
@@ -255,7 +257,8 @@ pub(crate) struct Encoder {
     started: bool,
     finished: bool,
     open: Vec<Open>,
-    output: Vec<Value>,
+    // By its place, which is not always the order in which the items were done.
+    output: BTreeMap<usize, Value>,
     usage: Option<Usage>,
     stop: Option<StopReason>,
 }
@@ -270,7 +273,7 @@ impl Encoder {
             started: false,
             finished: false,
             open: Vec::new(),
-            output: Vec::new(),
+            output: BTreeMap::new(),
             usage: None,
             stop: None,
         }
@@ -314,7 +317,8 @@ impl Encoder {
             out.push(error.sse(Api::Responses));
             return;
         }
-        let mut response = response_object(&self.id, &self.model, None, &self.output, self.usage);
+        let output: Vec<_> = self.output.values().collect();
+        let mut response = response_object(&self.id, &self.model, None, &output, self.usage);
         if let Some(map) = response.as_object_mut() {
             map.insert("status".to_owned(), "failed".into());
             map.insert("error".to_owned(), error.stream_error());
@@ -334,7 +338,8 @@ impl Encoder {
             self.close(index, out);
         }
         self.finished = true;
-        let response = response_object(&self.id, &self.model, Some(stop), &self.output, self.usage);
+        let output: Vec<_> = self.output.values().collect();
+        let response = response_object(&self.id, &self.model, Some(stop), &output, self.usage);
         let name = response
             .get("status")
             .and_then(Value::as_str)
@@ -358,7 +363,7 @@ impl Encoder {
         self.started = true;
         self.id = id;
         self.model = model;
-        let response = response_object(&self.id, &self.model, None, &[], None);
+        let response = response_object(&self.id, &self.model, None, &[] as &[Value], None);
         for name in ["response.created", "response.in_progress"] {
             self.emit(out, name, json!({ "response": response }));
         }
@@ -484,7 +489,7 @@ impl Encoder {
             "response.output_item.done",
             json!({ "output_index": output, "item": item }),
         );
-        self.output.push(item);
+        self.output.insert(output, item);
     }
 
     fn call_done(
