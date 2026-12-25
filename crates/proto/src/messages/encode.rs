@@ -10,9 +10,6 @@ use crate::fields::Dropped;
 use crate::ir::{self, Input, Item, Media, Output, Part, Response};
 use crate::translate::{Note, Vendor};
 
-// The API refuses a request without `max_tokens`, which Codex does not send.
-// https://platform.claude.com/docs/en/api/messages
-const MAX_TOKENS: u32 = 32_000;
 const NOT_KEPT: &str = "The reasoning before this step was not kept.";
 
 pub(crate) fn request(
@@ -134,7 +131,9 @@ pub(crate) fn request(
     }
     serde_json::to_vec(&Request {
         model,
-        max_tokens: request.max_output_tokens.unwrap_or(MAX_TOKENS),
+        max_tokens: request
+            .max_output_tokens
+            .unwrap_or_else(|| most_tokens(model)),
         stream: request.stream,
         thinking: request.thinking.as_ref().filter(|_| !thinks_as_it_likes),
         output_config: (effort.is_some() || format.is_some())
@@ -147,6 +146,17 @@ pub(crate) fn request(
         system,
         messages,
     })
+}
+
+// The API refuses a request without `max_tokens`, which Codex does not send. Thinking counts toward
+// it, and Codex gives a turn up that reaches it, so it is the most a model allows.
+// https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+fn most_tokens(model: &str) -> u32 {
+    if model.contains("-4-5") {
+        64_000
+    } else {
+        128_000
+    }
 }
 
 // The grammar of a freeform tool is all that says how its text has to look.

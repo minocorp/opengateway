@@ -422,7 +422,17 @@ fn only_the_chatgpt_backend_goes_without_a_limit_and_always_streams() {
 }
 
 #[test]
-fn a_messages_vendor_always_gets_a_limit() {
-    let (body, _) = sent(Api::Responses, Vendor::Messages, &codex(&json!("hi")));
-    assert_eq!(body["max_tokens"], 32_000);
+fn a_messages_vendor_always_gets_the_highest_limit_of_the_model() {
+    let limit = |model: &str| {
+        let to = To {
+            vendor: Vendor::Messages,
+            model,
+            conversation: None,
+        };
+        let body = codex(&json!("hi")).to_string();
+        let made = translate::request(Api::Responses, &to, body.as_bytes()).unwrap();
+        serde_json::from_slice::<Value>(&made.body).unwrap()["max_tokens"].clone()
+    };
+    assert_eq!(limit("claude-opus-5-6"), 128_000);
+    assert_eq!(limit("claude-haiku-4-5-20251001"), 64_000);
 }
