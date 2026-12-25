@@ -101,7 +101,8 @@ impl Out {
         let distance = KNOCK_AFTER
             .saturating_mul(1 << self.knocks.min(16))
             .min(KNOCK_MOST);
-        self.why == Why::Limit && now - self.knocked_at >= distance
+        // Before the last knock is a clock that was set back.
+        self.why == Why::Limit && !(0..distance).contains(&(now - self.knocked_at))
     }
 }
 
