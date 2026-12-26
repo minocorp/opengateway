@@ -17,6 +17,7 @@ use http::HeaderMap;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
 use proto::Api;
 use proto::adapt::IdentityPolicy;
+use proto::decision::DecisionDialect;
 
 pub(crate) use error::ProviderError;
 pub(crate) use limit::{Limit, Scope, limit_signal};
@@ -63,6 +64,10 @@ pub(crate) enum Provider {
     Cerebras,
     Fireworks,
     Together,
+    Typesafe,
+    Cloudflare,
+    Liquid,
+    Perplexity,
     Custom,
 }
 
@@ -132,7 +137,7 @@ pub(crate) enum KindError {
 }
 
 impl Provider {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Copilot,
@@ -151,6 +156,10 @@ impl Provider {
         Self::Cerebras,
         Self::Fireworks,
         Self::Together,
+        Self::Typesafe,
+        Self::Cloudflare,
+        Self::Liquid,
+        Self::Perplexity,
         Self::Custom,
     ];
 
@@ -174,6 +183,10 @@ impl Provider {
             Self::Cerebras => "cerebras",
             Self::Fireworks => "fireworks",
             Self::Together => "together",
+            Self::Typesafe => "typesafe",
+            Self::Cloudflare => "cloudflare",
+            Self::Liquid => "liquid",
+            Self::Perplexity => "perplexity",
             Self::Custom => "custom",
         }
     }
@@ -195,7 +208,11 @@ impl Provider {
             | Self::Groq
             | Self::Cerebras
             | Self::Fireworks
-            | Self::Together => &[Method::Key],
+            | Self::Together
+            | Self::Typesafe
+            | Self::Cloudflare
+            | Self::Liquid
+            | Self::Perplexity => &[Method::Key],
             Self::Custom => &[Method::Custom],
         }
     }
@@ -320,6 +337,10 @@ impl Kind {
                 | Provider::Cerebras
                 | Provider::Fireworks
                 | Provider::Together
+                | Provider::Typesafe
+                | Provider::Cloudflare
+                | Provider::Liquid
+                | Provider::Perplexity
                 | Provider::Custom,
                 Method::Oauth
                 | Method::SetupToken
@@ -359,8 +380,114 @@ impl Kind {
             ) => &[Api::Messages, Api::Responses, Api::Chat],
             (Provider::Zai | Provider::Google | Provider::Cerebras, _) => &[Api::Chat],
             (Provider::Moonshot | Provider::Alibaba, _) => &[Api::Messages, Api::Chat],
-            (Provider::Devin | Provider::Custom, _) => &[],
+            (
+                Provider::Devin
+                | Provider::Typesafe
+                | Provider::Cloudflare
+                | Provider::Liquid
+                | Provider::Perplexity
+                | Provider::Custom,
+                _,
+            ) => &[],
         }
+    }
+
+    pub(crate) fn decision_dialects(self) -> &'static [DecisionDialect] {
+        match (self.provider, self.method) {
+            (Provider::OpenAi, Method::Key) => &[DecisionDialect::OpenAi],
+            (Provider::Google, _) => &[DecisionDialect::Gemini],
+            (Provider::Openrouter, _) => &[DecisionDialect::OpenRouter],
+            // Fireworks exposes both System One and OpenAI Decisions for `rune`.
+            // https://fireworks.ai/docs
+            (Provider::Fireworks, _) => &[DecisionDialect::SystemOne, DecisionDialect::OpenAi],
+            (Provider::Typesafe, _) => &[DecisionDialect::SystemOne],
+            (Provider::Cloudflare, _) => &[DecisionDialect::Cloudflare],
+            (Provider::Liquid, _) => &[DecisionDialect::Liquid],
+            (Provider::Perplexity, _) => &[DecisionDialect::Perplexity],
+            (
+                Provider::Anthropic
+                | Provider::OpenAi
+                | Provider::Copilot
+                | Provider::Devin
+                | Provider::Zai
+                | Provider::Moonshot
+                | Provider::Minimax
+                | Provider::Alibaba
+                | Provider::Opencode
+                | Provider::Deepseek
+                | Provider::Xai
+                | Provider::Mistral
+                | Provider::Groq
+                | Provider::Cerebras
+                | Provider::Together
+                | Provider::Custom,
+                _,
+            ) => &[],
+        }
+    }
+
+    pub(crate) fn decision_base_url(self) -> &'static str {
+        match self.provider {
+            // Gemini Decisions API lives on native /v1beta/decisions rather than /v1beta/openai.
+            // https://aistudio.google.com/docs/decisions-api.md
+            Provider::Google => "https://generativelanguage.googleapis.com",
+            Provider::Anthropic
+            | Provider::OpenAi
+            | Provider::Copilot
+            | Provider::Devin
+            | Provider::Zai
+            | Provider::Moonshot
+            | Provider::Minimax
+            | Provider::Alibaba
+            | Provider::Opencode
+            | Provider::Openrouter
+            | Provider::Deepseek
+            | Provider::Xai
+            | Provider::Mistral
+            | Provider::Groq
+            | Provider::Cerebras
+            | Provider::Fireworks
+            | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity
+            | Provider::Custom => self.base_url(),
+        }
+    }
+
+    pub(crate) fn decision_path(
+        self,
+        dialect: DecisionDialect,
+        account_id: Option<&str>,
+        model: &str,
+    ) -> String {
+        match (self.provider, dialect) {
+            (Provider::OpenAi, DecisionDialect::OpenAi) => "/decisions".to_owned(),
+            (Provider::Openrouter, DecisionDialect::OpenRouter) => "/v1/decisions".to_owned(),
+            (Provider::Cloudflare, DecisionDialect::Cloudflare) => {
+                let acct = account_id.unwrap_or_default();
+                format!("/client/v4/accounts/{acct}/ai/run/{model}")
+            }
+            (_, d) => d.path().to_owned(),
+        }
+    }
+
+    pub(crate) fn apply_decision_auth(
+        self,
+        dialect: DecisionDialect,
+        secret: &str,
+        account_id: Option<&str>,
+        headers: &mut HeaderMap,
+    ) {
+        headers.remove(X_GOOG_API_KEY);
+        if self.provider == Provider::Google && dialect == DecisionDialect::Gemini {
+            headers.remove(AUTHORIZATION);
+            headers.remove(X_API_KEY);
+            insert(headers, X_GOOG_API_KEY, secret);
+            return;
+        }
+        self.apply_auth(secret, account_id, headers);
     }
 
     pub(crate) fn base_url(self) -> &'static str {
@@ -399,6 +526,14 @@ impl Kind {
             (Provider::Fireworks, _) => "https://api.fireworks.ai/inference",
             // https://docs.together.ai/docs/inference/messages-api
             (Provider::Together, _) => "https://api.together.ai",
+            // https://typesafe.ai/docs
+            (Provider::Typesafe, _) => "https://api.typesafe.ai",
+            // https://developers.cloudflare.com/workers-ai/
+            (Provider::Cloudflare, _) => "https://api.cloudflare.com",
+            // https://docs.liquid.ai
+            (Provider::Liquid, _) => "https://api.liquid.ai",
+            // https://docs.perplexity.ai
+            (Provider::Perplexity, _) => "https://api.perplexity.ai",
             (Provider::Custom, _) => "",
         }
     }
@@ -455,7 +590,8 @@ impl Kind {
             (Provider::Alibaba, Method::Key) => Some("/compatible-mode/v1/models"),
             // Alibaba Coding Plan does not expose a models listing API.
             // https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq
-            (Provider::Alibaba | Provider::Zai, _) => None,
+            (Provider::Alibaba | Provider::Zai | Provider::Perplexity, _) => None,
+            (Provider::Cloudflare, _) => Some("/client/v4/accounts/{account_id}/ai/models/search"),
             (
                 Provider::Moonshot
                 | Provider::Minimax
@@ -466,6 +602,8 @@ impl Kind {
                 | Provider::Cerebras
                 | Provider::Fireworks
                 | Provider::Together
+                | Provider::Typesafe
+                | Provider::Liquid
                 | Provider::Custom,
                 _,
             ) => Some("/v1/models"),
@@ -511,6 +649,10 @@ impl Kind {
                 | Provider::Cerebras
                 | Provider::Fireworks
                 | Provider::Together
+                | Provider::Typesafe
+                | Provider::Cloudflare
+                | Provider::Liquid
+                | Provider::Perplexity
                 | Provider::Custom,
                 _,
             ) => {
@@ -547,6 +689,10 @@ impl Kind {
                 | Provider::Cerebras
                 | Provider::Fireworks
                 | Provider::Together
+                | Provider::Typesafe
+                | Provider::Cloudflare
+                | Provider::Liquid
+                | Provider::Perplexity
                 | Provider::Custom,
                 _,
             ) => IdentityPolicy::PassThrough,
@@ -612,6 +758,10 @@ impl Kind {
                 | Provider::Cerebras
                 | Provider::Fireworks
                 | Provider::Together
+                | Provider::Typesafe
+                | Provider::Cloudflare
+                | Provider::Liquid
+                | Provider::Perplexity
                 | Provider::Custom,
                 _,
             ) => {}
@@ -641,6 +791,10 @@ impl Kind {
             | Provider::Cerebras
             | Provider::Fireworks
             | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity
             | Provider::Custom => false,
         }
     }
@@ -686,6 +840,7 @@ pub(super) const OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go";
 pub(super) const OPENCODE_CONSOLE_URL: &str = "https://opencode.ai/inference";
 const X_OPENCODE_SESSION: HeaderName = HeaderName::from_static("x-opencode-session");
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const X_GOOG_API_KEY: HeaderName = HeaderName::from_static("x-goog-api-key");
 const X_APP: HeaderName = HeaderName::from_static("x-app");
 pub(super) const ORIGINATOR: HeaderName = HeaderName::from_static("originator");
 const OPENAI_BETA: HeaderName = HeaderName::from_static("openai-beta");

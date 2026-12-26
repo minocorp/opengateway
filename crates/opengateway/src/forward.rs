@@ -1,3 +1,5 @@
+pub(crate) mod decision;
+
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -497,14 +499,19 @@ pub(crate) fn parse_api(value: &str) -> Option<Api> {
     }
 }
 
+pub(crate) fn parse_custom_api(value: &str) -> bool {
+    parse_api(value).is_some() || proto::decision::DecisionDialect::parse_custom(value).is_some()
+}
+
 fn base_url(account: &Account) -> String {
     match &account.secret {
         Secret::Custom { url, .. } => url.trim_end_matches('/').to_owned(),
         Secret::Devin { .. } => devin::server_url(&account.secret).to_owned(),
         Secret::Copilot { .. } => crate::provider::copilot::api_url(&account.secret).to_owned(),
-        Secret::Oauth { .. } | Secret::Token { .. } | Secret::Key { .. } => {
-            account.kind.base_url().to_owned()
-        }
+        Secret::Oauth { .. }
+        | Secret::Token { .. }
+        | Secret::Key { .. }
+        | Secret::Cloudflare { .. } => account.kind.base_url().to_owned(),
     }
 }
 
@@ -515,7 +522,8 @@ fn path_for(account: &Account, upstream: Api, inbound_path: &str) -> String {
         | Secret::Token { .. }
         | Secret::Key { .. }
         | Secret::Devin { .. }
-        | Secret::Copilot { .. } => account.kind.path(upstream),
+        | Secret::Copilot { .. }
+        | Secret::Cloudflare { .. } => account.kind.path(upstream),
     };
     match inbound_path.strip_prefix(Api::Messages.path()) {
         Some(rest) if !rest.is_empty() && upstream == Api::Messages => format!("{path}{rest}"),

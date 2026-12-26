@@ -255,9 +255,13 @@ async fn add(
     };
     let secret = if provider == Provider::Custom {
         let url = url.context("custom accounts need --url")?;
-        let api = api.context("custom accounts need --api messages|responses|chat")?;
-        if crate::forward::parse_api(&api).is_none() {
-            bail!("--api must be messages, responses or chat");
+        let api = api.context(
+            "custom accounts need --api messages|responses|chat|systemone|decisions|gemini-decisions|microsoft",
+        )?;
+        if !crate::forward::parse_custom_api(&api) {
+            bail!(
+                "--api must be messages, responses, chat, systemone, decisions, gemini-decisions or microsoft"
+            );
         }
         let key = read_secret("key (empty for none): ")?;
         Secret::Custom {
@@ -308,6 +312,31 @@ fn choose_method(provider: Provider) -> anyhow::Result<Method> {
 }
 
 async fn obtain_secret(home: &Path, kind: Kind) -> anyhow::Result<Secret> {
+    if kind.provider() == Provider::Cloudflare {
+        if std::io::stdin().is_terminal() {
+            let account_id = read_line("cloudflare account id: ")?;
+            let account_id = account_id.trim().to_owned();
+            if account_id.is_empty() {
+                bail!("empty account id");
+            }
+            let token = read_secret("api token: ")?;
+            if token.is_empty() {
+                bail!("empty api token");
+            }
+            return Ok(Secret::Cloudflare { account_id, token });
+        }
+        let value = read_secret("account_id:api_token: ")?;
+        let Some((account_id, token)) = value.split_once(':') else {
+            bail!("cloudflare credential must be account_id:api_token");
+        };
+        if account_id.trim().is_empty() || token.trim().is_empty() {
+            bail!("cloudflare credential must be account_id:api_token");
+        }
+        return Ok(Secret::Cloudflare {
+            account_id: account_id.trim().to_owned(),
+            token: token.trim().to_owned(),
+        });
+    }
     if ops::account::needs_paste(kind) {
         let label = match kind.method() {
             Method::SetupToken => "token from `claude setup-token`: ",

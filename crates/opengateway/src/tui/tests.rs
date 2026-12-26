@@ -122,7 +122,11 @@ fn catalog(accounts: &[Account]) -> Catalog {
             | Provider::Groq
             | Provider::Cerebras
             | Provider::Fireworks
-            | Provider::Together => &[],
+            | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity => &[],
         };
         for model in models {
             let caps = Capabilities {

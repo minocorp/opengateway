@@ -1,0 +1,43 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&sys_bytes)
+---
+{
+  "answers": {
+    "department": {
+      "choice": "billing",
+      "confidence": 0.95,
+      "probabilities": {
+        "account": 0.02,
+        "billing": 0.95,
+        "technical": 0.03
+      },
+      "type": "choice"
+    },
+    "is_billing": {
+      "confidence": 0.98,
+      "noul": 0.98,
+      "type": "noul"
+    },
+    "urgency": {
+      "confidence": 0.88,
+      "legend": {
+        "0": "Low",
+        "1": "Medium",
+        "2": "High"
+      },
+      "probabilities": {
+        "0": 0.02,
+        "1": 0.11,
+        "2": 0.87
+      },
+      "score": 1.85,
+      "type": "score"
+    }
+  },
+  "model": "jev-latest",
+  "usage": {
+    "input_tokens": 118,
+    "output_tokens": 0
+  }
+}

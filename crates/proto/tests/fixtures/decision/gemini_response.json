@@ -1,0 +1,38 @@
+{
+  "answers": {
+    "is_billing": {
+      "type": "noul",
+      "noul": 0.98,
+      "confidence": 0.98
+    },
+    "department": {
+      "type": "choice",
+      "choice": "billing",
+      "confidence": 0.95,
+      "probabilities": {
+        "billing": 0.95,
+        "technical": 0.03,
+        "account": 0.02
+      }
+    },
+    "urgency": {
+      "type": "score",
+      "score": 1.85,
+      "confidence": 0.88,
+      "legend": {
+        "0": "Low",
+        "1": "Medium",
+        "2": "High"
+      },
+      "probabilities": {
+        "0": 0.02,
+        "1": 0.11,
+        "2": 0.87
+      }
+    }
+  },
+  "usage": {
+    "total_input_tokens": 118,
+    "total_output_tokens": 0
+  }
+}

@@ -56,6 +56,14 @@ fn uuid_v4(mut bytes: [u8; 16]) -> String {
 }
 
 pub(crate) fn pasted_secret(kind: Kind, value: String, now: i64) -> Secret {
+    if kind.provider() == Provider::Cloudflare {
+        let (account_id, token) = value
+            .split_once(':')
+            .map_or((String::new(), value.clone()), |(a, t)| {
+                (a.trim().to_owned(), t.trim().to_owned())
+            });
+        return Secret::Cloudflare { account_id, token };
+    }
     match kind.method() {
         Method::SetupToken => Secret::Token {
             token: value,
@@ -107,7 +115,11 @@ pub(crate) fn default_name(accounts: &[Account], kind: Kind) -> String {
         | Provider::Groq
         | Provider::Cerebras
         | Provider::Fireworks
-        | Provider::Together => {
+        | Provider::Together
+        | Provider::Typesafe
+        | Provider::Cloudflare
+        | Provider::Liquid
+        | Provider::Perplexity => {
             format!("{}-{}", kind.provider(), kind.method())
         }
     };

@@ -204,8 +204,29 @@ pub(crate) fn limit_signal(
         // https://api-docs.deepseek.com/quick_start/error_codes/
         // https://docs.fireworks.ai/tools-sdks/anthropic-compatibility
         // https://docs.together.ai/docs/inference/messages-api
-        (Provider::Deepseek | Provider::Fireworks | Provider::Together, _) => {
-            (status == 402).then_some(()).and_then(|()| account(None))
+        (
+            Provider::Deepseek
+            | Provider::Fireworks
+            | Provider::Together
+            | Provider::Typesafe
+            | Provider::Liquid
+            | Provider::Perplexity,
+            _,
+        ) => (status == 402).then_some(()).and_then(|()| account(None)),
+        (Provider::Cloudflare, _) => {
+            let quota_err = body
+                .and_then(|b| b.get("errors"))
+                .and_then(Value::as_array)
+                .is_some_and(|errs| {
+                    errs.iter().any(|e| {
+                        e.get("message")
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| m.to_ascii_lowercase().contains("neuron"))
+                    })
+                });
+            (status == 429 && quota_err)
+                .then_some(())
+                .and_then(|()| account(None))
         }
         (
             Provider::Zai

@@ -42,6 +42,7 @@ pub(crate) fn api_url(secret: &Secret) -> &str {
         | Secret::Token { .. }
         | Secret::Key { .. }
         | Secret::Devin { .. }
+        | Secret::Cloudflare { .. }
         | Secret::Custom { .. } => DEFAULT_API_URL,
     }
 }

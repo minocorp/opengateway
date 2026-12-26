@@ -1,0 +1,35 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&cf_encoded.body)
+---
+{
+  "questions": {
+    "department": {
+      "criteria": {
+        "account": "Login and settings",
+        "billing": "Payments and refunds",
+        "technical": "Bugs and outages"
+      },
+      "instructions": "Which team should handle this?",
+      "type": "choice"
+    },
+    "is_billing": {
+      "criteria": {
+        "false": "Unrelated to billing",
+        "true": "Mentions charges, invoices, or refunds"
+      },
+      "instructions": "Is this message about billing or a refund?",
+      "type": "noul"
+    },
+    "urgency": {
+      "criteria": [
+        "Low",
+        "Medium",
+        "High"
+      ],
+      "instructions": "Rate the urgency.",
+      "type": "score"
+    }
+  },
+  "state": "I was charged twice for my subscription this month and need a refund urgently."
+}

@@ -1,0 +1,42 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&or_out)
+---
+{
+  "answers": {
+    "department": {
+      "choice": "billing",
+      "confidence": 0.9,
+      "probabilities": {
+        "account": 0.05,
+        "billing": 0.9,
+        "technical": 0.05
+      },
+      "type": "choice"
+    },
+    "is_billing": {
+      "noul": 0.94,
+      "type": "noul"
+    },
+    "urgency": {
+      "confidence": 0.75,
+      "legend": {
+        "0": "Low",
+        "1": "Medium",
+        "2": "High"
+      },
+      "probabilities": {
+        "0": 0.05,
+        "1": 0.2,
+        "2": 0.75
+      },
+      "score": 1.7,
+      "type": "score"
+    }
+  },
+  "model": "perplexity/pplx-decider-latest",
+  "usage": {
+    "input_tokens": 90,
+    "output_tokens": 0
+  }
+}

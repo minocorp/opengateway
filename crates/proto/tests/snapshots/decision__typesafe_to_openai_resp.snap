@@ -1,0 +1,43 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&openai_bytes)
+---
+{
+  "answers": [
+    {
+      "choice": "billing",
+      "confidence": 1.0,
+      "name": "department",
+      "probabilities": {
+        "account": 0.0,
+        "billing": 1.0,
+        "technical": 0.0
+      },
+      "type": "choice"
+    },
+    {
+      "confidence": 0.99,
+      "name": "is_billing",
+      "probability": 0.99,
+      "type": "predicate"
+    },
+    {
+      "confidence": 0.98,
+      "name": "urgency",
+      "probabilities": {
+        "0": 0.0,
+        "1": 0.01,
+        "2": 0.99
+      },
+      "score": 1.99,
+      "type": "score"
+    }
+  ],
+  "model": "jev-1.14.0",
+  "object": "decision.completion",
+  "usage": {
+    "completion_tokens": 72,
+    "prompt_tokens": 421,
+    "total_tokens": 493
+  }
+}

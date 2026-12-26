@@ -1,9 +1,10 @@
 use std::cmp::Ordering;
 
+use proto::decision::{DecisionApi, DecisionDialect, DecisionFeatures, DecisionRejection};
 use proto::features::{Feature, Features};
 use proto::ir::Effort;
 
-use crate::account::{Account, State};
+use crate::account::{Account, Secret, State};
 use crate::catalog::Catalog;
 use crate::id::AccountId;
 use crate::provider::Billing;
@@ -82,7 +83,11 @@ pub(crate) fn select(
 ) -> Result<Choice, NoCandidate> {
     let serving: Vec<&Account> = accounts
         .iter()
-        .filter(|a| catalog.get(&a.id, query.model).is_some())
+        .filter(|a| {
+            catalog
+                .get(&a.id, query.model)
+                .is_some_and(|caps| !caps.is_decision())
+        })
         .filter(|a| billing_allows(query.billing, a.kind.billing()))
         .collect();
     if serving.is_empty() {
@@ -137,6 +142,122 @@ pub(crate) fn select(
         .first()
         .map(|a| a.id.clone())
         .ok_or(NoCandidate::UnknownModel)?;
+    let reason = match query.pinned {
+        Some(from) => Reason::Moved { from: from.clone() },
+        None => Reason::New,
+    };
+    Ok(Choice { account, reason })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DecisionNoCandidate {
+    UnknownModel,
+    Limited { reset_at: Option<i64> },
+    Unavailable,
+    Unsupported(DecisionRejection),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DecisionQuery<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) api: DecisionApi,
+    pub(crate) billing: BillingFilter,
+    pub(crate) features: &'a DecisionFeatures,
+    pub(crate) pinned: Option<&'a AccountId>,
+    pub(crate) skip: &'a [AccountId],
+    pub(crate) now: i64,
+}
+
+pub(crate) fn decision_dialect_for(
+    account: &Account,
+    client: DecisionApi,
+) -> Option<DecisionDialect> {
+    if let Secret::Custom { api, .. } = &account.secret {
+        return DecisionDialect::parse_custom(api);
+    }
+    let dialects = account.kind.decision_dialects();
+    let preferred = client.dialect();
+    if dialects.contains(&preferred) {
+        Some(preferred)
+    } else {
+        dialects.first().copied()
+    }
+}
+
+pub(crate) fn select_decision(
+    query: DecisionQuery<'_>,
+    accounts: &[Account],
+    catalog: &Catalog,
+) -> Result<Choice, DecisionNoCandidate> {
+    let serving: Vec<&Account> = accounts
+        .iter()
+        .filter(|a| decision_dialect_for(a, query.api).is_some())
+        .filter(|a| {
+            catalog
+                .get(&a.id, query.model)
+                .is_some_and(crate::catalog::Capabilities::is_decision)
+        })
+        .filter(|a| billing_allows(query.billing, a.kind.billing()))
+        .collect();
+    if serving.is_empty() {
+        return Err(DecisionNoCandidate::UnknownModel);
+    }
+    let usable: Vec<&Account> = serving
+        .iter()
+        .copied()
+        .filter(|a| a.is_usable_for(query.model, query.now))
+        .filter(|a| !query.skip.contains(&a.id))
+        .collect();
+    if usable.is_empty() {
+        let limited = serving
+            .iter()
+            .any(|a| matches!(a.state, State::Active) && !a.is_usable_for(query.model, query.now));
+        return Err(if limited {
+            DecisionNoCandidate::Limited {
+                reset_at: earliest_block_reset(&serving, query.now),
+            }
+        } else {
+            DecisionNoCandidate::Unavailable
+        });
+    }
+    let mut capable: Vec<&Account> = usable
+        .iter()
+        .copied()
+        .filter(|a| {
+            let Some(dialect) = decision_dialect_for(a, query.api) else {
+                return false;
+            };
+            catalog.get(&a.id, query.model).is_some_and(|c| {
+                c.unsupported_decision_hard(query.features, dialect)
+                    .is_none()
+            })
+        })
+        .collect();
+    if capable.is_empty() {
+        let rejection = usable.iter().find_map(|a| {
+            let dialect = decision_dialect_for(a, query.api)?;
+            catalog
+                .get(&a.id, query.model)?
+                .unsupported_decision_hard(query.features, dialect)
+        });
+        return Err(rejection.map_or(
+            DecisionNoCandidate::UnknownModel,
+            DecisionNoCandidate::Unsupported,
+        ));
+    }
+    if let Some(pinned) = query.pinned
+        && capable.iter().any(|a| &a.id == pinned)
+    {
+        return Ok(Choice {
+            account: pinned.clone(),
+            reason: Reason::Reused,
+        });
+    }
+    capable.sort_by(|a, b| order(a, b));
+    let account = capable
+        .first()
+        .map(|a| a.id.clone())
+        .ok_or(DecisionNoCandidate::UnknownModel)?;
     let reason = match query.pinned {
         Some(from) => Reason::Moved { from: from.clone() },
         None => Reason::New,

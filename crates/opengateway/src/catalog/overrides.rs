@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::{Capabilities, Route};
+use super::{Capabilities, DecisionCapabilities, Route};
 use crate::id::AccountId;
 use crate::provider::Provider;
 
@@ -28,6 +28,13 @@ struct Patch {
     document: Option<bool>,
     structured_output: Option<bool>,
     unsupported: Option<Vec<String>>,
+    decision: Option<bool>,
+    max_questions: Option<u32>,
+    question_types: Option<Vec<String>>,
+    audio: Option<bool>,
+    video: Option<bool>,
+    json_state: Option<bool>,
+    web_grounding: Option<bool>,
 }
 
 impl Overrides {
@@ -139,6 +146,47 @@ impl Patch {
         if let Some(unsupported) = &self.unsupported {
             caps.unsupported.clone_from(unsupported);
             touched.push("unsupported");
+        }
+        let has_decision_fields = self.max_questions.is_some()
+            || self.question_types.is_some()
+            || self.audio.is_some()
+            || self.video.is_some()
+            || self.json_state.is_some()
+            || self.web_grounding.is_some();
+        if self.decision == Some(false) {
+            caps.decision = None;
+            touched.push("decision");
+        } else if self.decision == Some(true) || has_decision_fields {
+            let dec = caps
+                .decision
+                .get_or_insert_with(DecisionCapabilities::default);
+            if self.decision == Some(true) {
+                touched.push("decision");
+            }
+            set(
+                &mut dec.max_questions,
+                self.max_questions,
+                "max_questions",
+                &mut touched,
+            );
+            if let Some(types) = &self.question_types {
+                dec.question_types.clone_from(types);
+                touched.push("question_types");
+            }
+            set(&mut dec.audio, self.audio, "audio", &mut touched);
+            set(&mut dec.video, self.video, "video", &mut touched);
+            set(
+                &mut dec.json_state,
+                self.json_state,
+                "json_state",
+                &mut touched,
+            );
+            set(
+                &mut dec.web_grounding,
+                self.web_grounding,
+                "web_grounding",
+                &mut touched,
+            );
         }
         for name in touched {
             if !caps.overridden.iter().any(|n| n == name) {

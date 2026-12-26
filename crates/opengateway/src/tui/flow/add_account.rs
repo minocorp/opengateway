@@ -19,7 +19,7 @@ use crate::tui::theme::Theme;
 use crate::tui::widget::dialog;
 use crate::tui::widget::text_field::TextField;
 
-const SERVICES: [(&str, &str, Provider); 19] = [
+const SERVICES: [(&str, &str, Provider); 23] = [
     ("Claude", "Anthropic", Provider::Anthropic),
     ("ChatGPT / OpenAI", "", Provider::OpenAi),
     ("GitHub Copilot", "GitHub", Provider::Copilot),
@@ -38,9 +38,13 @@ const SERVICES: [(&str, &str, Provider); 19] = [
     ("Cerebras", "", Provider::Cerebras),
     ("Fireworks", "", Provider::Fireworks),
     ("Together", "", Provider::Together),
+    ("TypeSafe", "Jev decision models", Provider::Typesafe),
+    ("Cloudflare", "Clef decision models", Provider::Cloudflare),
+    ("Liquid AI", "d1 decision models", Provider::Liquid),
+    ("Perplexity", "pplx-decider", Provider::Perplexity),
     (
         "Other endpoint",
-        "Ollama, LM Studio, vLLM, any compatible API",
+        "Ollama, LM Studio, vLLM, mlx-decision, any compatible API",
         Provider::Custom,
     ),
 ];
@@ -107,7 +111,7 @@ impl AddAccount {
             focus: Focus::Url,
             secret: TextField::new().masked().with_placeholder("paste here"),
             url: TextField::new().with_placeholder("http://localhost:11434"),
-            api: TextField::new().with_placeholder("chat, responses or messages"),
+            api: TextField::new().with_placeholder("chat, responses, messages or systemone"),
             code: TextField::new().with_placeholder("paste the code"),
             name: TextField::new(),
             session: None,
@@ -124,7 +128,8 @@ impl AddAccount {
             | Secret::Copilot { .. }
             | Secret::Token { .. }
             | Secret::Key { .. }
-            | Secret::Devin { .. } => None,
+            | Secret::Devin { .. }
+            | Secret::Cloudflare { .. } => None,
         };
         let step = if ops::account::needs_paste(account.kind) || endpoint.is_some() {
             Step::Credential
@@ -357,11 +362,12 @@ impl AddAccount {
             }
             Focus::Api => {
                 let text = self.api.value().trim().to_lowercase();
-                if crate::forward::parse_api(&text).is_some() {
+                if crate::forward::parse_custom_api(&text) {
                     self.api.set_value(&text);
                     self.step = Step::Credential;
                 } else {
-                    self.api.set_error("Use chat, responses or messages");
+                    self.api
+                        .set_error("Use chat, responses, messages, systemone or decisions");
                 }
             }
         }
@@ -393,6 +399,14 @@ impl AddAccount {
             (Mode::New | Mode::Again { endpoint: None, .. }, false) => {
                 if value.is_empty() {
                     self.secret.set_error("Paste a value first");
+                    return Reply::None;
+                }
+                if kind.provider() == Provider::Cloudflare
+                    && !value
+                        .split_once(':')
+                        .is_some_and(|(a, t)| !a.trim().is_empty() && !t.trim().is_empty())
+                {
+                    self.secret.set_error("Use account_id:api_token");
                     return Reply::None;
                 }
                 ops::account::pasted_secret(kind, value, clock::now())

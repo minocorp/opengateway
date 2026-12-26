@@ -777,6 +777,10 @@ enum StoredSecret {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_url: Option<String>,
     },
+    Cloudflare {
+        account_id: String,
+        token: String,
+    },
     Custom {
         url: String,
         api: String,
@@ -823,6 +827,7 @@ fn encode_secret(secret: &Secret) -> Result<String> {
             expires_at,
             api_url,
         },
+        Secret::Cloudflare { account_id, token } => StoredSecret::Cloudflare { account_id, token },
         Secret::Custom { url, api, key } => StoredSecret::Custom { url, api, key },
     };
     Ok(serde_json::to_string(&stored)?)
@@ -867,6 +872,7 @@ fn decode_secret(text: &str) -> Result<Secret> {
             expires_at,
             api_url,
         },
+        StoredSecret::Cloudflare { account_id, token } => Secret::Cloudflare { account_id, token },
         StoredSecret::Custom { url, api, key } => Secret::Custom { url, api, key },
     })
 }
