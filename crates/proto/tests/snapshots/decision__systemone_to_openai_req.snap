@@ -1,0 +1,53 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&openai_encoded.body)
+---
+{
+  "input": "I was charged twice for my subscription this month and need a refund urgently.",
+  "model": "jev-latest",
+  "questions": [
+    {
+      "choices": [
+        {
+          "description": "Login and settings",
+          "value": "account"
+        },
+        {
+          "description": "Payments and refunds",
+          "value": "billing"
+        },
+        {
+          "description": "Bugs and outages",
+          "value": "technical"
+        }
+      ],
+      "instructions": "Which team should handle this?",
+      "name": "department",
+      "type": "choice"
+    },
+    {
+      "instructions": "Is this message about billing or a refund?\nTrue: Mentions charges, invoices, or refunds\nFalse: Unrelated to billing",
+      "name": "is_billing",
+      "type": "predicate"
+    },
+    {
+      "instructions": "Rate the urgency.",
+      "levels": [
+        {
+          "description": "Low",
+          "label": "0"
+        },
+        {
+          "description": "Medium",
+          "label": "1"
+        },
+        {
+          "description": "High",
+          "label": "2"
+        }
+      ],
+      "name": "urgency",
+      "type": "score"
+    }
+  ]
+}

@@ -7,6 +7,13 @@ use super::{Capabilities, Catalog};
 use crate::account::Account;
 use crate::id::AccountId;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ModelKind {
+    #[default]
+    Generative,
+    Decision,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ModelView {
     pub(crate) id: String,
@@ -17,8 +24,15 @@ pub(crate) struct ModelView {
     pub(crate) efforts: Option<Vec<String>>,
     pub(crate) fast: bool,
     pub(crate) image: bool,
+    pub(crate) kind: ModelKind,
     pub(crate) responses_everywhere: bool,
     pub(crate) instructions: Option<String>,
+}
+
+impl ModelView {
+    pub(crate) fn is_decision(&self) -> bool {
+        self.kind == ModelKind::Decision
+    }
 }
 
 pub(crate) fn models(catalog: &Catalog, accounts: &[Account]) -> Vec<ModelView> {
@@ -39,6 +53,11 @@ pub(crate) fn models(catalog: &Catalog, accounts: &[Account]) -> Vec<ModelView> 
             efforts: common(&serving, |c| c.efforts.clone()).map(union_efforts),
             fast: serving.iter().all(|(_, c)| c.fast == Some(true)),
             image: serving.iter().all(|(_, c)| c.image == Some(true)),
+            kind: if serving.iter().all(|(_, c)| c.is_decision()) {
+                ModelKind::Decision
+            } else {
+                ModelKind::Generative
+            },
             responses_everywhere: serving
                 .iter()
                 .all(|(a, _)| a.kind.apis().contains(&Api::Responses)),
@@ -80,6 +99,7 @@ fn union_efforts(lists: Vec<Vec<String>>) -> Vec<String> {
 pub(crate) fn codex(models: &[ModelView]) -> Value {
     let models: Vec<Value> = models
         .iter()
+        .filter(|m| !m.is_decision())
         .filter_map(|m| m.instructions.as_ref().map(|instructions| (m, instructions)))
         .map(|(m, instructions)| {
             let levels: Vec<Value> = m
@@ -124,11 +144,12 @@ pub(crate) fn codex(models: &[ModelView]) -> Value {
 }
 
 pub(crate) fn anthropic(models: &[ModelView]) -> Value {
+    let visible: Vec<&ModelView> = models.iter().filter(|m| !m.is_decision()).collect();
     json!({
-        "data": models.iter().map(anthropic_model).collect::<Vec<_>>(),
+        "data": visible.iter().map(|m| anthropic_model(m)).collect::<Vec<_>>(),
         "has_more": false,
-        "first_id": models.first().map(|m| m.id.as_str()),
-        "last_id": models.last().map(|m| m.id.as_str()),
+        "first_id": visible.first().map(|m| m.id.as_str()),
+        "last_id": visible.last().map(|m| m.id.as_str()),
     })
 }
 
@@ -160,7 +181,7 @@ pub(crate) fn openai_model(m: &ModelView) -> Value {
     if m.image {
         modalities.push("image");
     }
-    json!({
+    let mut value = json!({
         "id": m.id,
         "object": "model",
         "created": 0,
@@ -169,7 +190,13 @@ pub(crate) fn openai_model(m: &ModelView) -> Value {
         "max_output_tokens": m.max_output,
         "supported_reasoning_levels": m.efforts,
         "input_modalities": modalities,
-    })
+    });
+    if m.is_decision()
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert("kind".to_owned(), json!("decision"));
+    }
+    value
 }
 
 #[cfg(test)]

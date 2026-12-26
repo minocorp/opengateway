@@ -111,6 +111,10 @@ pub(crate) async fn query_usage(
             | Provider::Cerebras
             | Provider::Fireworks
             | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken
@@ -157,6 +161,10 @@ pub(crate) async fn query_balance(
             | Provider::Cerebras
             | Provider::Fireworks
             | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken

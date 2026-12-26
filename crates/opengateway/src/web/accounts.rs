@@ -306,6 +306,22 @@ pub(super) async fn methods(State(web): State<Web>) -> Response {
                 id: "messages",
                 label: "Anthropic Messages (/v1/messages)",
             },
+            ApiOption {
+                id: "systemone",
+                label: "System One Decisions (/v1/systemone)",
+            },
+            ApiOption {
+                id: "decisions",
+                label: "OpenAI Decisions (/v1/decisions)",
+            },
+            ApiOption {
+                id: "gemini-decisions",
+                label: "Gemini Decisions (/v1beta/decisions)",
+            },
+            ApiOption {
+                id: "microsoft",
+                label: "Microsoft Foundry Decisions (/v1/systemone)",
+            },
         ],
     })
     .into_response()
@@ -338,7 +354,7 @@ pub(super) async fn create(State(web): State<Web>, Json(body): Json<CreateReques
                 "Enter an http or https URL.",
             );
         }
-        if crate::forward::parse_api(&body.api).is_none() {
+        if !crate::forward::parse_custom_api(&body.api) {
             return field_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "api",
@@ -358,6 +374,17 @@ pub(super) async fn create(State(web): State<Web>, Json(body): Json<CreateReques
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "secret",
                 format!("Paste the {}.", secret_label(kind).to_lowercase()),
+            );
+        }
+        if kind.provider() == Provider::Cloudflare
+            && !value
+                .split_once(':')
+                .is_some_and(|(a, t)| !a.trim().is_empty() && !t.trim().is_empty())
+        {
+            return field_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "secret",
+                "Enter account_id:api_token.",
             );
         }
         ops::account::pasted_secret(kind, value.to_owned(), clock::now())
@@ -784,6 +811,9 @@ fn sign_in_info(kind: Kind) -> (&'static str, Option<&'static str>) {
 }
 
 fn secret_label(kind: Kind) -> &'static str {
+    if kind.provider() == Provider::Cloudflare {
+        return "Account ID and API token";
+    }
     match kind.method() {
         Method::SetupToken => "Token from claude setup-token",
         Method::Token => "Session token",
@@ -793,6 +823,9 @@ fn secret_label(kind: Kind) -> &'static str {
 }
 
 fn secret_hint(kind: Kind) -> &'static str {
+    if kind.provider() == Provider::Cloudflare {
+        return "Paste as account_id:api_token (Workers AI read/run token).";
+    }
     match kind.method() {
         Method::SetupToken => {
             "Run claude setup-token on any machine with Claude Code and paste the output."

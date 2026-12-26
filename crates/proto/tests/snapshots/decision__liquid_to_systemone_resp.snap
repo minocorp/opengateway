@@ -1,0 +1,38 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&liquid_out)
+---
+{
+  "answers": {
+    "department": {
+      "choice": "billing",
+      "confidence": 0.99,
+      "probabilities": {
+        "account": 0.0,
+        "billing": 0.99,
+        "technical": 0.01
+      },
+      "type": "choice"
+    },
+    "is_billing": {
+      "noul": 0.98,
+      "type": "noul"
+    },
+    "urgency": {
+      "confidence": 0.0,
+      "legend": {
+        "0": "Low",
+        "1": "Medium",
+        "2": "High"
+      },
+      "probabilities": {},
+      "score": 1.9,
+      "type": "score"
+    }
+  },
+  "model": "d1-ultra",
+  "usage": {
+    "input_tokens": 80,
+    "output_tokens": 0
+  }
+}

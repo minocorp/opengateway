@@ -10,6 +10,7 @@ use axum::extract::{DefaultBodyLimit, Path as AxumPath, State as AxumState};
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use axum::routing::{get, post};
 use proto::Api;
+use proto::decision::{DecisionApi, detect_decisions_api, peek as peek_decision};
 use proto::error::{ErrorBody, ErrorKind};
 use proto::features::Feature;
 use proto::passthrough::peek;
@@ -20,6 +21,9 @@ use tokio::sync::mpsc;
 use crate::account::{Account, State};
 use crate::catalog::{self, Catalog, view};
 use crate::clock;
+use crate::forward::decision::{
+    DecisionInbound, DecisionTarget, decision_error_response, forward as forward_decision,
+};
 use crate::forward::{
     self, Inbound, Outcome, Target, Trace, X_OPENGATEWAY_ACCOUNT, X_OPENGATEWAY_REASON,
     describe_limit, describe_state, error_response, finish_row,
@@ -28,7 +32,7 @@ use crate::id::{AccountId, KeyId};
 use crate::ops::{self, key};
 use crate::provider::{self, Limit, ProviderError, Usage};
 use crate::rewrite::Rewrites;
-use crate::select::{self, NoCandidate, Query, Reason};
+use crate::select::{self, DecisionNoCandidate, DecisionQuery, NoCandidate, Query, Reason};
 use crate::session::{self, Sessions};
 use crate::store::{self, LogRow, Store};
 
@@ -437,6 +441,9 @@ fn api_routes() -> Router<App> {
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/responses", post(responses))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/systemone", post(decision_systemone))
+        .route("/v1/decisions", post(decision_auto))
+        .route("/v1beta/decisions", post(decision_gemini))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model))
@@ -629,6 +636,30 @@ async fn chat(
     body: Result<Bytes, BytesRejection>,
 ) -> Response<Body> {
     generate(&app, Api::Chat, Api::Chat.path(), &headers, body).await
+}
+
+async fn decision_systemone(
+    AxumState(app): AxumState<App>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response<Body> {
+    decide(&app, Some(DecisionApi::SystemOne), &headers, body).await
+}
+
+async fn decision_auto(
+    AxumState(app): AxumState<App>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response<Body> {
+    decide(&app, None, &headers, body).await
+}
+
+async fn decision_gemini(
+    AxumState(app): AxumState<App>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response<Body> {
+    decide(&app, Some(DecisionApi::Gemini), &headers, body).await
 }
 
 async fn models(AxumState(app): AxumState<App>, headers: HeaderMap) -> Response<Body> {
@@ -928,6 +959,266 @@ async fn generate(
     }
 }
 
+async fn decide(
+    app: &App,
+    fixed_api: Option<DecisionApi>,
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response<Body> {
+    let started = Instant::now();
+    let now = clock::now();
+    let fallback_api = fixed_api.unwrap_or(DecisionApi::OpenAi);
+    let Some((key_id, key_name)) = authenticate(app, headers).await else {
+        return decision_error_response(fallback_api, &unauthorized(), &blank_trace());
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return decision_error_response(
+                fallback_api,
+                &body_rejected(&rejection),
+                &blank_trace(),
+            );
+        }
+    };
+    let api = match fixed_api {
+        Some(api) => api,
+        None => match detect_decisions_api(&body) {
+            Ok(api) => api,
+            Err(error) => {
+                let err = ErrorBody::new(400, ErrorKind::InvalidRequest, error.to_string());
+                return decision_error_response(fallback_api, &err, &blank_trace());
+            }
+        },
+    };
+    let peeked = match peek_decision(api, &body) {
+        Ok(peeked) => peeked,
+        Err(error) => {
+            let err = ErrorBody::new(400, ErrorKind::InvalidRequest, error.to_string());
+            return decision_error_response(api, &err, &blank_trace());
+        }
+    };
+    let session = session_key(headers);
+    let base = LogRow {
+        ts: now,
+        key_id: Some(key_id),
+        key: Some(key_name),
+        session: session.clone(),
+        api: api.as_str().to_owned(),
+        model: peeked.model.clone(),
+        ..LogRow::default()
+    };
+    let spec = select::parse_model(&peeked.model);
+    let model = spec.id;
+    let inbound = DecisionInbound {
+        api,
+        headers,
+        body: &body,
+        peek: &peeked,
+    };
+    let mut skip: Vec<AccountId> = Vec::new();
+    let mut moved_because: Option<String> = None;
+    let mut retried_auth: Vec<AccountId> = Vec::new();
+    loop {
+        let loaded = app
+            .db(|store| Ok((store.accounts()?, store.catalog()?)))
+            .await;
+        let (accounts, catalog) = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => return reject_decision(app, api, &internal(&error), base, started),
+        };
+        let mut failure = None;
+        let choice =
+            app.0
+                .sessions
+                .resolve(session.as_deref(), model, now, DEFAULT_PIN_TTL, |pinned| {
+                    let query = DecisionQuery {
+                        model,
+                        api,
+                        billing: spec.billing,
+                        features: &peeked.features,
+                        pinned,
+                        skip: &skip,
+                        now,
+                    };
+                    match select::select_decision(query, &accounts, &catalog) {
+                        Ok(choice) => Some((choice.account.clone(), choice)),
+                        Err(error) => {
+                            failure = Some(error);
+                            None
+                        }
+                    }
+                });
+        let Some(choice) = choice else {
+            let idle = idle_reason(&accounts, &catalog, model);
+            let err = no_decision_candidate(
+                &peeked.model,
+                failure.as_ref(),
+                moved_because.as_deref().or(idle),
+            );
+            return reject_decision(app, api, &err, base, started);
+        };
+        let Some(account) = accounts.iter().find(|a| a.id == choice.account).cloned() else {
+            return reject_decision(
+                app,
+                api,
+                &internal(&"selected account vanished"),
+                base,
+                started,
+            );
+        };
+        let account = match app.refreshed(account, false).await {
+            Ok(account) => account,
+            Err(RefreshError::Unusable(reason)) => {
+                skip.push(choice.account.clone());
+                moved_because = Some(reason);
+                continue;
+            }
+            Err(RefreshError::Failed(reason)) => {
+                let row = LogRow {
+                    account_id: Some(choice.account.clone()),
+                    ..base
+                };
+                let err = ErrorBody::new(502, ErrorKind::Server, reason);
+                return reject_decision(app, api, &err, row, started);
+            }
+        };
+        let reason = reason_text(&choice.reason, moved_because.as_deref(), &accounts, now);
+        let caps = catalog.get(&account.id, model).cloned().unwrap_or_default();
+        let trace = Trace {
+            row: LogRow {
+                account_id: Some(account.id.clone()),
+                account: Some(account.name.clone()),
+                reason: reason.clone(),
+                ..base.clone()
+            },
+            started,
+            gateway_headers: vec![
+                (X_OPENGATEWAY_ACCOUNT, account.name.clone()),
+                (X_OPENGATEWAY_REASON, reason),
+            ],
+        };
+        let target = DecisionTarget {
+            account: &account,
+            caps: &caps,
+            model,
+        };
+        match forward_decision(app, &inbound, &target, trace).await {
+            Outcome::Done(response) => return response,
+            Outcome::Unauthorized if !retried_auth.contains(&account.id) => {
+                retried_auth.push(account.id.clone());
+                match app.refreshed(account.clone(), true).await {
+                    Ok(_) => {}
+                    Err(RefreshError::Unusable(reason)) => {
+                        skip.push(account.id.clone());
+                        moved_because = Some(reason);
+                    }
+                    Err(RefreshError::Failed(reason)) => {
+                        let row = LogRow {
+                            account_id: Some(account.id.clone()),
+                            account: Some(account.name.clone()),
+                            ..base
+                        };
+                        let err = ErrorBody::new(502, ErrorKind::Server, reason);
+                        return reject_decision(app, api, &err, row, started);
+                    }
+                }
+            }
+            Outcome::Unauthorized => {
+                skip.push(account.id.clone());
+                moved_because = Some(format!("{} unauthorized after refresh", account.name));
+            }
+            Outcome::Limited(limit) => {
+                let because = describe_limit(&account.name, &limit);
+                app.record_limit_now(&account.id, &limit, Some(because.clone()))
+                    .await;
+                if account.kind.quota_source().can_query() {
+                    app.schedule_quota_refresh(&account.id, true);
+                }
+                app.log(finish_row(
+                    LogRow {
+                        account_id: Some(account.id.clone()),
+                        account: Some(account.name.clone()),
+                        reason: "limit".to_owned(),
+                        status: 429,
+                        error: Some(because.clone()),
+                        ..base.clone()
+                    },
+                    started,
+                ));
+                skip.push(account.id.clone());
+                moved_because = Some(because);
+            }
+        }
+    }
+}
+
+fn no_decision_candidate(
+    model: &str,
+    failure: Option<&DecisionNoCandidate>,
+    because: Option<&str>,
+) -> ErrorBody {
+    match failure {
+        Some(DecisionNoCandidate::Limited { reset_at }) => {
+            let reset_at = *reset_at;
+            let message = match reset_at {
+                Some(reset_at) => format!(
+                    "all accounts for {model} are limited, resets {}",
+                    clock::format_utc(reset_at)
+                ),
+                None => format!("all accounts for {model} are limited"),
+            };
+            ErrorBody {
+                resets_at: reset_at.and_then(|at| u64::try_from(at).ok()),
+                ..ErrorBody::new(429, ErrorKind::UsageLimit, message)
+            }
+        }
+        Some(DecisionNoCandidate::Unavailable) => ErrorBody::new(
+            503,
+            ErrorKind::Server,
+            format!(
+                "no usable account for {model}: {}",
+                because.unwrap_or("every account serving it is inactive")
+            ),
+        ),
+        Some(DecisionNoCandidate::Unsupported(rejection)) => {
+            ErrorBody::new(400, ErrorKind::InvalidRequest, rejection.to_string())
+        }
+        Some(DecisionNoCandidate::UnknownModel) | None => ErrorBody::new(
+            404,
+            ErrorKind::NotFound,
+            format!("decision model not found: {model}"),
+        ),
+    }
+}
+
+fn reject_decision(
+    app: &App,
+    api: DecisionApi,
+    body: &ErrorBody,
+    base: LogRow,
+    started: Instant,
+) -> Response<Body> {
+    let reason = if body.status == 400 {
+        "capability"
+    } else {
+        "rejected"
+    };
+    let trace = Trace {
+        row: LogRow {
+            reason: reason.to_owned(),
+            status: body.status,
+            error: Some(body.message.clone()),
+            ..base
+        },
+        started,
+        gateway_headers: Vec::new(),
+    };
+    let response = decision_error_response(api, body, &trace);
+    app.log(finish_row(trace.row, trace.started));
+    response
+}
+
 fn reason_text(reason: &Reason, because: Option<&str>, accounts: &[Account], now: i64) -> String {
     match reason {
         Reason::Reused => "reused".to_owned(),
@@ -1065,6 +1356,11 @@ async fn authenticate(app: &App, headers: &HeaderMap) -> Option<(KeyId, String)>
         .or_else(|| {
             headers
                 .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+        })
+        .or_else(|| {
+            headers
+                .get("x-goog-api-key")
                 .and_then(|value| value.to_str().ok())
         })?;
     let hash = key::hash(presented.trim());
@@ -1427,6 +1723,196 @@ mod tests {
         let usage = loaded.usage.unwrap();
         assert_eq!(usage.windows.len(), 2);
         assert_eq!(store.usage_history(0).unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn decision_passthrough_and_cross_protocol_translation_work_end_to_end() {
+        use axum::body::to_bytes;
+        use http::Request;
+
+        let dir = temp_home("decision-e2e");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let reply_body = r#"{"model":"laya","answers":{"is_billing":{"type":"noul","noul":0.97},"department":{"type":"choice","choice":"billing","confidence":0.98,"probabilities":{"billing":0.98,"other":0.02}}},"usage":{"input_tokens":141,"output_tokens":0}}"#;
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply_body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(reply_body.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+            seen
+        });
+
+        let account = test_account(
+            "mlx-laya",
+            Kind::new(Provider::Custom, Method::Custom).unwrap(),
+            Secret::Custom {
+                url: base_url,
+                api: "systemone".to_owned(),
+                key: None,
+            },
+            1,
+        );
+        let (app, mut writes) = test_app(&dir, std::slice::from_ref(&account));
+        {
+            let db = crate::home::database(&dir).unwrap();
+            let mut store = Store::open(&db).unwrap();
+            let caps = Capabilities {
+                decision: Some(catalog::DecisionCapabilities::default()),
+                ..Capabilities::default()
+            };
+            store
+                .replace_catalog(&account.id, &[("laya".to_owned(), caps)], 1)
+                .unwrap();
+        }
+        let router = api_routes().with_state(app);
+
+        let sys_body = r#"{"model":"laya","state":"double charged","questions":{"is_billing":{"type":"noul","instructions":"billing?"},"department":{"type":"choice","instructions":"team?","criteria":{"billing":"pay","other":"misc"}}}}"#;
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("authorization", format!("Bearer {TEST_KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(sys_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-opengateway-account"], "mlx-laya");
+        assert!(resp.headers().get("x-opengateway-note").is_none());
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(bytes.as_ref(), reply_body.as_bytes());
+
+        let openai_body = r#"{"model":"laya","input":"double charged","questions":[{"type":"predicate","name":"is_billing","instructions":"billing?"},{"type":"choice","name":"department","instructions":"team?","choices":[{"value":"billing","description":"pay"},{"value":"other","description":"misc"}]}]}"#;
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/decisions")
+                    .header("authorization", format!("Bearer {TEST_KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(openai_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let note = resp.headers()["x-opengateway-note"].to_str().unwrap();
+        assert!(note.contains("decision_translated"), "{note}");
+        assert!(note.contains("confidence_derived"), "{note}");
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["object"], "decision.completion");
+        assert_eq!(json["answers"][0]["name"], "is_billing");
+        assert_eq!(json["answers"][0]["probability"], 0.97);
+        assert_eq!(json["answers"][1]["choice"], "billing");
+
+        let gemini_body = r#"{"model":"laya","input":"double charged","questions":{"is_billing":{"type":"noul","instructions":"billing?"},"department":{"type":"choice","instructions":"team?","criteria":{"billing":"pay","other":"misc"}}}}"#;
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1beta/decisions")
+                    .header("x-goog-api-key", TEST_KEY)
+                    .header("content-type", "application/json")
+                    .body(Body::from(gemini_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["answers"]["is_billing"]["noul"], 0.97);
+        assert_eq!(json["answers"]["is_billing"]["confidence"], 0.97);
+        assert_eq!(json["usage"]["total_input_tokens"], 141);
+
+        let chat_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {TEST_KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"laya","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), StatusCode::NOT_FOUND);
+
+        let anthropic_models = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("x-api-key", TEST_KEY)
+                    .header("anthropic-version", "2023-06-01")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = to_bytes(anthropic_models.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"].as_array().unwrap().len(), 0);
+
+        let openai_models = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("authorization", format!("Bearer {TEST_KEY}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = to_bytes(openai_models.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"][0]["id"], "laya");
+        assert_eq!(json["data"][0]["kind"], "decision");
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("POST /v1/systemone "));
+        assert!(seen[1].starts_with("POST /v1/systemone "));
+        assert!(seen[2].starts_with("POST /v1/systemone "));
+
+        let mut logged_apis = Vec::new();
+        while let Ok(write) = writes.try_recv() {
+            if let Write::Log(row) = write {
+                logged_apis.push((row.api, row.input, row.output));
+            }
+        }
+        assert!(logged_apis.contains(&("systemone".to_owned(), Some(141), Some(0))));
+        assert!(logged_apis.contains(&("decisions".to_owned(), Some(141), Some(0))));
+        assert!(logged_apis.contains(&("gemini_decisions".to_owned(), Some(141), Some(0))));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

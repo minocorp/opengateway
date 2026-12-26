@@ -6,7 +6,8 @@ use crate::catalog::{Catalog, Overrides, view};
 use crate::clock;
 use crate::id::AccountId;
 use crate::provider::{Balance, list_models, query_balance, query_usage};
-use crate::select::{self, Choice, NoCandidate, Query};
+use crate::select::{self, Choice, DecisionNoCandidate, DecisionQuery, NoCandidate, Query};
+use proto::decision::{DecisionApi, DecisionFeatures};
 use proto::features::{Feature, Features};
 
 #[derive(Debug)]
@@ -125,8 +126,32 @@ pub(crate) fn next_in(
     model: &str,
     now: i64,
 ) -> Result<Choice, NoCandidate> {
-    let mut features = Features::default();
     let spec = select::parse_model(model);
+    let is_decision = accounts.iter().any(|account| {
+        catalog
+            .get(&account.id, spec.id)
+            .is_some_and(crate::catalog::Capabilities::is_decision)
+    });
+    if is_decision {
+        let features = DecisionFeatures::default();
+        let query = DecisionQuery {
+            model: spec.id,
+            api: DecisionApi::SystemOne,
+            billing: spec.billing,
+            features: &features,
+            pinned: None,
+            skip: &[],
+            now,
+        };
+        return select::select_decision(query, accounts, catalog).map_err(|err| match err {
+            DecisionNoCandidate::Limited { reset_at } => NoCandidate::Limited { reset_at },
+            DecisionNoCandidate::Unavailable => NoCandidate::Unavailable,
+            DecisionNoCandidate::UnknownModel | DecisionNoCandidate::Unsupported(_) => {
+                NoCandidate::UnknownModel
+            }
+        });
+    }
+    let mut features = Features::default();
     if let Some(effort) = spec.effort {
         features.insert(Feature::Effort(effort));
     }

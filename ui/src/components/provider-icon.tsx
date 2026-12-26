@@ -1,4 +1,4 @@
-import { ServerIcon } from "lucide-react";
+import { GitBranchIcon, ServerIcon } from "lucide-react";
 
 import type { ProviderId } from "@/api/types";
 import { cn } from "@/lib/utils";
@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 type Mark = { viewBox: string; d: string };
 
 // Marks from https://github.com/lobehub/lobe-icons (MIT), checked against each vendor's favicon; Devin's is https://devin.ai/favicon.svg.
-const MARKS: Record<Exclude<ProviderId, "custom">, Mark> = {
+const MARKS: Partial<Record<Exclude<ProviderId, "custom">, Mark>> = {
   anthropic: {
     viewBox: "0 0 24 24",
     d: "M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z",
@@ -84,7 +84,7 @@ const MARKS: Record<Exclude<ProviderId, "custom">, Mark> = {
 export function ProviderIcon({ provider, className }: { provider: ProviderId; className?: string }) {
   if (provider === "custom") return <ServerIcon aria-hidden className={cn("size-4 shrink-0", className)} />;
   const mark: Mark | undefined = MARKS[provider];
-  if (!mark) return null;
+  if (!mark) return <GitBranchIcon aria-hidden className={cn("size-4 shrink-0", className)} />;
   return (
     <svg aria-hidden viewBox={mark.viewBox} fill="currentColor" fillRule="evenodd" className={cn("size-4 shrink-0", className)}>
       <path d={mark.d} />

@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crate::account::{Account, State};
 use crate::provider::{Billing, Kind, Method, Provider, Scope, Usage, Window};
 
-pub(crate) const PROVIDERS: [Provider; 19] = [
+pub(crate) const PROVIDERS: [Provider; 23] = [
     Provider::Anthropic,
     Provider::OpenAi,
     Provider::Copilot,
@@ -22,6 +22,10 @@ pub(crate) const PROVIDERS: [Provider; 19] = [
     Provider::Cerebras,
     Provider::Fireworks,
     Provider::Together,
+    Provider::Typesafe,
+    Provider::Cloudflare,
+    Provider::Liquid,
+    Provider::Perplexity,
     Provider::Custom,
 ];
 
@@ -45,6 +49,10 @@ pub(crate) fn provider_title(provider: Provider) -> &'static str {
         Provider::Cerebras => "Cerebras",
         Provider::Fireworks => "Fireworks",
         Provider::Together => "Together",
+        Provider::Typesafe => "TypeSafe",
+        Provider::Cloudflare => "Cloudflare Workers AI",
+        Provider::Liquid => "Liquid AI",
+        Provider::Perplexity => "Perplexity",
         Provider::Custom => "Custom",
     }
 }
@@ -83,7 +91,11 @@ pub(crate) fn kind_label(kind: Kind) -> &'static str {
             | Provider::Groq
             | Provider::Cerebras
             | Provider::Fireworks
-            | Provider::Together,
+            | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity,
             Method::Oauth
             | Method::SetupToken
             | Method::Token
@@ -225,7 +237,11 @@ pub(crate) fn method_text(provider: Provider, method: Method) -> (&'static str, 
             | Provider::Groq
             | Provider::Cerebras
             | Provider::Fireworks
-            | Provider::Together,
+            | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity,
             Method::Oauth
             | Method::SetupToken
             | Method::Token

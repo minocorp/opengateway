@@ -174,6 +174,10 @@ pub(crate) async fn start_login(
             | Provider::Cerebras
             | Provider::Fireworks
             | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity
             | Provider::Custom,
             Method::Oauth
             | Method::SetupToken

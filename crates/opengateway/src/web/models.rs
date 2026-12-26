@@ -35,6 +35,7 @@ struct ModelRow {
     efforts: Vec<String>,
     image: bool,
     fast: bool,
+    decision: bool,
     requests_7d: i64,
     accounts: Vec<ModelAccount>,
 }
@@ -98,6 +99,7 @@ pub(super) async fn list(
                     }
                 }
             }
+            let decision = view.is_decision();
             ModelRow {
                 providers,
                 next_auto: view::route(
@@ -117,6 +119,7 @@ pub(super) async fn list(
                 efforts: view.efforts.unwrap_or_default(),
                 image: view.image,
                 fast: view.fast,
+                decision,
                 requests_7d: used.get(&view.id).copied().unwrap_or_default(),
                 accounts: view
                     .account_ids

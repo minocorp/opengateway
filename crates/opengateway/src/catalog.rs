@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use proto::Note;
 use proto::adapt::nearest_effort;
+use proto::decision::adapt::TargetProfile;
+use proto::decision::{DecisionDialect, DecisionFeature, DecisionFeatures, DecisionRejection};
 use proto::features::{Feature, Features, ThinkingKind};
 use proto::ir::Effort;
 use proto::reject::Rejection;
@@ -246,6 +248,22 @@ fn resolve_variant<'a>(
     Err(Feature::Fast)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DecisionCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_questions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) question_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) json_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) web_grounding: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Capabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +290,8 @@ pub(crate) struct Capabilities {
     pub(crate) instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Route::is_canonical")]
     pub(crate) route: Route,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) decision: Option<DecisionCapabilities>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +302,87 @@ pub(crate) enum Support {
 }
 
 impl Capabilities {
+    pub(crate) fn is_decision(&self) -> bool {
+        self.decision.is_some()
+    }
+
+    pub(crate) fn decision_profile(&self, dialect: DecisionDialect) -> TargetProfile {
+        let mut profile = TargetProfile::for_dialect(dialect);
+        if self.image.is_some() {
+            profile.image = self.image;
+        }
+        if self.document.is_some() {
+            profile.document = self.document;
+        }
+        if let Some(dec) = &self.decision {
+            if dec.max_questions.is_some() {
+                profile.max_questions = dec.max_questions;
+            }
+            if !dec.question_types.is_empty() {
+                profile.question_types = Some(dec.question_types.clone());
+            }
+            if dec.audio.is_some() {
+                profile.audio = dec.audio;
+            }
+            if dec.video.is_some() {
+                profile.video = dec.video;
+            }
+            if dec.json_state.is_some() {
+                profile.json_state = dec.json_state;
+            }
+            if dec.web_grounding.is_some() {
+                profile.web_grounding = dec.web_grounding;
+            }
+        }
+        profile
+    }
+
+    pub(crate) fn unsupported_decision_hard(
+        &self,
+        features: &DecisionFeatures,
+        dialect: DecisionDialect,
+    ) -> Option<DecisionRejection> {
+        let profile = self.decision_profile(dialect);
+        if let Some(limit) = profile.max_questions
+            && features.question_count > limit
+        {
+            return Some(DecisionRejection::TooManyQuestions {
+                requested: features.question_count,
+                limit,
+            });
+        }
+        for feature in features.iter() {
+            if feature.is_adaptable() {
+                continue;
+            }
+            let unsupported = match feature {
+                DecisionFeature::ImageInput => profile.image == Some(false),
+                DecisionFeature::AudioInput => profile.audio == Some(false),
+                DecisionFeature::VideoInput => profile.video == Some(false),
+                DecisionFeature::DocumentInput => profile.document == Some(false),
+                DecisionFeature::WebGrounding => profile.web_grounding == Some(false),
+                DecisionFeature::Locate => profile
+                    .question_types
+                    .as_ref()
+                    .is_some_and(|list| !list.iter().any(|k| k == "locate")),
+                DecisionFeature::Box => profile
+                    .question_types
+                    .as_ref()
+                    .is_some_and(|list| !list.iter().any(|k| k == "box")),
+                DecisionFeature::Extract => profile.question_types.as_ref().is_some_and(|list| {
+                    !list
+                        .iter()
+                        .any(|k| k == "extract" || k.starts_with("extract_"))
+                }),
+                DecisionFeature::JsonState | DecisionFeature::ReferenceDate => false,
+            };
+            if unsupported {
+                return Some(DecisionRejection::UnsupportedFeature(feature.as_str()));
+            }
+        }
+        None
+    }
+
     pub(crate) fn unsupported_feature(&self, features: &Features) -> Option<Feature> {
         if self.route.is_variants() {
             let mut effort = None;

@@ -26,7 +26,12 @@ function routeOf(row: ModelRow, route: Route): RouteInfo {
 }
 
 function capabilities(row: ModelRow): string[] {
-  return [row.image ? "Image" : null, row.efforts.length ? "Effort" : null, row.fast ? "Fast" : null].filter((value): value is string => value !== null);
+  return [
+    row.decision ? "Decision" : null,
+    row.image ? "Image" : null,
+    row.efforts.length ? "Effort" : null,
+    row.fast ? "Fast" : null,
+  ].filter((value): value is string => value !== null);
 }
 
 function NextAccount({ route }: { route: RouteInfo }) {

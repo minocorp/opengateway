@@ -1,0 +1,30 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&openai_blocked)
+---
+{
+  "answers": [
+    {
+      "name": "department",
+      "refusal": "blocked by policy",
+      "type": "refusal"
+    },
+    {
+      "name": "is_billing",
+      "refusal": "blocked by policy",
+      "type": "refusal"
+    },
+    {
+      "name": "urgency",
+      "refusal": "blocked by policy",
+      "type": "refusal"
+    }
+  ],
+  "model": "jev-latest",
+  "object": "decision.completion",
+  "usage": {
+    "completion_tokens": 0,
+    "prompt_tokens": 20,
+    "total_tokens": 20
+  }
+}

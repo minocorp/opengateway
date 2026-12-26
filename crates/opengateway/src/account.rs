@@ -67,6 +67,10 @@ pub(crate) enum Secret {
         expires_at: i64,
         api_url: Option<String>,
     },
+    Cloudflare {
+        account_id: String,
+        token: String,
+    },
     Custom {
         url: String,
         api: String,
@@ -82,6 +86,7 @@ impl fmt::Debug for Secret {
             Self::Key { .. } => "Secret::Key(..)",
             Self::Devin { .. } => "Secret::Devin(..)",
             Self::Copilot { .. } => "Secret::Copilot(..)",
+            Self::Cloudflare { .. } => "Secret::Cloudflare(..)",
             Self::Custom { .. } => "Secret::Custom(..)",
         })
     }
@@ -91,7 +96,9 @@ impl Secret {
     pub(crate) fn bearer(&self) -> &str {
         match self {
             Self::Oauth { access, .. } => access,
-            Self::Token { token, .. } | Self::Copilot { token, .. } => token,
+            Self::Token { token, .. }
+            | Self::Copilot { token, .. }
+            | Self::Cloudflare { token, .. } => token,
             Self::Key { key } => key,
             Self::Devin { api_key, .. } => api_key,
             Self::Custom { key, .. } => key.as_deref().unwrap_or_default(),
@@ -101,6 +108,7 @@ impl Secret {
     pub(crate) fn account_id(&self) -> Option<&str> {
         match self {
             Self::Oauth { account_id, .. } => account_id.as_deref(),
+            Self::Cloudflare { account_id, .. } => Some(account_id.as_str()),
             Self::Token { .. }
             | Self::Key { .. }
             | Self::Devin { .. }
@@ -115,7 +123,7 @@ impl Secret {
             | Self::Devin { expires_at, .. }
             | Self::Copilot { expires_at, .. } => Some(*expires_at),
             Self::Token { expires_at, .. } => *expires_at,
-            Self::Key { .. } | Self::Custom { .. } => None,
+            Self::Key { .. } | Self::Cloudflare { .. } | Self::Custom { .. } => None,
         }
     }
 }

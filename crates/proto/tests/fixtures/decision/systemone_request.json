@@ -1,0 +1,28 @@
+{
+  "model": "jev-latest",
+  "state": "I was charged twice for my subscription this month and need a refund urgently.",
+  "questions": {
+    "is_billing": {
+      "type": "noul",
+      "instructions": "Is this message about billing or a refund?",
+      "criteria": {
+        "true": "Mentions charges, invoices, or refunds",
+        "false": "Unrelated to billing"
+      }
+    },
+    "department": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+        "billing": "Payments and refunds",
+        "technical": "Bugs and outages",
+        "account": "Login and settings"
+      }
+    },
+    "urgency": {
+      "type": "score",
+      "instructions": "Rate the urgency.",
+      "criteria": ["Low", "Medium", "High"]
+    }
+  }
+}

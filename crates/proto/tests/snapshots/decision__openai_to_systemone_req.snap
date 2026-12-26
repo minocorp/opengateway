@@ -1,0 +1,31 @@
+---
+source: crates/proto/tests/decision.rs
+expression: json
+---
+{
+  "model": "gpt-6-luna",
+  "questions": {
+    "is_damaged": {
+      "instructions": "Did the item arrive damaged?",
+      "type": "noul"
+    },
+    "queue": {
+      "criteria": {
+        "billing": "Charges and invoices",
+        "returns": "Damaged items and exchanges"
+      },
+      "instructions": "Which team handles this?",
+      "type": "choice"
+    },
+    "severity": {
+      "criteria": [
+        "Low: Minor issue",
+        "Medium: Moderate issue",
+        "High: Severe issue"
+      ],
+      "instructions": "Rate severity.",
+      "type": "score"
+    }
+  },
+  "state": "The blue mug arrived cracked on Wednesday."
+}

@@ -20,6 +20,10 @@ export type ProviderId =
   | "cerebras"
   | "fireworks"
   | "together"
+  | "typesafe"
+  | "cloudflare"
+  | "liquid"
+  | "perplexity"
   | "custom";
 
 export interface AuthStatus {
@@ -326,6 +330,7 @@ export interface ModelRow {
   efforts: string[];
   image: boolean;
   fast: boolean;
+  decision: boolean;
   requests_7d: number;
   accounts: { id: string; name: string; tone: Tone }[];
 }

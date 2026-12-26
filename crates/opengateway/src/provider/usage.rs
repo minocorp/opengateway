@@ -48,6 +48,10 @@ pub(crate) fn usage_from_headers(kind: Kind, headers: &HeaderMap) -> Option<Usag
             | Provider::Cerebras
             | Provider::Fireworks
             | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity
             | Provider::Custom,
             _,
         ) => Vec::new(),

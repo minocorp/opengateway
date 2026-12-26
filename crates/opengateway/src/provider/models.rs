@@ -4,12 +4,14 @@ use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue, USER_AGENT};
 use serde::Deserialize;
 
+use proto::decision::DecisionDialect;
+
 use super::copilot;
 use super::devin;
 use super::oauth;
 use super::{Method, OPENGATEWAY_USER_AGENT, Provider, ProviderError};
 use crate::account::{Account, Secret};
-use crate::catalog::Capabilities;
+use crate::catalog::{Capabilities, DecisionCapabilities};
 
 const CODEX_CLIENT_VERSION: &str = "0.162.1";
 const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
@@ -26,13 +28,16 @@ pub(crate) async fn list_models(
     account: &Account,
 ) -> Result<Models, ProviderError> {
     let kind = account.kind;
+    if kind.provider() == Provider::Perplexity {
+        return Ok(perplexity_decision_models());
+    }
     let Some(path) = kind.models_path() else {
         return Ok(Vec::new());
     };
     let base = base_url(account)?;
     let headers = request_headers(account);
     match (kind.provider(), kind.method()) {
-        (Provider::Zai, _) => Ok(Vec::new()),
+        (Provider::Zai | Provider::Perplexity, _) => Ok(Vec::new()),
         (Provider::Devin, _) => {
             let Secret::Devin {
                 api_key, user_jwt, ..
@@ -48,6 +53,10 @@ pub(crate) async fn list_models(
         (Provider::Anthropic, _) => fetch_anthropic(http, &base, path, headers).await,
         (Provider::OpenAi, Method::Codex) => fetch_codex(http, &base, headers).await,
         (Provider::OpenAi, Method::Siwc) => fetch_siwc(http, &base, path, headers).await,
+        (Provider::OpenAi, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_openai_key(&text)
+        }
         (Provider::Copilot, _) => {
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
             copilot::parse_models(&text)
@@ -84,15 +93,41 @@ pub(crate) async fn list_models(
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
             parse_together(&text)
         }
+        (Provider::Typesafe, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_decision_list(&text, DecisionDialect::SystemOne)
+        }
+        (Provider::Liquid, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            parse_decision_list(&text, DecisionDialect::Liquid)
+        }
+        (Provider::Cloudflare, _) => {
+            let Some(account_id) = account.secret.account_id() else {
+                return Err(ProviderError::Invalid(
+                    "cloudflare account has no account_id".to_owned(),
+                ));
+            };
+            let url =
+                format!("{base}/client/v4/accounts/{account_id}/ai/models/search?per_page=100");
+            let text = oauth::get_text(http, &url, headers).await?;
+            parse_cloudflare(&text)
+        }
+        (Provider::Custom, _) => {
+            let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
+            if let Secret::Custom { api, .. } = &account.secret
+                && let Some(dialect) = DecisionDialect::parse_custom(api)
+            {
+                return parse_decision_list(&text, dialect);
+            }
+            parse_ids(&text)
+        }
         (
-            Provider::OpenAi
-            | Provider::Moonshot
+            Provider::Moonshot
             | Provider::Minimax
             | Provider::Alibaba
             | Provider::Deepseek
             | Provider::Xai
-            | Provider::Cerebras
-            | Provider::Custom,
+            | Provider::Cerebras,
             _,
         ) => {
             let text = oauth::get_text(http, &format!("{base}{path}"), headers).await?;
@@ -125,7 +160,11 @@ fn base_url(account: &Account) -> Result<String, ProviderError> {
             | Provider::Groq
             | Provider::Cerebras
             | Provider::Fireworks
-            | Provider::Together,
+            | Provider::Together
+            | Provider::Typesafe
+            | Provider::Cloudflare
+            | Provider::Liquid
+            | Provider::Perplexity,
             _,
         ) => Ok(account.kind.base_url().to_owned()),
     }
@@ -163,6 +202,10 @@ fn request_headers(account: &Account) -> HeaderMap {
         | Provider::Cerebras
         | Provider::Fireworks
         | Provider::Together
+        | Provider::Typesafe
+        | Provider::Cloudflare
+        | Provider::Liquid
+        | Provider::Perplexity
         | Provider::Custom => {}
     }
     headers
@@ -477,6 +520,223 @@ fn parse_ids(body: &str) -> Result<Models, ProviderError> {
         .collect())
 }
 
+fn parse_openai_key(body: &str) -> Result<Models, ProviderError> {
+    let list: IdList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .map(|entry| {
+            let caps = if is_openai_decision_model(&entry.id) {
+                decision_capabilities_for(DecisionDialect::OpenAi)
+            } else {
+                Capabilities::default()
+            };
+            (entry.id, caps)
+        })
+        .collect())
+}
+
+fn is_openai_decision_model(id: &str) -> bool {
+    id.starts_with("gpt-6-luna") || id.contains("decision")
+}
+
+// TypeSafe GET /v1/models returns `{"models": [{"name": ...}]}` while OpenAI-compatible and
+// mlx-decision servers include `{"data": [{"id": ...}]}` (or both).
+#[derive(Deserialize)]
+struct DecisionModelList {
+    #[serde(default)]
+    data: Vec<DecisionIdEntry>,
+    #[serde(default)]
+    models: Vec<DecisionNameEntry>,
+}
+
+#[derive(Deserialize)]
+struct DecisionIdEntry {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct DecisionNameEntry {
+    name: String,
+}
+
+fn parse_decision_list(body: &str, dialect: DecisionDialect) -> Result<Models, ProviderError> {
+    let list: DecisionModelList = serde_json::from_str(body)?;
+    let mut ids: Vec<String> = Vec::new();
+    for entry in list.models {
+        if !ids.contains(&entry.name) {
+            ids.push(entry.name);
+        }
+    }
+    for entry in list.data {
+        if !ids.contains(&entry.id) {
+            ids.push(entry.id);
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| (id, decision_capabilities_for(dialect)))
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct CloudflareModelList {
+    #[serde(default)]
+    result: Vec<CloudflareModel>,
+}
+
+#[derive(Deserialize)]
+struct CloudflareModel {
+    name: String,
+}
+
+fn parse_cloudflare(body: &str) -> Result<Models, ProviderError> {
+    let list: CloudflareModelList = serde_json::from_str(body)?;
+    Ok(list
+        .result
+        .into_iter()
+        .filter(|m| m.name.contains("clef"))
+        .map(|m| {
+            (
+                m.name,
+                decision_capabilities_for(DecisionDialect::Cloudflare),
+            )
+        })
+        .collect())
+}
+
+// Perplexity Decisions API documents these models without a public model listing endpoint.
+// https://docs.perplexity.ai
+fn perplexity_decision_models() -> Models {
+    [
+        "pplx-decider-latest",
+        "pplx-decider-v1.3",
+        "pplx-decider-flash-latest",
+        "pplx-decider-flash-v1.3",
+    ]
+    .into_iter()
+    .map(|id| {
+        (
+            id.to_owned(),
+            decision_capabilities_for(DecisionDialect::Perplexity),
+        )
+    })
+    .collect()
+}
+
+fn decision_capabilities_for(dialect: DecisionDialect) -> Capabilities {
+    match dialect {
+        DecisionDialect::Gemini => Capabilities {
+            context: Some(262_144),
+            max_output: Some(0),
+            image: Some(true),
+            document: Some(true),
+            decision: Some(DecisionCapabilities {
+                max_questions: Some(1000),
+                question_types: vec!["noul".to_owned(), "choice".to_owned(), "score".to_owned()],
+                audio: Some(true),
+                video: Some(true),
+                json_state: Some(false),
+                web_grounding: Some(false),
+            }),
+            ..Capabilities::default()
+        },
+        DecisionDialect::OpenAi => Capabilities {
+            max_output: Some(0),
+            image: Some(true),
+            decision: Some(DecisionCapabilities {
+                max_questions: Some(400),
+                question_types: vec!["noul".to_owned(), "choice".to_owned(), "score".to_owned()],
+                audio: Some(false),
+                video: Some(false),
+                json_state: Some(true),
+                web_grounding: Some(false),
+            }),
+            ..Capabilities::default()
+        },
+        DecisionDialect::Cloudflare => Capabilities {
+            max_output: Some(0),
+            image: Some(true),
+            decision: Some(DecisionCapabilities {
+                max_questions: Some(64),
+                question_types: vec!["noul".to_owned(), "choice".to_owned(), "score".to_owned()],
+                audio: Some(false),
+                video: Some(false),
+                json_state: Some(true),
+                web_grounding: Some(false),
+            }),
+            ..Capabilities::default()
+        },
+        DecisionDialect::Perplexity => Capabilities {
+            max_output: Some(0),
+            image: Some(true),
+            decision: Some(DecisionCapabilities {
+                max_questions: Some(128),
+                question_types: vec![
+                    "noul".to_owned(),
+                    "choice".to_owned(),
+                    "score".to_owned(),
+                    "locate".to_owned(),
+                ],
+                audio: Some(false),
+                video: Some(false),
+                json_state: Some(true),
+                web_grounding: Some(true),
+            }),
+            ..Capabilities::default()
+        },
+        DecisionDialect::SystemOne => Capabilities {
+            image: Some(true),
+            decision: Some(DecisionCapabilities {
+                max_questions: None,
+                question_types: vec![
+                    "noul".to_owned(),
+                    "choice".to_owned(),
+                    "score".to_owned(),
+                    "box".to_owned(),
+                ],
+                audio: Some(false),
+                video: Some(false),
+                json_state: Some(true),
+                web_grounding: Some(false),
+            }),
+            ..Capabilities::default()
+        },
+        DecisionDialect::Liquid | DecisionDialect::Microsoft => Capabilities {
+            max_output: Some(0),
+            image: Some(true),
+            decision: Some(DecisionCapabilities {
+                max_questions: None,
+                question_types: vec!["noul".to_owned(), "choice".to_owned(), "score".to_owned()],
+                audio: Some(false),
+                video: Some(false),
+                json_state: Some(true),
+                web_grounding: Some(false),
+            }),
+            ..Capabilities::default()
+        },
+        DecisionDialect::OpenRouter => Capabilities {
+            max_output: Some(0),
+            decision: Some(DecisionCapabilities::default()),
+            ..Capabilities::default()
+        },
+    }
+}
+
+fn is_openrouter_decision_model(id: &str, params: Option<&[String]>) -> bool {
+    if params.is_some_and(|list| list.iter().any(|p| p == "questions")) {
+        return true;
+    }
+    let lower = id.to_ascii_lowercase();
+    lower.contains("decision")
+        || lower.contains("decider")
+        || lower.starts_with("typesafe/jev")
+        || lower.contains("/clef")
+        || lower.contains("/laya")
+        || lower.contains("mammoth-1")
+        || lower.contains("elephant-1")
+}
+
 #[derive(Deserialize)]
 struct MoonshotList {
     data: Vec<MoonshotModel>,
@@ -626,6 +886,8 @@ fn parse_openrouter(body: &str) -> Result<Models, ProviderError> {
             let input = model
                 .architecture
                 .and_then(|architecture| architecture.input_modalities);
+            let is_decision =
+                is_openrouter_decision_model(&model.id, model.supported_parameters.as_deref());
             let capabilities = Capabilities {
                 context: model.context_length,
                 max_output: model.top_provider.and_then(|top| top.max_completion_tokens),
@@ -640,6 +902,7 @@ fn parse_openrouter(body: &str) -> Result<Models, ProviderError> {
                 structured_output: model
                     .supported_parameters
                     .map(|params| params.iter().any(|param| param == "structured_outputs")),
+                decision: is_decision.then(DecisionCapabilities::default),
                 ..Capabilities::default()
             };
             (model.id, capabilities)
@@ -660,7 +923,12 @@ fn parse_google(body: &str) -> Result<Models, ProviderError> {
                 .strip_prefix("models/")
                 .unwrap_or(&entry.id)
                 .to_owned();
-            (id, Capabilities::default())
+            let caps = if id.starts_with("gemini-decision") {
+                decision_capabilities_for(DecisionDialect::Gemini)
+            } else {
+                Capabilities::default()
+            };
+            (id, caps)
         })
         .collect())
 }
@@ -766,9 +1034,13 @@ fn parse_fireworks(body: &str) -> Result<Models, ProviderError> {
         .data
         .into_iter()
         .map(|model| {
+            let is_decision = model.id == "accounts/fireworks/models/rune"
+                || model.id.ends_with("/rune")
+                || model.id.contains("decision");
             let capabilities = Capabilities {
                 context: model.context_length,
                 image: model.supports_image_input,
+                decision: is_decision.then(DecisionCapabilities::default),
                 ..Capabilities::default()
             };
             (model.id, capabilities)

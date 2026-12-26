@@ -1,0 +1,30 @@
+{
+  "model": "gpt-6-luna",
+  "input": "The blue mug arrived cracked on Wednesday.",
+  "questions": [
+    {
+      "type": "predicate",
+      "name": "is_damaged",
+      "instructions": "Did the item arrive damaged?"
+    },
+    {
+      "type": "choice",
+      "name": "queue",
+      "instructions": "Which team handles this?",
+      "choices": [
+        { "value": "returns", "description": "Damaged items and exchanges" },
+        { "value": "billing", "description": "Charges and invoices" }
+      ]
+    },
+    {
+      "type": "score",
+      "name": "severity",
+      "instructions": "Rate severity.",
+      "levels": [
+        { "label": "Low", "description": "Minor issue" },
+        { "label": "Medium", "description": "Moderate issue" },
+        { "label": "High", "description": "Severe issue" }
+      ]
+    }
+  ]
+}

@@ -9,7 +9,7 @@ opencode    ─┤                               ├─ GLM Coding Plan, Kimi Co
 pi, …       ─┘                               └─ Ollama, LM Studio, vLLM, any compatible endpoint
 ```
 
-- Speaks the Anthropic Messages, OpenAI Responses and OpenAI Chat Completions APIs.
+- Speaks the Anthropic Messages, OpenAI Responses and OpenAI Chat Completions APIs, plus the System One (`/v1/systemone`), OpenAI Decisions (`/v1/decisions`) and Gemini Decisions (`/v1beta/decisions`) APIs for decision models.
 - Picks an account for you and keeps a conversation on the same account so prompt caches stay warm.
 - Moves to the next account when an upstream reports a usage limit or an account's sign-in stops working.
 - Translates between APIs, so Claude Code can use GPT models and Codex can use Claude models.
@@ -125,7 +125,11 @@ loginctl enable-linger       # keep it running after you log out
 | `cerebras` | `key` | Cerebras API key | pay as you go |
 | `fireworks` | `key` | Fireworks API key | pay as you go |
 | `together` | `key` | Together API key | pay as you go |
-| `custom` | | any Messages, Responses or Chat endpoint | subscription |
+| `typesafe` | `key` | TypeSafe API key (Jev decision models) | pay as you go |
+| `cloudflare` | `key` | Cloudflare Workers AI (`account_id:api_token`, Clef decision models) | pay as you go |
+| `liquid` | `key` | Liquid AI API key (`d1` decision models) | pay as you go |
+| `perplexity` | `key` | Perplexity API key (`pplx-decider` decision models) | pay as you go |
+| `custom` | | any Messages, Responses, Chat, System One or Decisions endpoint (Ollama, vLLM, `mlx-decision`, Microsoft Foundry) | subscription |
 
 `opencode` accepts every client API (Messages, Responses, Chat) and relays it as is; OpenCode Console translates for models that speak another API. OpenGateway sends `x-opencode-session` with the client's session id, which Go requires. Leave **Use balance** off on the Go page for `opencode plan` keys: with it on, Go bills your balance past a limit instead of refusing, so OpenGateway never sees the limit and does not move to the next account.
 

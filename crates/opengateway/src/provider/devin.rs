@@ -96,6 +96,7 @@ pub(crate) fn server_url(secret: &Secret) -> &str {
         | Secret::Oauth { .. }
         | Secret::Token { .. }
         | Secret::Key { .. }
+        | Secret::Cloudflare { .. }
         | Secret::Custom { .. } => DEFAULT_API_URL,
     }
 }

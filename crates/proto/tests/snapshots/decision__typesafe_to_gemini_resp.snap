@@ -1,0 +1,42 @@
+---
+source: crates/proto/tests/decision.rs
+expression: parse(&gemini_bytes)
+---
+{
+  "answers": {
+    "department": {
+      "choice": "billing",
+      "confidence": 1.0,
+      "probabilities": {
+        "account": 0.0,
+        "billing": 1.0,
+        "technical": 0.0
+      },
+      "type": "choice"
+    },
+    "is_billing": {
+      "confidence": 0.99,
+      "noul": 0.99,
+      "type": "noul"
+    },
+    "urgency": {
+      "confidence": 0.98,
+      "legend": {
+        "0": "Low",
+        "1": "Medium",
+        "2": "High"
+      },
+      "probabilities": {
+        "0": 0.0,
+        "1": 0.01,
+        "2": 0.99
+      },
+      "score": 1.99,
+      "type": "score"
+    }
+  },
+  "usage": {
+    "total_input_tokens": 421,
+    "total_output_tokens": 72
+  }
+}

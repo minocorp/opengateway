@@ -18,7 +18,7 @@ expression: harness.render()
                        │ http://localhost:11434                                                 │
                        │ Enter a full http:// or https:// address                               │
                        │ API it speaks                                                          │
-                       │ chat, responses or messages                                            │
+                       │ chat, responses, messages or systemone                                 │
                        │                                                                        │
                        │                                                                        │
                        │                                                                        │
