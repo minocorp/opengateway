@@ -15,7 +15,7 @@ use super::zone::Ctx;
 use super::{Web, error_json, failure, field_error};
 use crate::account::Secret;
 use crate::clock;
-use crate::display::{PROVIDERS, method_text, provider_title};
+use crate::display::{PROVIDERS, method_text, provider_group, provider_title};
 use crate::format;
 use crate::id::{AccountId, Name};
 use crate::ops;
@@ -64,6 +64,7 @@ struct MethodsBody {
 struct ProviderMethods {
     provider: String,
     title: &'static str,
+    group: &'static str,
     methods: Vec<MethodOption>,
 }
 
@@ -264,6 +265,7 @@ pub(super) async fn methods(State(web): State<Web>) -> Response {
         .map(|provider| ProviderMethods {
             provider: provider.to_string(),
             title: provider_title(provider),
+            group: provider_group(provider),
             methods: provider
                 .methods()
                 .iter()

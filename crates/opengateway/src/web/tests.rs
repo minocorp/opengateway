@@ -607,7 +607,7 @@ async fn account_rename_preserves_id_and_historical_stats() {
     assert_eq!(detail["name"], "methods");
     assert_eq!(detail["stats"]["requests_24h"], 1);
 
-    let (status, _, _) = send(
+    let (status, _, body) = send(
         &router,
         Method::GET,
         "/admin/api/accounts/methods",
@@ -616,6 +616,25 @@ async fn account_rename_preserves_id_and_historical_stats() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let methods: Value = serde_json::from_str(&body).unwrap();
+    let providers = methods["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), crate::display::PROVIDERS.len());
+    for entry in providers {
+        assert!(matches!(
+            entry["group"].as_str(),
+            Some("subscription" | "api" | "decision" | "custom")
+        ));
+    }
+    let group_of = |id: &str| {
+        providers
+            .iter()
+            .find(|entry| entry["provider"] == id)
+            .and_then(|entry| entry["group"].as_str())
+    };
+    assert_eq!(group_of("anthropic"), Some("subscription"));
+    assert_eq!(group_of("openrouter"), Some("api"));
+    assert_eq!(group_of("perplexity"), Some("decision"));
+    assert_eq!(group_of("custom"), Some("custom"));
 }
 
 #[tokio::test]

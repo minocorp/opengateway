@@ -29,6 +29,33 @@ pub(crate) const PROVIDERS: [Provider; 23] = [
     Provider::Custom,
 ];
 
+pub(crate) fn provider_group(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Anthropic
+        | Provider::OpenAi
+        | Provider::Copilot
+        | Provider::Devin
+        | Provider::Zai
+        | Provider::Moonshot
+        | Provider::Minimax
+        | Provider::Alibaba
+        | Provider::Opencode => "subscription",
+        Provider::Openrouter
+        | Provider::Deepseek
+        | Provider::Xai
+        | Provider::Google
+        | Provider::Mistral
+        | Provider::Groq
+        | Provider::Cerebras
+        | Provider::Fireworks
+        | Provider::Together => "api",
+        Provider::Typesafe | Provider::Cloudflare | Provider::Liquid | Provider::Perplexity => {
+            "decision"
+        }
+        Provider::Custom => "custom",
+    }
+}
+
 pub(crate) fn provider_title(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "Anthropic",

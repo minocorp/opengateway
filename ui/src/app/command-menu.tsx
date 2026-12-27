@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { BoxIcon, KeyRoundIcon } from "lucide-react";
+import { BoxIcon, KeyRoundIcon, PlusIcon } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 
-import { accounts, keys, models } from "@/api/queries";
+import { accounts, keys, methods, models } from "@/api/queries";
 import { ProviderIcon } from "@/components/provider-icon";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 
@@ -14,6 +14,7 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
   const accountList = useQuery({ ...accounts(), enabled: open }).data?.accounts ?? [];
   const modelList = useQuery({ ...models(), enabled: open }).data?.rows ?? [];
   const keyList = useQuery({ ...keys(), enabled: open }).data?.rows ?? [];
+  const providerList = useQuery({ ...methods(), enabled: open }).data?.providers ?? [];
   const go = (action: () => Promise<void>) => {
     onOpenChange(false);
     void action();
@@ -38,6 +39,10 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
                     <span className="text-foreground">{item.label}</span>
                   </CommandItem>
                 ))}
+                <CommandItem value="add account new provider" onSelect={() => go(() => navigate({ to: "/accounts/new" }))}>
+                  <PlusIcon />
+                  <span className="text-foreground">Add account</span>
+                </CommandItem>
               </CommandGroup>
               {accountList.length ? (
                 <CommandGroup heading="Accounts">
@@ -78,6 +83,20 @@ export function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChang
                     >
                       <KeyRoundIcon />
                       <span className="text-foreground">{key.name}</span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              ) : null}
+              {providerList.length ? (
+                <CommandGroup heading="Add account">
+                  {providerList.map((entry) => (
+                    <CommandItem
+                      key={entry.provider}
+                      value={`add account provider ${entry.title} ${entry.provider}`}
+                      onSelect={() => go(() => navigate({ to: "/accounts/new", search: { provider: entry.provider } }))}
+                    >
+                      <ProviderIcon provider={entry.provider} />
+                      <span className="text-foreground">Add {entry.title}</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>

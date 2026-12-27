@@ -1,6 +1,7 @@
 export type Tone = "ok" | "warn" | "bad" | "idle";
 export type Period = "24h" | "7d" | "30d";
 export type Billing = "subscription" | "pay_as_you_go";
+export type ProviderGroup = "subscription" | "api" | "decision" | "custom";
 export type ProviderId =
   | "anthropic"
   | "openai"
@@ -279,7 +280,7 @@ export interface MethodOption {
   method: string;
   label: string;
   hint: string;
-  billing: Billing;
+  billing: Billing | "endpoint";
   default_name: string;
   flow: boolean;
   custom: boolean;
@@ -287,8 +288,15 @@ export interface MethodOption {
   secret_hint: string;
 }
 
+export interface ProviderMethods {
+  provider: ProviderId;
+  title: string;
+  group: ProviderGroup;
+  methods: MethodOption[];
+}
+
 export interface MethodsBody {
-  providers: { provider: ProviderId; title: string; methods: MethodOption[] }[];
+  providers: ProviderMethods[];
   apis: { id: string; label: string }[];
 }
 

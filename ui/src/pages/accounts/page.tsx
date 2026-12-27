@@ -1,13 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate, useSearch } from "@tanstack/react-router";
-import { PlusIcon, RefreshCwIcon, UsersIcon } from "lucide-react";
-import { useMemo } from "react";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { PlusIcon, RefreshCwIcon } from "lucide-react";
+import { useEffect, useMemo } from "react";
 
 import { refreshAllUsage } from "@/api/actions";
 import { errorMessage } from "@/api/client";
 import { accounts } from "@/api/queries";
 import type { AccountSummary } from "@/api/types";
-import { Empty, ErrorState } from "@/components/empty";
+import { ErrorState } from "@/components/empty";
 import { Facet } from "@/components/facet";
 import { Page } from "@/components/page";
 import { SearchInput } from "@/components/search-input";
@@ -18,7 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 import { AccountSheet } from "./account-sheet";
 import { AccountsList, AccountsTable } from "./accounts-table";
-import { AddAccountDialog } from "./add-account";
+import { AddAccountWorkspace } from "./add-account";
 
 const RANK = { bad: 0, warn: 1, idle: 2, ok: 3 } as const;
 
@@ -32,6 +32,12 @@ export function AccountsPage() {
   const query = useQuery(accounts());
   const set = (patch: Partial<typeof search>) => void navigate({ search: (prev) => ({ ...prev, ...patch }), replace: true });
   const refresh = useAction(refreshAllUsage, { failure: "Usage refresh failed", invalidate: [["accounts"], ["overview"]] });
+
+  useEffect(() => {
+    if (search.add === true) {
+      void navigate({ to: "/accounts/new", search: search.provider ? { provider: search.provider } : {}, replace: true });
+    }
+  }, [search.add, search.provider, navigate]);
 
   const all = query.data?.accounts ?? [];
   const providers = useMemo(() => {
@@ -56,19 +62,35 @@ export function AccountsPage() {
     );
   }, [all, provider, search.q, search.status]);
 
+  if (query.data && !all.length) {
+    return (
+      <Page title="Accounts" className="min-h-0 max-w-none flex-1 gap-0 p-0 md:flex-row md:overflow-hidden md:p-0">
+        <AddAccountWorkspace
+          initialProvider={search.provider}
+          onAdded={(id) => void navigate({ to: "/accounts", search: { account: id }, replace: true })}
+        />
+      </Page>
+    );
+  }
+
   const open = (account: string) => set({ account });
+  const addSearch = provider ? { provider } : {};
   const actions = (
     <>
       <Button variant="outline" className="hidden md:inline-flex" disabled={refresh.isPending} onClick={() => refresh.mutate(undefined)}>
         <RefreshCwIcon className={refresh.isPending ? "animate-spin" : undefined} />
         Refresh usage
       </Button>
-      <Button className="hidden md:inline-flex" onClick={() => set({ add: true })}>
-        <PlusIcon />
-        Add account
+      <Button asChild className="hidden md:inline-flex">
+        <Link to="/accounts/new" search={addSearch}>
+          <PlusIcon />
+          Add account
+        </Link>
       </Button>
-      <Button variant="ghost" size="icon-touch" className="md:hidden" aria-label="Add account" onClick={() => set({ add: true })}>
-        <PlusIcon className="size-5" />
+      <Button asChild variant="ghost" size="icon-touch" className="md:hidden" aria-label="Add account">
+        <Link to="/accounts/new" search={addSearch}>
+          <PlusIcon className="size-5" />
+        </Link>
       </Button>
     </>
   );
@@ -84,13 +106,6 @@ export function AccountsPage() {
           <Skeleton className="h-8 w-80" />
           <Skeleton className="h-[480px] rounded-xl" />
         </div>
-      ) : !all.length ? (
-        <Empty icon={UsersIcon} title="No accounts yet">
-          <Button onClick={() => set({ add: true })}>
-            <PlusIcon />
-            Add account
-          </Button>
-        </Empty>
       ) : (
         <>
           <div className="flex flex-col gap-2.5 border-b p-4 md:flex-row md:flex-wrap md:items-center md:gap-2 md:border-0 md:p-0">
@@ -137,7 +152,6 @@ export function AccountsPage() {
         onRange={(range) => set({ range: range === "24h" ? undefined : range })}
         onClose={() => set({ account: undefined, range: undefined })}
       />
-      <AddAccountDialog open={search.add === true} onOpenChange={(value) => set({ add: value || undefined })} onAdded={(id) => set({ add: undefined, account: id })} />
     </Page>
   );
 }

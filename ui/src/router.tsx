@@ -8,7 +8,7 @@ import {
 } from "@tanstack/react-router";
 
 import { Root } from "@/app/root";
-import { accountsSearch, keysSearch, logsSearch, modelsSearch, overviewSearch, trafficSearch } from "@/lib/search";
+import { accountsSearch, addAccountSearch, keysSearch, logsSearch, modelsSearch, overviewSearch, trafficSearch } from "@/lib/search";
 
 const rootRoute = createRootRouteWithContext<{ client: QueryClient }>()({ component: Root });
 
@@ -48,6 +48,13 @@ const accountsRoute = createRoute({
   component: lazyRouteComponent(() => import("@/pages/accounts/page"), "AccountsPage"),
 });
 
+const addAccountRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/accounts/new",
+  validateSearch: addAccountSearch,
+  component: lazyRouteComponent(() => import("@/pages/accounts/add-account"), "AddAccountPage"),
+});
+
 const modelsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/models",
@@ -68,6 +75,7 @@ const routeTree = rootRoute.addChildren([
   logsRoute,
   sessionRoute,
   accountsRoute,
+  addAccountRoute,
   modelsRoute,
   keysRoute,
 ]);
@@ -91,4 +99,4 @@ declare module "@tanstack/react-router" {
   }
 }
 
-export { accountsRoute, keysRoute, logsRoute, modelsRoute, overviewRoute, sessionRoute, trafficRoute };
+export { accountsRoute, addAccountRoute, keysRoute, logsRoute, modelsRoute, overviewRoute, sessionRoute, trafficRoute };
