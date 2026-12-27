@@ -70,6 +70,16 @@ export const accountsSearch = (raw: Raw): AccountsSearch => ({
   add: raw.add === true || raw.add === "true" ? true : undefined,
 });
 
+export interface AddAccountSearch {
+  provider?: string;
+  method?: string;
+}
+
+export const addAccountSearch = (raw: Raw): AddAccountSearch => ({
+  provider: text(raw, "provider"),
+  method: text(raw, "method"),
+});
+
 export interface ModelsSearch {
   provider?: string;
   q?: string;

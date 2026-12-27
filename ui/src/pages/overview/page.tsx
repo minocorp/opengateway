@@ -26,7 +26,7 @@ export function OverviewPage() {
       <Page title="Overview">
         <Empty icon={UsersIcon} title="No accounts yet">
           <Button asChild>
-            <Link to="/accounts" search={{ add: true }}>
+            <Link to="/accounts/new">
               <PlusIcon />
               Add account
             </Link>

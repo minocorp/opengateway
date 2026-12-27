@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
-import { EllipsisIcon, LogInIcon, PencilIcon, PowerIcon, PowerOffIcon, RefreshCwIcon, ShieldOffIcon, TrashIcon } from "lucide-react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { EllipsisIcon, LogInIcon, PencilIcon, PlusIcon, PowerIcon, PowerOffIcon, RefreshCwIcon, ShieldOffIcon, TrashIcon } from "lucide-react";
 import { type FormEvent, type ReactNode, useState } from "react";
 
 import {
@@ -84,6 +84,7 @@ function AccountDetail({
   onRange: (range: Period) => void;
   onRemoved: () => void;
 }) {
+  const navigate = useNavigate();
   const [renaming, setRenaming] = useState(false);
   const [pasting, setPasting] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -226,6 +227,10 @@ function AccountDetail({
             <DropdownMenuItem onSelect={() => setRenaming(true)}>
               <PencilIcon />
               Rename
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => void navigate({ to: "/accounts/new", search: { provider: detail.provider } })}>
+              <PlusIcon />
+              Add another {detail.provider_title}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem destructive onSelect={() => setRemoving(true)}>
