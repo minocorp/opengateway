@@ -9,10 +9,12 @@ opencode    ─┤                               ├─ GLM Coding Plan, Kimi Co
 pi, …       ─┘                               └─ Ollama, LM Studio, vLLM, any compatible endpoint
 ```
 
-- Speaks the Anthropic Messages, OpenAI Responses and OpenAI Chat Completions APIs, plus the System One (`/v1/systemone`), OpenAI Decisions (`/v1/decisions`) and Gemini Decisions (`/v1beta/decisions`) APIs for decision models.
-- Picks an account for you and keeps a conversation on the same account so prompt caches stay warm.
-- Moves to the next account when an upstream reports a usage limit or an account's sign-in stops working.
-- Translates between APIs, so Claude Code can use GPT models and Codex can use Claude models.
+- Speaks Anthropic Messages, OpenAI Responses, OpenAI Chat Completions and native Google Gemini (`/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`), plus decision APIs (`/v1/systemone`, `/v1/decisions`, `/v1beta/decisions`).
+- Routes multimodal inputs and outputs (images, documents, audio, video), Embeddings (`/v1/embeddings`, Gemini `:embedContent`/`:batchEmbedContents`), Image generation/edits, Audio TTS/STT, async Video jobs (`/v1/videos*`, Gemini `:predictLongRunning` + `operations/*`), Files (`/v1/files*`, `/upload/v1beta/files`), Gemini Context Cache (`/v1beta/cachedContents*`), and Realtime/Live WebSockets (`/v1/realtime`, Gemini `BidiGenerateContent`).
+- Picks an account for you and keeps conversations and stateful resources (files, video jobs, context caches) pinned to the creating account so prompt caches and resource references stay valid.
+- Moves to the next account on usage limits, credential errors, or (when another account is healthy) pre-first-byte `502`/`503`/`529` responses, with optional explicit `[fallbacks]` chains.
+- Includes optional exact response caching (`cache.db`), per-key policies (models, billing, RPM/TPM, daily/monthly budgets, expiry), API vs subscription cost accounting, Prometheus `/metrics`, and OpenTelemetry OTLP/HTTP JSON export.
+- Translates symmetrically between Messages, Responses, Chat Completions and Gemini APIs.
 
 > [!WARNING]
 > Using subscription credentials (Claude, ChatGPT, GLM Coding Plan, Kimi Code) through a gateway may break the provider's terms and can lead to account suspension. API keys are the sanctioned path. You are responsible for how you use OpenGateway.
@@ -176,6 +178,13 @@ web_search = "disabled"
 multi_agent = false
 ```
 
+**Gemini SDK (`@google/genai`, `google-genai`)**:
+
+```sh
+export GOOGLE_GEMINI_BASE_URL=http://100.64.0.2:8787
+export GEMINI_API_KEY=og_…
+```
+
 **opencode, pi and others**: point an OpenAI-compatible provider at `http://<server>/v1` with the key.
 
 ## Choosing models
@@ -200,15 +209,56 @@ context = 200000
 max_output = 32000
 ```
 
+## Gateway configuration (`gateway.toml`)
+
+Optional settings live in `~/.opengateway/gateway.toml` (all defaults are secure out of the box):
+
+```toml
+[cache]
+# "deterministic" (default): caches Embeddings/Decisions and generation when temperature == 0
+# or when the client sends `x-opengateway-cache: on`. Set "off" or "all" if needed.
+mode = "deterministic"
+# "key" (default): isolates cached responses per client key. Set "shared" for single-user reuse.
+scope = "key"
+max_mb = 512
+default_ttl_secs = 3600
+embeddings_ttl_secs = 604800
+decision_ttl_secs = 86400
+
+[reliability]
+# Retry once on another healthy account when upstream returns 502/503/529 before first byte.
+retry_5xx_pre_first_byte = true
+
+[fallbacks]
+# Explicit ordered fallbacks used only when all accounts for a model are limited or unavailable.
+"claude-sonnet-4-6" = ["gpt-5.4", "gemini-2.5-pro"]
+
+[metrics]
+enabled = true
+# Authenticated by default: present the admin token or a dedicated token via `Authorization: Bearer`.
+# Set `allow_unauthenticated = true` only on trusted private networks.
+allow_unauthenticated = false
+
+[telemetry]
+# Standard OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS / OTEL_SERVICE_NAME env vars
+# are also respected. Exports GenAI semantic convention traces & metrics over OTLP/HTTP JSON.
+otlp_endpoint = "http://127.0.0.1:4318"
+service_name = "opengateway"
+```
+
+Clients can control caching per request with RFC 9111 `Cache-Control: no-store` / `no-cache`, `x-opengateway-cache: on|off|bypass`, and `x-opengateway-cache-ttl: <seconds>`. Responses report `x-opengateway-cache: HIT|MISS|BYPASS` and `x-opengateway-model` when a fallback model served the request.
+
 ## Management
 
 ```
 opengateway serve [--listen <addr>]            # default 127.0.0.1:8787; GET /healthz needs no key
-opengateway account add | login | list | show | rename | unblock | usage | remove
-opengateway key create | list | revoke
+opengateway account add | login | list | show | rename | disable | enable | unblock | usage | remove
+opengateway key create <name> [--models claude-*,gpt-*] [--billing sub|api] [--rpm N] [--tpm N] [--daily-budget USD] [--monthly-budget USD] [--expires 30d]
+opengateway key update <name> [--models ...] [--billing sub|api|any] [--rpm N] [--tpm N] [--daily-budget USD] [--monthly-budget USD] [--expires 30d|none] [--clear-policy]
+opengateway key list | revoke
 opengateway model refresh | list | show
 opengateway log [--follow] [--filter "account:x status:429"]
-opengateway admin token [--rotate]             # token for the admin web page
+opengateway admin token [--rotate]             # token for the admin web page (and /metrics)
 opengateway                          # management TUI
 ```
 
@@ -233,8 +283,10 @@ The page is protected by the token alone. To keep it off the internet while the 
 
 Everything lives in `~/.opengateway` (or `OPENGATEWAY_HOME`), created with mode 0700:
 
-- `opengateway.db`: accounts, client key hashes, model catalog, request log. Request and response bodies are never stored.
-- `catalog.override.toml`: your catalog corrections.
+- `opengateway.db`: accounts, client key hashes and policies, model catalog, resource pins, request metadata log (including TTFT, API cost and subscription estimated value). Request and response bodies are never stored here.
+- `cache.db`: separate SQLite WAL database (`0600`) for exact response caching when enabled in `gateway.toml` (disabled by setting `[cache] mode = "off"`).
+- `gateway.toml`: optional cache, reliability, fallback, Prometheus metrics and OTLP telemetry configuration.
+- `catalog.override.toml`: your catalog and pricing overrides.
 - `rewrites.toml`: optional per-provider or per-account request rewrites (`identity`, `system_replace`, `system_prepend`, `tool_replace`, `headers_set`, `headers_remove`).
 
 Client keys are stored as SHA-256 hashes and shown once. Upstream credentials are stored as-is; protect the server with disk encryption.

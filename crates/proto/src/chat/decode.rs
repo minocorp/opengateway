@@ -421,7 +421,21 @@ fn user_part(part: ContentPart) -> Result<Part, Rejection> {
                 title: file.filename,
             }))
         }
-        ContentPart::InputAudio { .. } => Err(Rejection::unsupported("input_audio")),
+        ContentPart::InputAudio { input_audio } => {
+            let media_type = match input_audio.format.to_ascii_lowercase().as_str() {
+                "wav" => "audio/wav",
+                "mp3" => "audio/mpeg",
+                "ogg" => "audio/ogg",
+                "flac" => "audio/flac",
+                "webm" => "audio/webm",
+                "aac" => "audio/aac",
+                _ => return Err(Rejection::unsupported("input_audio format")),
+            };
+            Ok(Part::Audio(Media::Base64 {
+                media_type: media_type.to_owned(),
+                data: input_audio.data,
+            }))
+        }
         ContentPart::Refusal { .. } => Err(Rejection::unsupported("refusal part in user message")),
     }
 }

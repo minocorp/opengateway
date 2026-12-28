@@ -152,7 +152,11 @@ pub(super) struct Totals {
     pub(super) cache_read: i64,
     pub(super) cache_write: i64,
     pub(super) output: i64,
+    pub(super) cost_usd: f64,
+    pub(super) estimated_value_usd: f64,
+    pub(super) cache_hits: i64,
     durations: Vec<i64>,
+    ttfts: Vec<i64>,
 }
 
 impl Totals {
@@ -162,12 +166,22 @@ impl Totals {
             PointOutcome::Limit => self.limits += 1,
             PointOutcome::Error => self.errors += 1,
             PointOutcome::Capability => {}
-            PointOutcome::Ok => self.durations.push(point.duration_ms),
+            PointOutcome::Ok => {
+                self.durations.push(point.duration_ms);
+                if let Some(ttft) = point.ttft_ms {
+                    self.ttfts.push(ttft);
+                }
+            }
         }
         self.uncached += point.input;
         self.cache_read += point.cache_read;
         self.cache_write += point.cache_write;
         self.output += point.output;
+        self.cost_usd += point.cost_usd;
+        self.estimated_value_usd += point.estimated_value_usd;
+        if point.cache_status.as_deref() == Some("HIT") {
+            self.cache_hits += 1;
+        }
     }
 
     pub(super) fn input(&self) -> i64 {
@@ -184,20 +198,28 @@ impl Totals {
     }
 
     pub(super) fn percentile(&mut self, fraction: f64) -> Option<i64> {
-        if self.durations.is_empty() {
-            return None;
-        }
-        self.durations.sort_unstable();
-        let count = self.durations.len();
-        let rank = (fraction * float(i64::try_from(count).unwrap_or(i64::MAX))).ceil();
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "rank is between 1 and the number of durations"
-        )]
-        let index = (rank.max(1.0) as usize).min(count) - 1;
-        self.durations.get(index).copied()
+        percentile_of(&mut self.durations, fraction)
     }
+
+    pub(super) fn ttft_percentile(&mut self, fraction: f64) -> Option<i64> {
+        percentile_of(&mut self.ttfts, fraction)
+    }
+}
+
+fn percentile_of(values: &mut [i64], fraction: f64) -> Option<i64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let count = values.len();
+    let rank = (fraction * float(i64::try_from(count).unwrap_or(i64::MAX))).ceil();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "rank is between 1 and the number of samples"
+    )]
+    let index = (rank.max(1.0) as usize).min(count) - 1;
+    values.get(index).copied()
 }
 
 pub(super) struct Buckets {
@@ -395,6 +417,7 @@ mod tests {
             cache_write: 0,
             output: 1,
             duration_ms: ts,
+            ..Point::default()
         }
     }
 

@@ -473,11 +473,23 @@ fn token_line(row: &LogRow) -> Option<String> {
     } else {
         String::new()
     };
+    let mut tail = vec![seconds(row.duration_ms)];
+    if let Some(ttft) = row.ttft_ms {
+        tail.push(format!("ttft {}", seconds(ttft)));
+    }
+    if let Some(cost) = row.cost_usd.filter(|&c| c > 0.0) {
+        tail.push(format!("${cost:.4}"));
+    } else if let Some(val) = row.estimated_value_usd.filter(|&v| v > 0.0) {
+        tail.push(format!("~${val:.4}"));
+    }
+    if let Some(cache) = row.cache_status.as_deref() {
+        tail.push(format!("cache {cache}"));
+    }
     Some(format!(
         "{} in{cache_part}   {} out   {}",
         format::compact(total_in),
         format::compact(out),
-        seconds(row.duration_ms)
+        tail.join("  "),
     ))
 }
 
@@ -497,6 +509,13 @@ fn detail_line(row: &LogRow, env: Option<&Env<'_>>) -> String {
         parts.push(format!("client {key}"));
     }
     parts.push(row.api.clone());
+    if let Some(req_model) = row
+        .requested_model
+        .as_deref()
+        .filter(|req| *req != row.model)
+    {
+        parts.push(format!("{req_model} -> {}", row.model));
+    }
     if let Some(note) = &row.note {
         parts.push(note.clone());
     }

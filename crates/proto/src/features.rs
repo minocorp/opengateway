@@ -36,6 +36,8 @@ pub enum Feature {
     Fast,
     ImageInput,
     DocumentInput,
+    AudioInput,
+    VideoInput,
     StructuredOutput,
     StrictTools,
     CustomTools,
@@ -60,9 +62,12 @@ impl Feature {
             | Self::MaxOutputTokens
             | Self::Stop
             | Self::User => true,
-            Self::ImageInput | Self::DocumentInput | Self::StructuredOutput | Self::StrictTools => {
-                false
-            }
+            Self::ImageInput
+            | Self::DocumentInput
+            | Self::AudioInput
+            | Self::VideoInput
+            | Self::StructuredOutput
+            | Self::StrictTools => false,
         }
     }
 }
@@ -155,6 +160,8 @@ impl Features {
             Part::Text(_) => {}
             Part::Image(_) => self.insert(Feature::ImageInput),
             Part::Document(_) => self.insert(Feature::DocumentInput),
+            Part::Audio(_) => self.insert(Feature::AudioInput),
+            Part::Video(_) => self.insert(Feature::VideoInput),
         }
     }
 }

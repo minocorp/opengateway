@@ -309,6 +309,10 @@ pub(super) async fn methods(State(web): State<Web>) -> Response {
                 label: "Anthropic Messages (/v1/messages)",
             },
             ApiOption {
+                id: "gemini",
+                label: "Google Gemini (/v1beta/models/{model}:generateContent)",
+            },
+            ApiOption {
                 id: "systemone",
                 label: "System One Decisions (/v1/systemone)",
             },

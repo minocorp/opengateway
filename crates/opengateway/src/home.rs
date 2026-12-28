@@ -25,6 +25,15 @@ pub(crate) fn rewrites(home: &Path) -> PathBuf {
     home.join("rewrites.toml")
 }
 
+pub(crate) fn config(home: &Path) -> PathBuf {
+    home.join("gateway.toml")
+}
+
+pub(crate) fn cache_db(home: &Path) -> std::io::Result<PathBuf> {
+    DirBuilder::new().recursive(true).mode(0o700).create(home)?;
+    Ok(home.join("cache.db"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;

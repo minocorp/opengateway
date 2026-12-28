@@ -1,6 +1,6 @@
 import type { BreakdownRow } from "@/api/types";
 import { Table, TableFrame, Td, Th, Tr } from "@/components/ui/table";
-import { compact, count, percent, seconds } from "@/lib/format";
+import { compact, count, percent, seconds, usd } from "@/lib/format";
 
 function Share({ value }: { value: number }) {
   return (
@@ -21,13 +21,15 @@ export function Breakdown({ rows, name }: { rows: BreakdownRow[]; name: string }
         <Table className="min-w-[820px]">
           <thead>
             <tr>
-              <Th className="w-[24%]">{name}</Th>
-              <Th align="right" className="w-[11%]">Requests</Th>
+              <Th className="w-[22%]">{name}</Th>
+              <Th align="right" className="w-[10%]">Requests</Th>
               <Th align="right" className="w-[10%]">Tokens</Th>
-              <Th align="right" className="w-[10%]">Cache hit</Th>
-              <Th align="right" className="w-[9%]">Errors</Th>
-              <Th align="right" className="w-[9%]">p50</Th>
-              <Th className="w-[27%]">Share</Th>
+              <Th align="right" className="w-[9%]">Spend</Th>
+              <Th align="right" className="w-[9%]">Cache hit</Th>
+              <Th align="right" className="w-[8%]">Errors</Th>
+              <Th align="right" className="w-[8%]">TTFT</Th>
+              <Th align="right" className="w-[8%]">p50</Th>
+              <Th className="w-[16%]">Share</Th>
             </tr>
           </thead>
           <tbody>
@@ -39,8 +41,10 @@ export function Breakdown({ rows, name }: { rows: BreakdownRow[]; name: string }
                 </Td>
                 <Td align="right">{count(row.requests)}</Td>
                 <Td align="right">{compact(row.input + row.output)}</Td>
+                <Td align="right" className="text-subtle-foreground">{row.cost_usd > 0 ? usd(row.cost_usd) : "—"}</Td>
                 <Td align="right" className="text-subtle-foreground">{percent(row.cache_ratio)}</Td>
                 <Td align="right" className="text-subtle-foreground">{count(row.errors)}</Td>
+                <Td align="right" className="text-subtle-foreground">{seconds(row.ttft_p50_ms)}</Td>
                 <Td align="right" className="text-subtle-foreground">{seconds(row.p50_ms)}</Td>
                 <Td>
                   <Share value={row.share} />

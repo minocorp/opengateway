@@ -1,8 +1,8 @@
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::Peek;
 use super::flexible::{Flexible, items};
+use super::{Peek, ResourceKind, ResourceRef};
 use crate::codec::DecodeError;
 use crate::features::{Feature, Features};
 use crate::ir::Effort;
@@ -16,7 +16,7 @@ struct Request {
     previous_response_id: Option<IgnoredAny>,
     prompt_cache_options: Option<CacheOptions>,
     max_output_tokens: Option<IgnoredAny>,
-    temperature: Option<IgnoredAny>,
+    temperature: Option<f64>,
     top_p: Option<IgnoredAny>,
     user: Option<IgnoredAny>,
     reasoning: Option<Reasoning>,
@@ -68,6 +68,7 @@ struct Item {
 struct Part {
     #[serde(rename = "type")]
     kind: Option<String>,
+    file_id: Option<String>,
 }
 
 impl Item {
@@ -77,12 +78,18 @@ impl Item {
     }
 }
 
-fn insert_parts(features: &mut Features, parts: &[Part]) {
+fn insert_parts(features: &mut Features, resource_refs: &mut Vec<ResourceRef>, parts: &[Part]) {
     for part in parts {
         match part.kind.as_deref() {
             Some("input_image") => features.insert(Feature::ImageInput),
             Some("input_file") => features.insert(Feature::DocumentInput),
             _ => {}
+        }
+        if let Some(id) = &part.file_id {
+            resource_refs.push(ResourceRef {
+                kind: ResourceKind::OpenAiFile,
+                id: id.clone(),
+            });
         }
     }
 }
@@ -124,6 +131,7 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
             _ => {}
         }
     }
+    let mut resource_refs = Vec::new();
     let mut leading = true;
     for item in items(request.input.as_ref()) {
         if item.is_system_message() {
@@ -133,8 +141,16 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
         } else {
             leading = false;
         }
-        insert_parts(&mut features, items(item.content.as_ref()));
-        insert_parts(&mut features, items(item.output.as_ref()));
+        insert_parts(
+            &mut features,
+            &mut resource_refs,
+            items(item.content.as_ref()),
+        );
+        insert_parts(
+            &mut features,
+            &mut resource_refs,
+            items(item.output.as_ref()),
+        );
     }
     Ok(Peek {
         model: request.model,
@@ -148,5 +164,7 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
             .and_then(super::ttl_seconds),
         features,
         claude_code_identity: false,
+        temperature: request.temperature,
+        resource_refs,
     })
 }

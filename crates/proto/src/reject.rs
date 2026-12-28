@@ -19,6 +19,10 @@ pub enum Rejection {
     ImageBlock,
     #[error("document input")]
     DocumentBlock,
+    #[error("audio input")]
+    AudioBlock,
+    #[error("video input")]
+    VideoBlock,
     #[error("prompt is too long")]
     PromptTooLong,
     #[error("input length and max_tokens exceed context limit")]
@@ -44,6 +48,8 @@ impl Rejection {
             Self::Effort => "effort_unsupported".to_owned(),
             Self::ImageBlock => "image_block".to_owned(),
             Self::DocumentBlock => "document_block".to_owned(),
+            Self::AudioBlock => "audio_block".to_owned(),
+            Self::VideoBlock => "video_block".to_owned(),
             Self::PromptTooLong => "prompt_too_long".to_owned(),
             Self::MaxTokensContextOverflow => "max_tokens_context_overflow".to_owned(),
             Self::BetaHeader(value) => format!("beta_header:{value}"),
@@ -54,7 +60,9 @@ impl Rejection {
     pub fn message(&self, client: Api) -> String {
         match (client, self.class()) {
             (Api::Messages, Some(class)) => format!("capability_rejected: {class}"),
-            (Api::Messages | Api::Responses | Api::Chat, _) => format!("unsupported: {self}"),
+            (Api::Messages | Api::Responses | Api::Chat | Api::Gemini, _) => {
+                format!("unsupported: {self}")
+            }
         }
     }
 }

@@ -1119,6 +1119,7 @@ fn stream_decoder_inserts_a_separator_between_summary_parts() {
             | Event::ReasoningDelta { .. }
             | Event::ReasoningOrigin { .. }
             | Event::ToolArgumentsDelta { .. }
+            | Event::Media { .. }
             | Event::BlockStop { .. }
             | Event::Usage(_)
             | Event::Stop(_)

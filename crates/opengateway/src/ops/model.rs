@@ -160,6 +160,7 @@ pub(crate) fn next_in(
         billing: spec.billing,
         features: &features,
         pinned: None,
+        required_account: None,
         skip: &[],
         now,
     };

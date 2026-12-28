@@ -12,6 +12,7 @@ use super::oauth;
 use super::{Method, OPENGATEWAY_USER_AGENT, Provider, ProviderError};
 use crate::account::{Account, Secret};
 use crate::catalog::{Capabilities, DecisionCapabilities};
+use crate::pricing::Pricing;
 
 const CODEX_CLIENT_VERSION: &str = "0.162.1";
 const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
@@ -863,6 +864,51 @@ struct OpenrouterModel {
     architecture: Option<OpenrouterArchitecture>,
     #[serde(default)]
     supported_parameters: Option<Vec<String>>,
+    #[serde(default)]
+    pricing: Option<OpenrouterPricing>,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterPricing {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    completion: Option<String>,
+    #[serde(default)]
+    input_cache_read: Option<String>,
+    #[serde(default)]
+    input_cache_write: Option<String>,
+}
+
+fn parse_openrouter_pricing(raw: Option<OpenrouterPricing>) -> Option<Pricing> {
+    let raw = raw?;
+    let input_per_m = raw.prompt.as_deref()?.parse::<f64>().ok()? * 1_000_000.0;
+    let output_per_m = raw.completion.as_deref()?.parse::<f64>().ok()? * 1_000_000.0;
+    if input_per_m < 0.0 || output_per_m < 0.0 {
+        return None;
+    }
+    let cache_read_per_m = raw
+        .input_cache_read
+        .as_deref()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&v| v >= 0.0)
+        .map(|v| v * 1_000_000.0);
+    let cache_write_per_m = raw
+        .input_cache_write
+        .as_deref()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&v| v >= 0.0)
+        .map(|v| v * 1_000_000.0);
+    Some(Pricing {
+        input_per_m,
+        output_per_m,
+        cache_read_per_m,
+        cache_write_per_m,
+        audio_input_per_m: None,
+        audio_output_per_m: None,
+        image_per_unit: None,
+        video_per_sec: None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -899,10 +945,17 @@ fn parse_openrouter(body: &str) -> Result<Models, ProviderError> {
                         .iter()
                         .any(|kind| kind == "file" || kind == "pdf")
                 }),
+                audio: input
+                    .as_ref()
+                    .map(|modalities| modalities.iter().any(|kind| kind == "audio")),
+                video: input
+                    .as_ref()
+                    .map(|modalities| modalities.iter().any(|kind| kind == "video")),
                 structured_output: model
                     .supported_parameters
                     .map(|params| params.iter().any(|param| param == "structured_outputs")),
                 decision: is_decision.then(DecisionCapabilities::default),
+                pricing: parse_openrouter_pricing(model.pricing),
                 ..Capabilities::default()
             };
             (model.id, capabilities)
@@ -925,6 +978,15 @@ fn parse_google(body: &str) -> Result<Models, ProviderError> {
                 .to_owned();
             let caps = if id.starts_with("gemini-decision") {
                 decision_capabilities_for(DecisionDialect::Gemini)
+            } else if id.starts_with("gemini-") {
+                Capabilities {
+                    image: Some(true),
+                    document: Some(true),
+                    audio: Some(true),
+                    video: Some(true),
+                    structured_output: Some(true),
+                    ..Capabilities::default()
+                }
             } else {
                 Capabilities::default()
             };

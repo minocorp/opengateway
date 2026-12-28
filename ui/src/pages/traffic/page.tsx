@@ -19,7 +19,7 @@ import { StatCard, StatGrid } from "@/components/stat-card";
 import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { timeLabels } from "@/lib/axis";
-import { axisSeconds, clock, compact, count, day, percent, seconds } from "@/lib/format";
+import { axisSeconds, clock, compact, count, day, percent, seconds, usd } from "@/lib/format";
 import { useMobile } from "@/lib/use-mobile";
 
 import { Breakdown } from "./breakdown";
@@ -110,7 +110,13 @@ function TrafficBodyView({ body }: { body: TrafficBody }) {
       <StatGrid>
         <StatCard label="Requests" value={count(body.totals.requests)} />
         <StatCard label="Tokens" value={compact(tokens)} />
+        <StatCard
+          label="API spend"
+          value={usd(body.totals.cost_usd)}
+          delta={body.totals.estimated_value_usd > 0 ? `~${usd(body.totals.estimated_value_usd)} sub` : undefined}
+        />
         <StatCard label="Latency p50" value={seconds(body.totals.p50_ms)} />
+        <StatCard label="TTFT p50" value={seconds(body.totals.ttft_p50_ms)} />
         <StatCard
           label="Error rate"
           value={percent(body.totals.requests ? body.totals.errors / body.totals.requests : null, 1)}

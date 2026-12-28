@@ -13,6 +13,7 @@ use proto::reject::Rejection;
 use serde::{Deserialize, Serialize};
 
 use crate::id::AccountId;
+use crate::pricing::Pricing;
 
 pub(crate) use overrides::Overrides;
 
@@ -281,6 +282,10 @@ pub(crate) struct Capabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) document: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) structured_output: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) unsupported: Vec<String>,
@@ -292,6 +297,8 @@ pub(crate) struct Capabilities {
     pub(crate) route: Route,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) decision: Option<DecisionCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pricing: Option<Pricing>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +402,8 @@ impl Capabilities {
                     Feature::Fast => fast = true,
                     Feature::ImageInput
                     | Feature::DocumentInput
+                    | Feature::AudioInput
+                    | Feature::VideoInput
                     | Feature::StructuredOutput
                     | Feature::StrictTools
                     | Feature::CustomTools
@@ -431,6 +440,8 @@ impl Capabilities {
             Feature::Fast => flag(self.fast),
             Feature::ImageInput => flag(self.image),
             Feature::DocumentInput => flag(self.document),
+            Feature::AudioInput => flag(self.audio),
+            Feature::VideoInput => flag(self.video),
             Feature::StructuredOutput => flag(self.structured_output),
             Feature::StrictTools
             | Feature::CustomTools
@@ -461,6 +472,8 @@ pub(crate) fn feature_name(feature: Feature) -> &'static str {
         Feature::Fast => "fast",
         Feature::ImageInput => "image",
         Feature::DocumentInput => "document",
+        Feature::AudioInput => "audio",
+        Feature::VideoInput => "video",
         Feature::StructuredOutput => "structured_output",
         Feature::StrictTools => "strict_tools",
         Feature::CustomTools => "custom_tools",
@@ -481,6 +494,8 @@ pub(crate) fn rejection(feature: Feature) -> Rejection {
         }
         Feature::ImageInput => Rejection::ImageBlock,
         Feature::DocumentInput => Rejection::DocumentBlock,
+        Feature::AudioInput => Rejection::AudioBlock,
+        Feature::VideoInput => Rejection::VideoBlock,
         Feature::StructuredOutput | Feature::StrictTools => Rejection::StructuredOutputs,
         Feature::MidConversationSystem => Rejection::MidConvSystem,
         Feature::Thinking(ThinkingKind::Disabled)

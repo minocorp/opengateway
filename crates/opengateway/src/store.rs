@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::{Account, Block, Secret, State};
 use crate::catalog::{Capabilities, Catalog};
 use crate::id::{AccountId, KeyId, Name};
+use crate::policy::KeyPolicy;
 use crate::provider::{Kind, Method, Provider, Scope, Usage};
 
 mod history;
@@ -36,11 +37,24 @@ pub(crate) struct Store {
     conn: Connection,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct KeyRow {
     pub(crate) id: KeyId,
     pub(crate) name: String,
+    pub(crate) policy: KeyPolicy,
+    pub(crate) expires_at: Option<i64>,
     pub(crate) created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResourceRow {
+    pub(crate) resource_id: String,
+    pub(crate) kind: String,
+    pub(crate) account_id: AccountId,
+    pub(crate) key_id: Option<KeyId>,
+    pub(crate) model: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) expires_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,7 +73,7 @@ pub(crate) struct AccountUse {
     pub(crate) output: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct LogRow {
     pub(crate) id: i64,
     pub(crate) ts: i64,
@@ -69,6 +83,7 @@ pub(crate) struct LogRow {
     pub(crate) session: Option<String>,
     pub(crate) api: String,
     pub(crate) model: String,
+    pub(crate) requested_model: Option<String>,
     pub(crate) account_id: Option<AccountId>,
     pub(crate) account: Option<String>,
     pub(crate) account_deleted: bool,
@@ -80,6 +95,11 @@ pub(crate) struct LogRow {
     pub(crate) cache_read: Option<i64>,
     pub(crate) cache_write: Option<i64>,
     pub(crate) output: Option<i64>,
+    pub(crate) reasoning_tokens: Option<i64>,
+    pub(crate) ttft_ms: Option<i64>,
+    pub(crate) cost_usd: Option<f64>,
+    pub(crate) estimated_value_usd: Option<f64>,
+    pub(crate) cache_status: Option<String>,
     pub(crate) duration_ms: i64,
 }
 
@@ -102,6 +122,7 @@ pub(super) const LOG_SELECT: &str = "
     l.session,
     l.api,
     l.model,
+    l.requested_model,
     l.account_id,
     COALESCE(a.name, l.account_name),
     CASE WHEN a.deleted_at IS NOT NULL OR (l.account_id IS NULL AND l.account_name IS NOT NULL) THEN 1 ELSE 0 END,
@@ -113,6 +134,11 @@ pub(super) const LOG_SELECT: &str = "
     l.cache_read,
     l.cache_write,
     l.output,
+    l.reasoning_tokens,
+    l.ttft_ms,
+    l.cost_usd,
+    l.estimated_value_usd,
+    l.cache_status,
     l.duration_ms
 ";
 
@@ -486,57 +512,93 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_key(&self, id: &KeyId, name: &Name, hash: &str, at: i64) -> Result<()> {
+        self.insert_key_with_policy(id, name, hash, &KeyPolicy::default(), None, at)
+    }
+
+    pub(crate) fn insert_key_with_policy(
+        &self,
+        id: &KeyId,
+        name: &Name,
+        hash: &str,
+        policy: &KeyPolicy,
+        expires_at: Option<i64>,
+        at: i64,
+    ) -> Result<()> {
+        let policy_json = (!policy.is_empty())
+            .then(|| serde_json::to_string(policy))
+            .transpose()?;
         self.conn.execute(
-            "INSERT INTO keys (id, name, hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id.as_str(), name.as_str(), hash, at],
+            "INSERT INTO keys (id, name, hash, policy, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id.as_str(),
+                name.as_str(),
+                hash,
+                policy_json,
+                expires_at,
+                at
+            ],
         )?;
         Ok(())
     }
 
-    pub(crate) fn key_by_hash(&self, hash: &str) -> Result<Option<(KeyId, String)>> {
-        Ok(self
-            .conn
+    pub(crate) fn update_key_policy(
+        &self,
+        id: &KeyId,
+        policy: &KeyPolicy,
+        expires_at: Option<i64>,
+    ) -> Result<bool> {
+        let policy_json = (!policy.is_empty())
+            .then(|| serde_json::to_string(policy))
+            .transpose()?;
+        Ok(self.conn.execute(
+            "UPDATE keys SET policy = ?2, expires_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id.as_str(), policy_json, expires_at],
+        )? > 0)
+    }
+
+    pub(crate) fn key_record_by_hash(&self, hash: &str) -> Result<Option<KeyRow>> {
+        self.conn
             .query_row(
-                "SELECT id, name FROM keys WHERE hash = ?1 AND deleted_at IS NULL",
+                "SELECT id, name, policy, expires_at, created_at
+                 FROM keys
+                 WHERE hash = ?1 AND deleted_at IS NULL",
                 [hash],
-                |row| Ok((KeyId::from_stored(row.get(0)?), row.get(1)?)),
+                read_key,
             )
-            .optional()?)
+            .optional()?
+            .transpose()
     }
 
     pub(crate) fn keys(&self) -> Result<Vec<KeyRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, created_at
+            "SELECT id, name, policy, expires_at, created_at
              FROM keys
              WHERE deleted_at IS NULL
              ORDER BY created_at, id",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(KeyRow {
-                id: KeyId::from_stored(row.get(0)?),
-                name: row.get(1)?,
-                created_at: row.get(2)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = stmt.query_map([], read_key)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     pub(crate) fn key(&self, id: &KeyId) -> Result<Option<KeyRow>> {
-        Ok(self
-            .conn
+        self.conn
             .query_row(
-                "SELECT id, name, created_at FROM keys WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT id, name, policy, expires_at, created_at
+                 FROM keys
+                 WHERE id = ?1 AND deleted_at IS NULL",
                 [id.as_str()],
-                |row| {
-                    Ok(KeyRow {
-                        id: KeyId::from_stored(row.get(0)?),
-                        name: row.get(1)?,
-                        created_at: row.get(2)?,
-                    })
-                },
+                read_key,
             )
-            .optional()?)
+            .optional()?
+            .transpose()
     }
 
     pub(crate) fn resolve_key(&self, ident: &str) -> Result<Option<KeyRow>> {
@@ -544,20 +606,16 @@ impl Store {
         if let Some(key) = self.key(&id)? {
             return Ok(Some(key));
         }
-        Ok(self
-            .conn
+        self.conn
             .query_row(
-                "SELECT id, name, created_at FROM keys WHERE name = ?1 AND deleted_at IS NULL",
+                "SELECT id, name, policy, expires_at, created_at
+                 FROM keys
+                 WHERE name = ?1 AND deleted_at IS NULL",
                 [ident],
-                |row| {
-                    Ok(KeyRow {
-                        id: KeyId::from_stored(row.get(0)?),
-                        name: row.get(1)?,
-                        created_at: row.get(2)?,
-                    })
-                },
+                read_key,
             )
-            .optional()?)
+            .optional()?
+            .transpose()
     }
 
     pub(crate) fn revoke_key(&self, id: &KeyId, at: i64) -> Result<bool> {
@@ -568,12 +626,82 @@ impl Store {
         )? > 0)
     }
 
+    pub(crate) fn key_spend_since(&self, since: i64) -> Result<Vec<(KeyId, f64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key_id, COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0)
+             FROM log
+             WHERE ts >= ?1 AND key_id IS NOT NULL
+             GROUP BY key_id",
+        )?;
+        let rows = stmt.query_map([since], |row| {
+            Ok((KeyId::from_stored(row.get(0)?), row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn upsert_resource(&self, row: &ResourceRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO resources (resource_id, kind, account_id, key_id, model, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (kind, resource_id) DO UPDATE SET
+                 account_id = excluded.account_id,
+                 key_id = excluded.key_id,
+                 model = excluded.model,
+                 expires_at = excluded.expires_at",
+            params![
+                row.resource_id,
+                row.kind,
+                row.account_id.as_str(),
+                row.key_id.as_ref().map(KeyId::as_str),
+                row.model,
+                row.created_at,
+                row.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn lookup_resource(
+        &self,
+        kind: &str,
+        resource_id: &str,
+    ) -> Result<Option<ResourceRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT resource_id, kind, account_id, key_id, model, created_at, expires_at
+                 FROM resources
+                 WHERE kind = ?1 AND resource_id = ?2",
+                params![kind, resource_id],
+                |row| {
+                    Ok(ResourceRow {
+                        resource_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        account_id: AccountId::from_stored(row.get(2)?),
+                        key_id: row.get::<_, Option<String>>(3)?.map(KeyId::from_stored),
+                        model: row.get(4)?,
+                        created_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn delete_resource(&self, kind: &str, resource_id: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM resources WHERE kind = ?1 AND resource_id = ?2",
+            params![kind, resource_id],
+        )? > 0)
+    }
+
     pub(crate) fn insert_log(&self, row: &LogRow) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO log (ts, key_id, key_name, session, api, model, account_id, account_name,
-                              reason, status, error, note,
-                              input, cache_read, cache_write, output, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO log (ts, key_id, key_name, session, api, model, requested_model,
+                              account_id, account_name, reason, status, error, note,
+                              input, cache_read, cache_write, output, reasoning_tokens,
+                              ttft_ms, cost_usd, estimated_value_usd, cache_status, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 row.ts,
                 row.key_id.as_ref().map(KeyId::as_str),
@@ -581,6 +709,7 @@ impl Store {
                 row.session,
                 row.api,
                 row.model,
+                row.requested_model,
                 row.account_id.as_ref().map(AccountId::as_str),
                 row.account,
                 row.reason,
@@ -591,6 +720,11 @@ impl Store {
                 row.cache_read,
                 row.cache_write,
                 row.output,
+                row.reasoning_tokens,
+                row.ttft_ms,
+                row.cost_usd,
+                row.estimated_value_usd,
+                row.cache_status,
                 row.duration_ms,
             ],
         )?;
@@ -942,6 +1076,27 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<Result<Account>> {
     })())
 }
 
+fn read_key(row: &Row<'_>) -> rusqlite::Result<Result<KeyRow>> {
+    let id = KeyId::from_stored(row.get(0)?);
+    let name: String = row.get(1)?;
+    let policy_raw: Option<String> = row.get(2)?;
+    let expires_at: Option<i64> = row.get(3)?;
+    let created_at: i64 = row.get(4)?;
+    Ok((|| {
+        let policy = match policy_raw {
+            Some(text) if !text.trim().is_empty() => serde_json::from_str(&text)?,
+            Some(_) | None => KeyPolicy::default(),
+        };
+        Ok(KeyRow {
+            id,
+            name,
+            policy,
+            expires_at,
+            created_at,
+        })
+    })())
+}
+
 pub(super) fn read_log(row: &Row<'_>) -> rusqlite::Result<LogRow> {
     Ok(LogRow {
         id: row.get(0)?,
@@ -952,18 +1107,24 @@ pub(super) fn read_log(row: &Row<'_>) -> rusqlite::Result<LogRow> {
         session: row.get(5)?,
         api: row.get(6)?,
         model: row.get(7)?,
-        account_id: row.get::<_, Option<String>>(8)?.map(AccountId::from_stored),
-        account: row.get(9)?,
-        account_deleted: row.get::<_, i64>(10)? != 0,
-        reason: row.get(11)?,
-        status: row.get(12)?,
-        error: row.get(13)?,
-        note: row.get(14)?,
-        input: row.get(15)?,
-        cache_read: row.get(16)?,
-        cache_write: row.get(17)?,
-        output: row.get(18)?,
-        duration_ms: row.get(19)?,
+        requested_model: row.get(8)?,
+        account_id: row.get::<_, Option<String>>(9)?.map(AccountId::from_stored),
+        account: row.get(10)?,
+        account_deleted: row.get::<_, i64>(11)? != 0,
+        reason: row.get(12)?,
+        status: row.get(13)?,
+        error: row.get(14)?,
+        note: row.get(15)?,
+        input: row.get(16)?,
+        cache_read: row.get(17)?,
+        cache_write: row.get(18)?,
+        output: row.get(19)?,
+        reasoning_tokens: row.get(20)?,
+        ttft_ms: row.get(21)?,
+        cost_usd: row.get(22)?,
+        estimated_value_usd: row.get(23)?,
+        cache_status: row.get(24)?,
+        duration_ms: row.get(25)?,
     })
 }
 
@@ -1902,5 +2063,126 @@ mod tests {
         let loaded = store.account(&id).unwrap().unwrap();
         assert_eq!(loaded.usage_error.as_deref(), Some("timeout"));
         assert_eq!(loaded.usage_error_at, Some(500));
+    }
+
+    #[test]
+    fn migrates_v2_database_to_v3_preserving_rows() {
+        let path = db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    secret TEXT,
+                    state TEXT NOT NULL DEFAULT 'active',
+                    inactive_reason TEXT,
+                    usage TEXT,
+                    usage_at INTEGER,
+                    usage_error TEXT,
+                    usage_error_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    deleted_at INTEGER
+                );
+                CREATE TABLE account_blocks (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    scope TEXT NOT NULL,
+                    reset_at INTEGER,
+                    reason TEXT,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, scope)
+                );
+                CREATE TABLE keys (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    hash TEXT UNIQUE,
+                    created_at INTEGER NOT NULL,
+                    deleted_at INTEGER
+                );
+                CREATE TABLE catalog (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    model TEXT NOT NULL,
+                    caps TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, model)
+                );
+                CREATE TABLE log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    key_id TEXT REFERENCES keys(id),
+                    key_name TEXT,
+                    session TEXT,
+                    api TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    account_id TEXT REFERENCES accounts(id),
+                    account_name TEXT,
+                    reason TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    error TEXT,
+                    note TEXT,
+                    input INTEGER,
+                    cache_read INTEGER,
+                    cache_write INTEGER,
+                    output INTEGER,
+                    duration_ms INTEGER NOT NULL
+                );
+                CREATE TABLE usage_history (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    at INTEGER NOT NULL,
+                    used REAL NOT NULL,
+                    reset_at INTEGER
+                );
+                CREATE TABLE meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                INSERT INTO accounts VALUES (
+                    'acc_r', 'acct-v2', 'openai', 'key',
+                    '{\"type\":\"key\",\"key\":\"k\"}',
+                    'active', NULL, NULL, NULL, NULL, NULL, 100, NULL
+                );
+                INSERT INTO keys VALUES ('key_v2', 'laptop', 'deadbeef', 100, NULL);
+                INSERT INTO log (ts, key_id, key_name, api, model, reason, status, input, output, duration_ms)
+                VALUES (200, 'key_v2', 'laptop', 'chat', 'gpt-5', 'new', 200, 10, 5, 42);
+                PRAGMA user_version = 2;
+                ",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let keys = store.keys().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "laptop");
+        assert!(keys[0].policy.is_empty());
+        assert_eq!(keys[0].expires_at, None);
+
+        let logs = store.log_after(0, 10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].model, "gpt-5");
+        assert_eq!(logs[0].cost_usd, None);
+
+        let acc = AccountId::from_stored("acc_r".to_owned());
+        store
+            .upsert_resource(&ResourceRow {
+                kind: "file".to_owned(),
+                resource_id: "file-1".to_owned(),
+                account_id: acc.clone(),
+                key_id: Some(keys[0].id.clone()),
+                model: None,
+                created_at: 300,
+                expires_at: None,
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .lookup_resource("file", "file-1")
+                .unwrap()
+                .map(|r| r.account_id),
+            Some(acc)
+        );
     }
 }

@@ -101,7 +101,7 @@ pub(crate) fn router_with_events(
         .route("/models/refresh", post(models::refresh))
         .route("/keys", get(keys::list).post(keys::create))
         .route("/keys/issued/{id}/done", post(keys::done))
-        .route("/keys/{id}", delete(keys::revoke))
+        .route("/keys/{id}", delete(keys::revoke).patch(keys::update))
         .route_layer(middleware::from_fn_with_state(web.clone(), auth::require));
 
     let api = Router::new()

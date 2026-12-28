@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 use super::{Capabilities, DecisionCapabilities, Route};
 use crate::id::AccountId;
+use crate::pricing::Pricing;
 use crate::provider::Provider;
 
 type ScopePatches = BTreeMap<String, Patch>;
@@ -35,6 +36,7 @@ struct Patch {
     video: Option<bool>,
     json_state: Option<bool>,
     web_grounding: Option<bool>,
+    pricing: Option<Pricing>,
 }
 
 impl Overrides {
@@ -137,6 +139,14 @@ impl Patch {
         set(&mut caps.fast, self.fast, "fast", &mut touched);
         set(&mut caps.image, self.image, "image", &mut touched);
         set(&mut caps.document, self.document, "document", &mut touched);
+        set(&mut caps.audio, self.audio, "audio", &mut touched);
+        set(&mut caps.video, self.video, "video", &mut touched);
+        set(
+            &mut caps.pricing,
+            self.pricing.clone(),
+            "pricing",
+            &mut touched,
+        );
         set(
             &mut caps.structured_output,
             self.structured_output,
@@ -149,14 +159,12 @@ impl Patch {
         }
         let has_decision_fields = self.max_questions.is_some()
             || self.question_types.is_some()
-            || self.audio.is_some()
-            || self.video.is_some()
             || self.json_state.is_some()
             || self.web_grounding.is_some();
         if self.decision == Some(false) {
             caps.decision = None;
             touched.push("decision");
-        } else if self.decision == Some(true) || has_decision_fields {
+        } else if self.decision == Some(true) || has_decision_fields || caps.decision.is_some() {
             let dec = caps
                 .decision
                 .get_or_insert_with(DecisionCapabilities::default);
@@ -173,8 +181,12 @@ impl Patch {
                 dec.question_types.clone_from(types);
                 touched.push("question_types");
             }
-            set(&mut dec.audio, self.audio, "audio", &mut touched);
-            set(&mut dec.video, self.video, "video", &mut touched);
+            if let Some(audio) = self.audio {
+                dec.audio = Some(audio);
+            }
+            if let Some(video) = self.video {
+                dec.video = Some(video);
+            }
             set(
                 &mut dec.json_state,
                 self.json_state,

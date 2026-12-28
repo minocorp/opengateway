@@ -231,7 +231,7 @@ fn decode_system(
         .into_iter()
         .map(|block| match block {
             Block::Part(part @ Part::Text(_)) => Ok(part),
-            Block::Part(Part::Image(_) | Part::Document(_))
+            Block::Part(Part::Image(_) | Part::Document(_) | Part::Audio(_) | Part::Video(_))
             | Block::Reasoning(_)
             | Block::ToolCall(_)
             | Block::ToolResult(_) => Err(Rejection::unsupported("system block must be text")),
@@ -286,7 +286,7 @@ fn assistant_items(blocks: Vec<Block>) -> Result<Vec<Item>, Rejection> {
     for block in blocks {
         match block {
             Block::Part(part @ Part::Text(_)) => parts.push(part),
-            Block::Part(Part::Image(_) | Part::Document(_)) => {
+            Block::Part(Part::Image(_) | Part::Document(_) | Part::Audio(_) | Part::Video(_)) => {
                 return Err(Rejection::unsupported("media in assistant message"));
             }
             Block::Reasoning(reasoning) => {
@@ -311,7 +311,7 @@ fn system_items(blocks: Vec<Block>) -> Result<Vec<Item>, Rejection> {
     for block in blocks {
         match block {
             Block::Part(part @ Part::Text(_)) => parts.push(part),
-            Block::Part(Part::Image(_) | Part::Document(_))
+            Block::Part(Part::Image(_) | Part::Document(_) | Part::Audio(_) | Part::Video(_))
             | Block::Reasoning(_)
             | Block::ToolCall(_)
             | Block::ToolResult(_) => {

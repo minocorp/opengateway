@@ -1,8 +1,8 @@
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use super::Peek;
 use super::flexible::{Flexible, items};
+use super::{Peek, ResourceKind, ResourceRef};
 use crate::codec::DecodeError;
 use crate::features::{Feature, Features};
 use crate::ir::Effort;
@@ -15,7 +15,7 @@ struct Request {
     prompt_cache_key: Option<String>,
     max_tokens: Option<IgnoredAny>,
     max_completion_tokens: Option<IgnoredAny>,
-    temperature: Option<IgnoredAny>,
+    temperature: Option<f64>,
     top_p: Option<IgnoredAny>,
     stop: Option<Flexible<IgnoredAny>>,
     user: Option<IgnoredAny>,
@@ -56,6 +56,12 @@ struct Message {
 struct Part {
     #[serde(rename = "type")]
     kind: Option<String>,
+    file: Option<FileRef>,
+}
+
+#[derive(Deserialize)]
+struct FileRef {
+    file_id: Option<String>,
 }
 
 pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
@@ -94,6 +100,7 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
             _ => {}
         }
     }
+    let mut resource_refs = Vec::new();
     let mut leading = true;
     for message in &request.messages {
         if matches!(message.role.as_str(), "system" | "developer") {
@@ -106,7 +113,16 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
         for part in items(message.content.as_ref()) {
             match part.kind.as_deref() {
                 Some("image_url") => features.insert(Feature::ImageInput),
-                Some("file") => features.insert(Feature::DocumentInput),
+                Some("file") => {
+                    features.insert(Feature::DocumentInput);
+                    if let Some(id) = part.file.as_ref().and_then(|f| f.file_id.as_ref()) {
+                        resource_refs.push(ResourceRef {
+                            kind: ResourceKind::OpenAiFile,
+                            id: id.clone(),
+                        });
+                    }
+                }
+                Some("input_audio") => features.insert(Feature::AudioInput),
                 _ => {}
             }
         }
@@ -119,5 +135,7 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
         cache_ttl: None,
         features,
         claude_code_identity: false,
+        temperature: request.temperature,
+        resource_refs,
     })
 }

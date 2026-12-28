@@ -72,6 +72,7 @@ pub(crate) struct Query<'a> {
     pub(crate) billing: BillingFilter,
     pub(crate) features: &'a Features,
     pub(crate) pinned: Option<&'a AccountId>,
+    pub(crate) required_account: Option<&'a AccountId>,
     pub(crate) skip: &'a [AccountId],
     pub(crate) now: i64,
 }
@@ -83,6 +84,11 @@ pub(crate) fn select(
 ) -> Result<Choice, NoCandidate> {
     let serving: Vec<&Account> = accounts
         .iter()
+        .filter(|a| {
+            query
+                .required_account
+                .is_none_or(|required| &a.id == required)
+        })
         .filter(|a| {
             catalog
                 .get(&a.id, query.model)
@@ -376,6 +382,7 @@ mod tests {
             billing: BillingFilter::Any,
             features,
             pinned,
+            required_account: None,
             skip,
             now: 0,
         }

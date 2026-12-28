@@ -160,6 +160,8 @@ fn encode_system(parts: &[Part]) -> Result<String, Rejection> {
             }
             Part::Image(_) => return Err(Rejection::ImageBlock),
             Part::Document(_) => return Err(Rejection::DocumentBlock),
+            Part::Audio(_) => return Err(Rejection::AudioBlock),
+            Part::Video(_) => return Err(Rejection::VideoBlock),
         }
     }
     Ok(out)
@@ -331,8 +333,12 @@ fn extract_parts(parts: &[Part]) -> Result<ExtractedParts<'_>, Rejection> {
             Part::Image(Media::Base64 { media_type, data }) => {
                 images.push((data.as_str(), media_type.as_str()));
             }
-            Part::Image(Media::Url(_)) => return Err(Rejection::ImageBlock),
+            Part::Image(Media::Url(_) | Media::FileRef { .. }) => {
+                return Err(Rejection::ImageBlock);
+            }
             Part::Document(_) => return Err(Rejection::DocumentBlock),
+            Part::Audio(_) => return Err(Rejection::AudioBlock),
+            Part::Video(_) => return Err(Rejection::VideoBlock),
         }
     }
     Ok((text, images))
@@ -354,9 +360,10 @@ fn encode_reasoning(reasoning: &Reasoning) -> (Option<&str>, Option<&str>, Optio
             signature_type.as_deref(),
         ),
         Origin::Anthropic { signature } => (thinking, Some(signature.as_str()), None),
-        Origin::AnthropicRedacted { .. } | Origin::OpenAi { .. } | Origin::Plain => {
-            (thinking, None, None)
-        }
+        Origin::AnthropicRedacted { .. }
+        | Origin::OpenAi { .. }
+        | Origin::Gemini { .. }
+        | Origin::Plain => (thinking, None, None),
     }
 }
 

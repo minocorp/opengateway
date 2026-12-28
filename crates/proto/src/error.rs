@@ -54,7 +54,7 @@ impl ErrorBody {
                 });
                 sse::frame(Some("error"), &event.to_string())
             }
-            Api::Chat => sse::frame(None, &self.value(api).to_string()),
+            Api::Chat | Api::Gemini => sse::frame(None, &self.value(api).to_string()),
         }
     }
 
@@ -75,6 +75,25 @@ impl ErrorBody {
                 }
                 json!({ "error": error })
             }
+            Api::Gemini => json!({
+                "error": {
+                    "code": self.status,
+                    "message": self.message,
+                    "status": self.google_status(),
+                }
+            }),
+        }
+    }
+
+    fn google_status(&self) -> &'static str {
+        match self.kind {
+            ErrorKind::InvalidRequest => "INVALID_ARGUMENT",
+            ErrorKind::Authentication => "UNAUTHENTICATED",
+            ErrorKind::Permission => "PERMISSION_DENIED",
+            ErrorKind::NotFound => "NOT_FOUND",
+            ErrorKind::RateLimit | ErrorKind::UsageLimit => "RESOURCE_EXHAUSTED",
+            ErrorKind::Overloaded => "UNAVAILABLE",
+            ErrorKind::Server => "INTERNAL",
         }
     }
 

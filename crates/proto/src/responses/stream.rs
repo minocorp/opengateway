@@ -441,6 +441,7 @@ impl StreamEncoder {
             Event::ToolArgumentsDelta { index, json } => {
                 self.arguments_delta(*index, json, &mut out);
             }
+            Event::Media { .. } => {}
             Event::BlockStop { index } => self.block_stop(*index, &mut out),
             Event::Usage(usage) => self.usage = Some(*usage),
             Event::Stop(stop) => self.stop = Some(*stop),
@@ -537,6 +538,7 @@ impl StreamEncoder {
                 };
                 (id, Content::Text(String::new()), item)
             }
+            Block::Media => return,
             Block::Reasoning => {
                 let id = item_id("rs", output);
                 let item = OutputItem::Reasoning {

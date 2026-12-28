@@ -6,9 +6,9 @@ use super::{Error, Result};
 use crate::clock;
 use crate::id::{AccountId, KeyId};
 
-pub(super) const LATEST_VERSION: i64 = 2;
+pub(super) const LATEST_VERSION: i64 = 3;
 
-const SCHEMA_V2: &str = "
+const SCHEMA_V3: &str = "
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS keys (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     hash TEXT UNIQUE,
+    policy TEXT,
+    expires_at INTEGER,
     created_at INTEGER NOT NULL,
     deleted_at INTEGER
 );
@@ -62,6 +64,7 @@ CREATE TABLE IF NOT EXISTS log (
     session TEXT,
     api TEXT NOT NULL,
     model TEXT NOT NULL,
+    requested_model TEXT,
     account_id TEXT REFERENCES accounts(id),
     account_name TEXT,
     reason TEXT NOT NULL,
@@ -72,6 +75,11 @@ CREATE TABLE IF NOT EXISTS log (
     cache_read INTEGER,
     cache_write INTEGER,
     output INTEGER,
+    reasoning_tokens INTEGER,
+    ttft_ms INTEGER,
+    cost_usd REAL,
+    estimated_value_usd REAL,
+    cache_status TEXT,
     duration_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS log_ts ON log (ts);
@@ -87,6 +95,18 @@ CREATE TABLE IF NOT EXISTS usage_history (
     reset_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS usage_history_window ON usage_history (account_id, label, at);
+
+CREATE TABLE IF NOT EXISTS resources (
+    resource_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    key_id TEXT REFERENCES keys(id),
+    model TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    PRIMARY KEY (kind, resource_id)
+);
+CREATE INDEX IF NOT EXISTS resources_account ON resources (account_id);
 
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -212,6 +232,10 @@ pub(super) fn run(conn: &mut Connection) -> Result<()> {
     }
     if version == 1 {
         migrate_v1_to_v2(conn)?;
+        version = 2;
+    }
+    if version == 2 {
+        migrate_v2_to_v3(conn)?;
     }
     Ok(())
 }
@@ -226,7 +250,7 @@ fn init_latest(conn: &mut Connection) -> Result<()> {
     if version >= LATEST_VERSION {
         return Ok(());
     }
-    tx.execute_batch(SCHEMA_V2)?;
+    tx.execute_batch(SCHEMA_V3)?;
     tx.pragma_update(None, "user_version", LATEST_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -243,6 +267,38 @@ fn migrate_v1_to_v2(conn: &mut Connection) -> Result<()> {
          ALTER TABLE accounts ADD COLUMN usage_error_at INTEGER;",
     )?;
     tx.pragma_update(None, "user_version", 2_i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version >= 3 {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "ALTER TABLE keys ADD COLUMN policy TEXT;
+         ALTER TABLE keys ADD COLUMN expires_at INTEGER;
+         ALTER TABLE log ADD COLUMN requested_model TEXT;
+         ALTER TABLE log ADD COLUMN ttft_ms INTEGER;
+         ALTER TABLE log ADD COLUMN reasoning_tokens INTEGER;
+         ALTER TABLE log ADD COLUMN cost_usd REAL;
+         ALTER TABLE log ADD COLUMN estimated_value_usd REAL;
+         ALTER TABLE log ADD COLUMN cache_status TEXT;
+         CREATE TABLE IF NOT EXISTS resources (
+             resource_id TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+             key_id TEXT REFERENCES keys(id),
+             model TEXT,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER,
+             PRIMARY KEY (kind, resource_id)
+         );
+         CREATE INDEX IF NOT EXISTS resources_account ON resources (account_id);",
+    )?;
+    tx.pragma_update(None, "user_version", 3_i64)?;
     tx.commit()?;
     Ok(())
 }

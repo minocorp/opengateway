@@ -265,6 +265,7 @@ impl StreamEncoder {
                     );
                 }
             }
+            Event::Media { .. } => {}
             Event::BlockStop { index } => {
                 if self.open_for(*index).is_some() {
                     self.close_open(&mut out);
@@ -365,6 +366,7 @@ impl StreamEncoder {
                 );
                 OpenBlock::Tool
             }
+            Block::Media => return,
             Block::Reasoning => OpenBlock::Reasoning {
                 opened: false,
                 redacted: false,
@@ -461,6 +463,7 @@ impl StreamEncoder {
                 other @ (Origin::AnthropicRedacted { .. }
                 | Origin::OpenAi { .. }
                 | Origin::Devin { .. }
+                | Origin::Gemini { .. }
                 | Origin::Plain) => envelope::seal(&other),
             };
             emit(

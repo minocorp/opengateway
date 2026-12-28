@@ -378,7 +378,8 @@ impl Kind {
                 | Provider::Together,
                 _,
             ) => &[Api::Messages, Api::Responses, Api::Chat],
-            (Provider::Zai | Provider::Google | Provider::Cerebras, _) => &[Api::Chat],
+            (Provider::Google, _) => &[Api::Gemini, Api::Chat],
+            (Provider::Zai | Provider::Cerebras, _) => &[Api::Chat],
             (Provider::Moonshot | Provider::Alibaba, _) => &[Api::Messages, Api::Chat],
             (
                 Provider::Devin
@@ -514,8 +515,8 @@ impl Kind {
             (Provider::Deepseek, _) => "https://api.deepseek.com",
             // https://docs.grok.com/developers/rest-api-reference/inference/responses
             (Provider::Xai, _) => "https://api.x.ai",
-            // https://aistudio.google.com/docs/openai
-            (Provider::Google, _) => "https://generativelanguage.googleapis.com/v1beta/openai",
+            // https://ai.google.dev/api
+            (Provider::Google, _) => "https://generativelanguage.googleapis.com",
             // https://docs.mistral.ai/api/endpoint/chat
             (Provider::Mistral, _) => "https://api.mistral.ai",
             // https://console.groq.com/docs/overview
@@ -546,14 +547,12 @@ impl Kind {
                 Api::Responses,
             ) => "/responses",
             (
-                Provider::OpenAi
-                | Provider::Copilot
-                | Provider::Deepseek
-                | Provider::Google
-                | Provider::Groq,
+                Provider::OpenAi | Provider::Copilot | Provider::Deepseek | Provider::Groq,
                 _,
                 Api::Chat,
             ) => "/chat/completions",
+            (Provider::Google, _, Api::Chat) => "/v1beta/openai/chat/completions",
+            (Provider::Google, _, Api::Gemini) => "/v1beta/models",
             // OpenCode Console: https://opencode.ai/docs/console/models/
             // MiniMax: https://platform.minimax.io/docs/api-reference/text-anthropic-api
             // DeepSeek: https://api-docs.deepseek.com/api/create-message/
@@ -578,14 +577,10 @@ impl Kind {
     pub(crate) fn models_path(self) -> Option<&'static str> {
         match (self.provider, self.method) {
             (Provider::Anthropic, _) => Some("/v1/models?limit=1000"),
-            (
-                Provider::OpenAi
-                | Provider::Copilot
-                | Provider::Deepseek
-                | Provider::Google
-                | Provider::Groq,
-                _,
-            ) => Some("/models"),
+            (Provider::OpenAi | Provider::Copilot | Provider::Deepseek | Provider::Groq, _) => {
+                Some("/models")
+            }
+            (Provider::Google, _) => Some("/v1beta/openai/models"),
             (Provider::Devin, _) => Some(devin::CLI_MODEL_CONFIGS_PATH),
             (Provider::Alibaba, Method::Key) => Some("/compatible-mode/v1/models"),
             // Alibaba Coding Plan does not expose a models listing API.
@@ -608,6 +603,23 @@ impl Kind {
                 _,
             ) => Some("/v1/models"),
         }
+    }
+
+    pub(crate) fn apply_auth_for_api(
+        self,
+        api: Api,
+        secret: &str,
+        account_id: Option<&str>,
+        headers: &mut HeaderMap,
+    ) {
+        headers.remove(X_GOOG_API_KEY);
+        if self.provider == Provider::Google && api == Api::Gemini {
+            headers.remove(AUTHORIZATION);
+            headers.remove(X_API_KEY);
+            insert(headers, X_GOOG_API_KEY, secret);
+            return;
+        }
+        self.apply_auth(secret, account_id, headers);
     }
 
     pub(crate) fn apply_auth(
@@ -1107,7 +1119,10 @@ mod tests {
             kind(Provider::Xai, Method::Key).apis(),
             [Api::Responses, Api::Chat]
         );
-        assert_eq!(kind(Provider::Google, Method::Key).apis(), [Api::Chat]);
+        assert_eq!(
+            kind(Provider::Google, Method::Key).apis(),
+            [Api::Gemini, Api::Chat]
+        );
         assert_eq!(
             kind(Provider::Mistral, Method::Key).apis(),
             [Api::Responses, Api::Chat]

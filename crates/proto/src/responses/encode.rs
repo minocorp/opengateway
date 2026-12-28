@@ -110,7 +110,9 @@ pub fn encode_response(response: &Response) -> Bytes {
                             text: text.clone(),
                             annotations: Vec::new(),
                         }),
-                        Part::Image(_) | Part::Document(_) => None,
+                        Part::Image(_) | Part::Document(_) | Part::Audio(_) | Part::Video(_) => {
+                            None
+                        }
                     })
                     .collect(),
                 status: Some("completed".to_owned()),
@@ -251,7 +253,11 @@ pub fn encode_request(request: &Request, options: &EncodeOptions) -> EncodeResul
             .iter()
             .filter_map(|part| match part {
                 Part::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
-                Part::Text(_) | Part::Image(_) | Part::Document(_) => None,
+                Part::Text(_)
+                | Part::Image(_)
+                | Part::Document(_)
+                | Part::Audio(_)
+                | Part::Video(_) => None,
             })
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -417,6 +423,8 @@ fn developer_message(parts: &[Part]) -> Result<InputItem<'_>, Rejection> {
             Part::Text(text) => Ok(InputPart::InputText { text }),
             Part::Image(_) => Err(Rejection::ImageBlock),
             Part::Document(_) => Err(Rejection::DocumentBlock),
+            Part::Audio(_) => Err(Rejection::AudioBlock),
+            Part::Video(_) => Err(Rejection::VideoBlock),
         })
         .collect::<Result<_, _>>()?;
     Ok(InputItem::Message {
@@ -470,6 +478,8 @@ fn output_part(part: &Part) -> Result<InputPart<'_>, Rejection> {
         Part::Text(text) => Ok(InputPart::OutputText { text }),
         Part::Image(_) => Err(Rejection::ImageBlock),
         Part::Document(_) => Err(Rejection::DocumentBlock),
+        Part::Audio(_) => Err(Rejection::AudioBlock),
+        Part::Video(_) => Err(Rejection::VideoBlock),
     }
 }
 
@@ -477,11 +487,11 @@ fn input_part(part: &Part) -> Result<InputPart<'_>, Rejection> {
     match part {
         Part::Text(text) => Ok(InputPart::InputText { text }),
         Part::Image(media) => Ok(InputPart::InputImage {
-            image_url: media_url(media),
+            image_url: media_url(media)?,
         }),
         Part::Document(document) => match &document.media {
             Media::Base64 { .. } => Ok(InputPart::InputFile {
-                file_data: Some(media_url(&document.media)),
+                file_data: Some(media_url(&document.media)?),
                 file_url: None,
                 filename: Some(document.title.as_deref().ok_or(Rejection::DocumentBlock)?),
             }),
@@ -490,14 +500,18 @@ fn input_part(part: &Part) -> Result<InputPart<'_>, Rejection> {
                 file_url: Some(url),
                 filename: document.title.as_deref(),
             }),
+            Media::FileRef { .. } => Err(Rejection::DocumentBlock),
         },
+        Part::Audio(_) => Err(Rejection::AudioBlock),
+        Part::Video(_) => Err(Rejection::VideoBlock),
     }
 }
 
-fn media_url(media: &Media) -> String {
+fn media_url(media: &Media) -> Result<String, Rejection> {
     match media {
-        Media::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
-        Media::Url(url) => url.clone(),
+        Media::Base64 { media_type, data } => Ok(format!("data:{media_type};base64,{data}")),
+        Media::Url(url) => Ok(url.clone()),
+        Media::FileRef { .. } => Err(Rejection::unsupported("file_id")),
     }
 }
 

@@ -15,6 +15,7 @@ use super::{Web, error_json, failure, field_error, origin};
 use crate::clock;
 use crate::id::{KeyId, Name};
 use crate::ops;
+use crate::policy::{self, KeyPolicy};
 use crate::store::Point;
 
 const DAY: i64 = 86_400;
@@ -42,6 +43,11 @@ struct KeySummary {
     idle_days: Option<i64>,
     requests_30d: i64,
     tokens_30d: i64,
+    cost_30d_usd: f64,
+    spend_today_usd: f64,
+    spend_month_usd: f64,
+    policy: KeyPolicy,
+    expires_at: Option<i64>,
     last_model: Option<String>,
     daily: Vec<i64>,
 }
@@ -51,6 +57,20 @@ pub(super) struct CreateRequest {
     name: String,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    policy: KeyPolicy,
+    #[serde(default)]
+    expires_in: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdateRequest {
+    #[serde(default)]
+    policy: KeyPolicy,
+    #[serde(default)]
+    expires_in: Option<String>,
+    #[serde(default)]
+    clear_expires: bool,
 }
 
 #[derive(Serialize)]
@@ -82,15 +102,19 @@ struct ActionResult {
 
 pub(super) async fn list(State(web): State<Web>, ctx: Ctx, headers: HeaderMap) -> Response {
     let since = ctx.zone.day_start(ctx.now) - (UNUSED_DAYS - 1) * DAY;
+    let day_since = policy::day_start(ctx.now);
+    let month_since = policy::month_start(ctx.now);
     let loaded = ops::with_store(&web.0.home, move |store| {
         Ok((
             store.keys()?,
             store.key_last_used()?,
             store.log_points(since)?,
+            store.key_spend_since(day_since)?,
+            store.key_spend_since(month_since)?,
         ))
     })
     .await;
-    let (keys, last_used, points) = match loaded {
+    let (keys, last_used, points, day_spend, month_spend) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => return failure(&error),
     };
@@ -116,6 +140,15 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx, headers: HeaderMap) -
                 .iter()
                 .map(|point| point.input + point.cache_read + point.cache_write + point.output)
                 .sum();
+            let cost_30d_usd: f64 = mine.iter().map(|point| point.cost_usd).sum();
+            let spend_today_usd = day_spend
+                .iter()
+                .find(|(id, _)| *id == key.id)
+                .map_or(0.0, |(_, usd)| *usd);
+            let spend_month_usd = month_spend
+                .iter()
+                .find(|(id, _)| *id == key.id)
+                .map_or(0.0, |(_, usd)| *usd);
             let idle_since = last.unwrap_or(key.created_at);
             let idle_days =
                 (ctx.now - idle_since > UNUSED_DAYS * DAY).then(|| (ctx.now - idle_since) / DAY);
@@ -127,6 +160,11 @@ pub(super) async fn list(State(web): State<Web>, ctx: Ctx, headers: HeaderMap) -
                 idle_days,
                 requests_30d: i64::try_from(mine.len()).unwrap_or(i64::MAX),
                 tokens_30d: tokens,
+                cost_30d_usd,
+                spend_today_usd,
+                spend_month_usd,
+                policy: key.policy,
+                expires_at: key.expires_at,
                 last_model: mine.last().map(|point| point.model.clone()),
                 daily: days,
             }
@@ -175,9 +213,31 @@ pub(super) async fn create(
             "Enter the http or https address clients use to reach OpenGateway.",
         );
     }
+    let now = clock::now();
+    let expires_at = match body.expires_in.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => match policy::parse_duration_secs(raw) {
+            Some(secs) => Some(now.saturating_add(secs)),
+            None => {
+                return field_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "expires_in",
+                    "Use a duration like 30d, 24h, or 90m.",
+                );
+            }
+        },
+        _ => None,
+    };
+    let key_policy = body.policy;
     let (key_name, base) = (name.clone(), url.clone());
     let issued = ops::with_store(&web.0.home, move |store| {
-        Ok(ops::key::create(store, &key_name, &base, clock::now()))
+        Ok(ops::key::create_with_policy(
+            store,
+            &key_name,
+            &base,
+            &key_policy,
+            expires_at,
+            now,
+        ))
     })
     .await;
     let issued = match issued {
@@ -240,6 +300,52 @@ pub(super) async fn done(State(web): State<Web>, Path(id): Path<String>) -> Resp
         None => "Done.".to_owned(),
     };
     Json(ActionResult { message }).into_response()
+}
+
+pub(super) async fn update(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateRequest>,
+) -> Response {
+    let key_id = KeyId::from_stored(id);
+    let lookup_id = key_id.clone();
+    let existing = match ops::with_store(&web.0.home, move |store| store.key(&lookup_id)).await {
+        Ok(Some(key)) => key,
+        Ok(None) => return error_json(StatusCode::NOT_FOUND, "key not found"),
+        Err(error) => return failure(&error),
+    };
+    let now = clock::now();
+    let expires_at = if body.clear_expires {
+        None
+    } else if let Some(raw) = body.expires_in.as_deref().map(str::trim)
+        && !raw.is_empty()
+    {
+        match policy::parse_duration_secs(raw) {
+            Some(secs) => Some(now.saturating_add(secs)),
+            None => {
+                return field_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "expires_in",
+                    "Use a duration like 30d, 24h, or 90m.",
+                );
+            }
+        }
+    } else {
+        existing.expires_at
+    };
+    let updated_policy = body.policy;
+    match ops::with_store(&web.0.home, move |store| {
+        store.update_key_policy(&key_id, &updated_policy, expires_at)
+    })
+    .await
+    {
+        Ok(true) => Json(ActionResult {
+            message: format!("Updated {}.", existing.name),
+        })
+        .into_response(),
+        Ok(false) => error_json(StatusCode::NOT_FOUND, "key not found"),
+        Err(error) => failure(&error),
+    }
 }
 
 pub(super) async fn revoke(State(web): State<Web>, Path(id): Path<String>) -> Response {

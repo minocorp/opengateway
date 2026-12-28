@@ -73,6 +73,7 @@ impl Tap {
             Api::Messages => self.observe_messages(frame),
             Api::Responses => self.observe_responses(frame),
             Api::Chat => self.observe_chat(frame),
+            Api::Gemini => self.observe_gemini(&frame.data),
         }
     }
 
@@ -120,6 +121,18 @@ impl Tap {
         }
     }
 
+    fn observe_gemini(&mut self, text: &str) {
+        let Ok(parsed) = serde_json::from_str::<GeminiBody>(text) else {
+            return;
+        };
+        if let Some(usage) = parsed.usage_metadata {
+            self.usage = Some(usage.normalize());
+        }
+        if parsed.error.is_some() {
+            self.record_error(text);
+        }
+    }
+
     fn observe_body(&mut self, body: &[u8]) {
         let Ok(text) = std::str::from_utf8(body) else {
             return;
@@ -147,6 +160,7 @@ impl Tap {
                     self.record_error(text);
                 }
             }
+            Api::Gemini => self.observe_gemini(text),
         }
     }
 
@@ -278,4 +292,35 @@ struct ChatChunk {
 struct OpenAiBody {
     usage: Option<OpenAiUsage>,
     error: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiBody {
+    usage_metadata: Option<GeminiUsage>,
+    error: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct GeminiUsage {
+    #[serde(rename = "promptTokenCount", default)]
+    prompt: u64,
+    #[serde(rename = "cachedContentTokenCount", default)]
+    cached: u64,
+    #[serde(rename = "candidatesTokenCount", default)]
+    candidates: u64,
+    #[serde(rename = "thoughtsTokenCount")]
+    thoughts: Option<u64>,
+}
+
+impl GeminiUsage {
+    fn normalize(&self) -> Usage {
+        Usage {
+            input_uncached: self.prompt.saturating_sub(self.cached),
+            cache_read: self.cached,
+            cache_write: 0,
+            output: self.candidates,
+            reasoning: self.thoughts,
+        }
+    }
 }
