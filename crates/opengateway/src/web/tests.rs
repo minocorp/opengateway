@@ -822,3 +822,78 @@ async fn quota_refresh_fills_overview_capacity() {
     assert_eq!(after["capacity"][0]["accounts"], 1);
     assert_eq!(after["capacity"][0]["windows"].as_array().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn admin_keys_api_creates_lists_and_patches_policy() {
+    let home = temp_home();
+    let router = app(&home);
+    let cookie = sign_in(&router, &home).await;
+
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/admin/api/keys",
+        Some(&cookie),
+        Some(json!({
+            "name": "ci-bot",
+            "url": "http://127.0.0.1:8787",
+            "expires_in": "7d",
+            "policy": {
+                "models": ["claude-*", "gemini-2.5-*"],
+                "billing": "api",
+                "rpm": 30,
+                "daily_budget_usd": 5.0
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let key_id = created["key_id"].as_str().unwrap().to_owned();
+
+    let (status, _, body) =
+        send(&router, Method::GET, "/admin/api/keys", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let row = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == key_id)
+        .unwrap();
+    assert_eq!(row["policy"]["models"], json!(["claude-*", "gemini-2.5-*"]));
+    assert_eq!(row["policy"]["billing"], "api");
+    assert_eq!(row["policy"]["rpm"], 30);
+    assert_eq!(row["policy"]["daily_budget_usd"], 5.0);
+    assert!(row["expires_at"].as_i64().is_some());
+
+    let (status, _, body) = send(
+        &router,
+        Method::PATCH,
+        &format!("/admin/api/keys/{key_id}"),
+        Some(&cookie),
+        Some(json!({
+            "policy": {
+                "models": ["gpt-5*"],
+                "rpm": 120
+            },
+            "clear_expires": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, _, body) =
+        send(&router, Method::GET, "/admin/api/keys", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let row = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == key_id)
+        .unwrap();
+    assert_eq!(row["policy"]["models"], json!(["gpt-5*"]));
+    assert_eq!(row["policy"]["rpm"], 120);
+    assert!(row["expires_at"].is_null());
+}

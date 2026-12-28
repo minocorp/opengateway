@@ -1,4 +1,6 @@
 pub(crate) mod decision;
+pub(crate) mod media;
+pub(crate) mod realtime;
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -19,12 +21,16 @@ use proto::{Api, EncodeOptions, MaxTokensField, Note, ir, sse};
 use serde_json::Value;
 
 use crate::account::{Account, Secret, State};
+use crate::cache::NewEntry;
 use crate::catalog::{Capabilities, Support};
+use crate::clock;
 use crate::codec::{self, StreamDecoder, StreamEncoder};
+use crate::pricing::{self, Pricing};
 use crate::provider::{Limit, Method, Provider, devin, limit_signal, usage_from_headers};
 use crate::rewrite::{ResolvedRule, Rewrites};
 use crate::serve::App;
 use crate::store::LogRow;
+use crate::telemetry::{SpanRecord, now_unix_nanos};
 
 const PING_EVERY: Duration = Duration::from_secs(15);
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
@@ -36,6 +42,7 @@ pub(crate) struct Target<'a> {
     pub(crate) effort_override: Option<Effort>,
     pub(crate) session: Option<&'a str>,
     pub(crate) affinity: &'a str,
+    pub(crate) can_retry_5xx: bool,
 }
 
 pub(crate) struct Inbound<'a> {
@@ -49,12 +56,26 @@ pub(crate) struct Inbound<'a> {
 pub(crate) enum Outcome {
     Limited(Limit),
     Unauthorized,
+    RetryableServerError(String),
     Done(Response<Body>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CacheWriteSpec {
+    pub(crate) cache_key: String,
+    pub(crate) api: String,
+    pub(crate) model: String,
+    pub(crate) ttl_secs: u64,
+    pub(crate) is_stream: bool,
 }
 
 pub(crate) struct Trace {
     pub(crate) row: LogRow,
     pub(crate) started: Instant,
+    pub(crate) started_unix_nanos: u64,
+    pub(crate) operation: &'static str,
+    pub(crate) fallback: bool,
+    pub(crate) cache_write: Option<CacheWriteSpec>,
     pub(crate) gateway_headers: Vec<(HeaderName, String)>,
 }
 
@@ -93,8 +114,15 @@ pub(crate) async fn forward(
     let notes: Vec<&str> = prepared.notes.iter().map(|note| note.as_str()).collect();
     if !notes.is_empty() {
         let joined = notes.join("; ");
-        trace.row.note = Some(joined.clone());
-        trace.gateway_headers.push((X_OPENGATEWAY_NOTE, joined));
+        trace.row.note = Some(match trace.row.note.take() {
+            Some(existing) => format!("{existing}; {joined}"),
+            None => joined.clone(),
+        });
+        let header_val = trace.row.note.clone().unwrap_or(joined);
+        trace
+            .gateway_headers
+            .retain(|(name, _)| name != X_OPENGATEWAY_NOTE);
+        trace.gateway_headers.push((X_OPENGATEWAY_NOTE, header_val));
     }
     let request = app
         .http()
@@ -104,6 +132,12 @@ pub(crate) async fn forward(
     let response = match request.send().await {
         Ok(response) => response,
         Err(error) => {
+            if target.can_retry_5xx {
+                return Outcome::RetryableServerError(format!(
+                    "{} unreachable: {error}",
+                    target.account.name
+                ));
+            }
             let body = ErrorBody::new(
                 502,
                 ErrorKind::Server,
@@ -133,6 +167,13 @@ pub(crate) async fn forward(
         if let Some(limit) = limit_signal(kind, status.as_u16(), &headers, json.as_ref()) {
             return Outcome::Limited(limit);
         }
+        if target.can_retry_5xx && matches!(status.as_u16(), 502 | 503 | 529) {
+            return Outcome::RetryableServerError(format!(
+                "{} returned {}",
+                target.account.name,
+                status.as_u16()
+            ));
+        }
         trace.row.status = status.as_u16();
         trace.row.error = Some(excerpt(&bytes));
         let response = if prepared.relay {
@@ -147,11 +188,15 @@ pub(crate) async fn forward(
             );
             error_response(inbound.api, &body, &trace)
         };
+        record_finished_span(app, Some(target.account), &trace, None, 0.0);
         app.log(finish_row(trace.row, trace.started));
         return Outcome::Done(response);
     }
     if let Some(usage) = usage_from_headers(kind, &headers) {
-        app.record_usage(&target.account.id, usage);
+        app.record_usage(target.account, usage);
+    }
+    if headers.contains_key(header::SET_COOKIE) {
+        trace.cache_write = None;
     }
     trace.row.status = status.as_u16();
     let client_stream = inbound.peek.stream;
@@ -189,7 +234,7 @@ pub(crate) async fn forward(
             inbound.api,
             upstream_api,
             response,
-            target.account,
+            target,
             &prepared.wrapped_custom_tools,
             trace,
         )
@@ -200,7 +245,7 @@ pub(crate) async fn forward(
             inbound.api,
             upstream_api,
             response,
-            target.account,
+            target,
             &prepared.wrapped_custom_tools,
             trace,
         )
@@ -247,8 +292,10 @@ fn adapt_target(
     if caps.fast == Some(false) {
         unsupported.insert(Feature::Fast);
     }
-    if matches!(upstream, UpstreamKind::Messages | UpstreamKind::Devin)
-        || caps.support(Feature::MidConversationSystem) == Support::No
+    if matches!(
+        upstream,
+        UpstreamKind::Messages | UpstreamKind::Gemini | UpstreamKind::Devin
+    ) || caps.support(Feature::MidConversationSystem) == Support::No
     {
         unsupported.insert(Feature::MidConversationSystem);
     }
@@ -290,6 +337,7 @@ fn upstream_kind(api: Api) -> UpstreamKind {
         Api::Messages => UpstreamKind::Messages,
         Api::Responses => UpstreamKind::Responses,
         Api::Chat => UpstreamKind::Chat,
+        Api::Gemini => UpstreamKind::Gemini,
     }
 }
 
@@ -307,7 +355,8 @@ fn prepare_devin(
             "devin account has no devin credential",
         ));
     };
-    let decoded = codec::decode_request(inbound.api, inbound.body)?;
+    let decoded =
+        codec::decode_request(inbound.api, target.model, inbound.peek.stream, inbound.body)?;
     let mut request = decoded.request;
     let mut notes = decoded.notes;
     if request.effort.is_none() {
@@ -377,17 +426,23 @@ fn prepare_api(
     rule: &ResolvedRule,
 ) -> Result<Prepared, Rejection> {
     let account = target.account;
-    let url = format!(
-        "{}{}",
-        base_url(account),
-        path_for(account, upstream, inbound.path)
-    );
-    let mut headers = HeaderMap::new();
     let (upstream_model, route_notes) =
         target
             .caps
             .route
             .resolve_or_adapt(target.model, None, false, None);
+    let url = format!(
+        "{}{}",
+        base_url(account),
+        path_for(
+            account,
+            upstream,
+            inbound.path,
+            upstream_model,
+            inbound.peek.stream,
+        )
+    );
+    let mut headers = HeaderMap::new();
     let identity = rule
         .identity
         .unwrap_or_else(|| account.kind.identity_policy());
@@ -395,7 +450,8 @@ fn prepare_api(
     // Meeting the identity means re-encoding, and count_tokens rejects the generation fields every
     // encoded body carries, such as max_tokens.
     // https://platform.claude.com/docs/en/api/messages/count_tokens
-    let counts_tokens = inbound.path.ends_with("/count_tokens");
+    let counts_tokens =
+        inbound.path.ends_with("/count_tokens") || inbound.path.ends_with(":countTokens");
     let identity_met = counts_tokens || identity.satisfied_by(inbound.peek);
     let has_unsupported_soft = target
         .caps
@@ -412,11 +468,16 @@ fn prepare_api(
         && !has_unsupported_soft;
     let (body, notes, wrapped_custom_tools) = if relay {
         copy_request_headers(inbound.headers, &mut headers);
-        let body = proto::passthrough::splice_model(inbound.body, upstream_model)
-            .map_err(|error| Rejection::unsupported(error.to_string()))?;
+        let body = if upstream == Api::Gemini {
+            inbound.body.clone()
+        } else {
+            proto::passthrough::splice_model(inbound.body, upstream_model)
+                .map_err(|error| Rejection::unsupported(error.to_string()))?
+        };
         (body, route_notes, BTreeSet::new())
     } else {
-        let decoded = codec::decode_request(inbound.api, inbound.body)?;
+        let decoded =
+            codec::decode_request(inbound.api, target.model, inbound.peek.stream, inbound.body)?;
         let mut request = decoded.request;
         let mut notes = decoded.notes;
         upstream_model.clone_into(&mut request.model);
@@ -459,7 +520,8 @@ fn prepare_api(
         .kind
         .apply_request_headers(upstream, target.affinity, &mut headers);
     rule.apply_headers(&mut headers);
-    account.kind.apply_auth(
+    account.kind.apply_auth_for_api(
+        upstream,
         account.secret.bearer(),
         account.secret.account_id(),
         &mut headers,
@@ -495,6 +557,7 @@ pub(crate) fn parse_api(value: &str) -> Option<Api> {
         "messages" => Some(Api::Messages),
         "responses" => Some(Api::Responses),
         "chat" => Some(Api::Chat),
+        "gemini" => Some(Api::Gemini),
         _ => None,
     }
 }
@@ -503,7 +566,7 @@ pub(crate) fn parse_custom_api(value: &str) -> bool {
     parse_api(value).is_some() || proto::decision::DecisionDialect::parse_custom(value).is_some()
 }
 
-fn base_url(account: &Account) -> String {
+pub(crate) fn base_url(account: &Account) -> String {
     match &account.secret {
         Secret::Custom { url, .. } => url.trim_end_matches('/').to_owned(),
         Secret::Devin { .. } => devin::server_url(&account.secret).to_owned(),
@@ -515,7 +578,19 @@ fn base_url(account: &Account) -> String {
     }
 }
 
-fn path_for(account: &Account, upstream: Api, inbound_path: &str) -> String {
+fn path_for(
+    account: &Account,
+    upstream: Api,
+    inbound_path: &str,
+    upstream_model: &str,
+    stream: bool,
+) -> String {
+    if upstream == Api::Gemini {
+        if inbound_path.ends_with(":countTokens") {
+            return format!("/v1beta/models/{upstream_model}:countTokens");
+        }
+        return Api::gemini_path(upstream_model, stream);
+    }
     let path = match &account.secret {
         Secret::Custom { .. } => upstream.path(),
         Secret::Oauth { .. }
@@ -535,7 +610,9 @@ const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version
 pub(crate) const X_OPENGATEWAY_ACCOUNT: HeaderName =
     HeaderName::from_static("x-opengateway-account");
 pub(crate) const X_OPENGATEWAY_REASON: HeaderName = HeaderName::from_static("x-opengateway-reason");
-const X_OPENGATEWAY_NOTE: HeaderName = HeaderName::from_static("x-opengateway-note");
+pub(crate) const X_OPENGATEWAY_MODEL: HeaderName = HeaderName::from_static("x-opengateway-model");
+pub(crate) const X_OPENGATEWAY_CACHE: HeaderName = HeaderName::from_static("x-opengateway-cache");
+pub(crate) const X_OPENGATEWAY_NOTE: HeaderName = HeaderName::from_static("x-opengateway-note");
 
 const DROPPED_REQUEST_HEADERS: [&str; 12] = [
     "host",
@@ -563,10 +640,13 @@ const DROPPED_RESPONSE_HEADERS: [&str; 8] = [
     "content-length",
 ];
 
-fn copy_request_headers(from: &HeaderMap, to: &mut HeaderMap) {
+pub(crate) fn copy_request_headers(from: &HeaderMap, to: &mut HeaderMap) {
     for (name, value) in from {
         let lower = name.as_str();
-        if !DROPPED_REQUEST_HEADERS.contains(&lower) && lower != "x-api-key" {
+        if !DROPPED_REQUEST_HEADERS.contains(&lower)
+            && lower != "x-api-key"
+            && lower != "x-goog-api-key"
+        {
             to.append(name, value.clone());
         }
     }
@@ -643,6 +723,7 @@ fn finish_error(app: &App, api: Api, body: &ErrorBody, mut trace: Trace) -> Resp
     trace.row.status = body.status;
     trace.row.error = Some(body.message.clone());
     let response = error_response(api, body, &trace);
+    record_finished_span(app, None, &trace, None, 0.0);
     app.log(finish_row(trace.row, trace.started));
     response
 }
@@ -672,7 +753,77 @@ fn apply_usage(row: &mut LogRow, usage: Option<ir::Usage>) {
         row.cache_read = to_i64(usage.cache_read);
         row.cache_write = to_i64(usage.cache_write);
         row.output = to_i64(usage.output);
+        row.reasoning_tokens = usage.reasoning.and_then(to_i64);
     }
+}
+
+pub(crate) fn apply_cost_and_policy(
+    app: &App,
+    row: &mut LogRow,
+    account: &Account,
+    pricing: Option<&Pricing>,
+    usage: Option<ir::Usage>,
+) {
+    let Some(usage) = usage else {
+        return;
+    };
+    let breakdown = pricing::compute(&row.model, pricing, usage, account.kind.billing());
+    let cost = breakdown.map_or(0.0, |b| b.cost_usd);
+    if let Some(b) = breakdown {
+        row.cost_usd = Some(b.cost_usd);
+        row.estimated_value_usd = b.estimated_value_usd;
+    }
+    if let Some(key_id) = &row.key_id {
+        let tokens = usage.input_total() + usage.output + usage.reasoning.unwrap_or(0);
+        app.record_key_usage(key_id, tokens, cost, clock::now());
+    }
+}
+
+pub(crate) fn record_finished_span(
+    app: &App,
+    account: Option<&Account>,
+    trace: &Trace,
+    usage: Option<ir::Usage>,
+    saved_usd: f64,
+) {
+    let row = &trace.row;
+    let provider = account.map_or("gateway", |a| a.kind.provider().as_str());
+    let billing = account.map_or("none", |a| match a.kind.billing() {
+        crate::provider::Billing::Sub => "sub",
+        crate::provider::Billing::Api => "api",
+    });
+    let u = usage.unwrap_or_default();
+    app.telemetry().record_span(SpanRecord {
+        operation: trace.operation.to_owned(),
+        provider: provider.to_owned(),
+        requested_model: row
+            .requested_model
+            .clone()
+            .unwrap_or_else(|| row.model.clone()),
+        response_model: row.model.clone(),
+        account: row.account.clone().unwrap_or_default(),
+        billing: billing.to_owned(),
+        key: row.key.clone().unwrap_or_default(),
+        api: row.api.clone(),
+        status: row.status,
+        cache_status: row
+            .cache_status
+            .clone()
+            .unwrap_or_else(|| "BYPASS".to_owned()),
+        fallback: trace.fallback,
+        note: row.note.clone(),
+        error: row.error.clone(),
+        input_tokens: u.input_uncached,
+        cache_read_tokens: u.cache_read,
+        cache_write_tokens: u.cache_write,
+        output_tokens: u.output,
+        reasoning_tokens: u.reasoning.unwrap_or(0),
+        cost_usd: row.cost_usd.unwrap_or(0.0),
+        saved_usd,
+        start_unix_nanos: trace.started_unix_nanos,
+        end_unix_nanos: now_unix_nanos(),
+        ttft_ms: row.ttft_ms.and_then(|v| u64::try_from(v).ok()),
+    });
 }
 
 fn translate_error(
@@ -741,13 +892,21 @@ fn passthrough(
         copy_response_headers(headers, map);
     }
     let builder = with_gateway_headers(builder, &trace);
-    let mut finisher = Finisher::new(app, target, trace);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let mut finisher = Finisher::new(app, target, trace, content_type);
     finisher.tap = Some(Tap::new(api, is_event_stream(headers)));
     let stream = futures_util::stream::unfold(
         (response.bytes_stream(), finisher),
         |(mut upstream, mut finisher)| async move {
             match upstream.next().await {
                 Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        finisher.note_chunk(&chunk);
+                    }
                     if let Some(tap) = &mut finisher.tap {
                         tap.push(&chunk);
                     }
@@ -759,6 +918,7 @@ fn passthrough(
                     Some((Err(std::io::Error::other(error)), (upstream, finisher)))
                 }
                 None => {
+                    finisher.completed = true;
                     finisher.finish();
                     None
                 }
@@ -771,28 +931,57 @@ fn passthrough(
 struct Finisher {
     app: App,
     account: Account,
+    pricing: Option<Pricing>,
     trace: Option<Trace>,
     tap: Option<Tap>,
     usage: Option<ir::Usage>,
     error: Option<Value>,
     failure: Option<String>,
+    ttft_ms: Option<i64>,
+    completed: bool,
+    cache_content_type: String,
+    cache_buf: Option<Vec<u8>>,
+    cache_max_bytes: usize,
 }
 
 impl Finisher {
-    fn new(app: &App, target: &Target<'_>, trace: Trace) -> Self {
+    fn new(app: &App, target: &Target<'_>, trace: Trace, content_type: String) -> Self {
+        let max_bytes = usize::try_from(app.cache().config().max_bytes()).unwrap_or(usize::MAX);
+        let cache_buf = trace.cache_write.as_ref().map(|_| Vec::new());
         Self {
             app: app.clone(),
             account: target.account.clone(),
+            pricing: target.caps.pricing.clone(),
             trace: Some(trace),
             tap: None,
             usage: None,
             error: None,
             failure: None,
+            ttft_ms: None,
+            completed: false,
+            cache_content_type: content_type,
+            cache_buf,
+            cache_max_bytes: max_bytes,
+        }
+    }
+
+    fn note_chunk(&mut self, chunk: &[u8]) {
+        if self.ttft_ms.is_none()
+            && let Some(trace) = &self.trace
+        {
+            self.ttft_ms = i64::try_from(trace.started.elapsed().as_millis()).ok();
+        }
+        if let Some(buf) = &mut self.cache_buf {
+            if buf.len().saturating_add(chunk.len()) <= self.cache_max_bytes {
+                buf.extend_from_slice(chunk);
+            } else {
+                self.cache_buf = None;
+            }
         }
     }
 
     fn finish(&mut self) {
-        let Some(trace) = self.trace.take() else {
+        let Some(mut trace) = self.trace.take() else {
             return;
         };
         if let Some(tap) = &mut self.tap {
@@ -800,26 +989,64 @@ impl Finisher {
             self.usage = self.usage.or_else(|| tap.usage());
             self.error = self.error.take().or_else(|| tap.error());
         }
-        let mut row = trace.row;
-        apply_usage(&mut row, self.usage);
+        trace.row.ttft_ms = self.ttft_ms;
+        apply_usage(&mut trace.row, self.usage);
+        apply_cost_and_policy(
+            &self.app,
+            &mut trace.row,
+            &self.account,
+            self.pricing.as_ref(),
+            self.usage,
+        );
         let mut limited = false;
         if let Some(error) = &self.error {
-            row.error = Some(error.to_string().chars().take(300).collect());
+            trace.row.error = Some(error.to_string().chars().take(300).collect());
             if let Some(limit) =
                 limit_signal(self.account.kind, 200, &HeaderMap::new(), Some(error))
             {
                 let reason = describe_limit(&self.account.name, &limit);
                 self.app
                     .record_limit_async(self.account.id.clone(), limit, Some(reason));
-                row.reason = format!("{} (limit mid-stream)", row.reason);
+                trace.row.reason = format!("{} (limit mid-stream)", trace.row.reason);
                 limited = true;
             }
         }
         let failed = self.failure.is_some();
         if let Some(failure) = self.failure.take() {
-            row.error = Some(failure);
+            trace.row.error = Some(failure);
         }
-        self.app.log(finish_row(row, trace.started));
+        if self.completed
+            && !failed
+            && self.error.is_none()
+            && trace.row.status == 200
+            && let Some(spec) = &trace.cache_write
+            && let Some(buf) = self.cache_buf.take()
+            && !buf.is_empty()
+        {
+            let usage = self.usage.unwrap_or_default();
+            let saved_cost = trace
+                .row
+                .cost_usd
+                .filter(|&c| c > 0.0)
+                .or(trace.row.estimated_value_usd)
+                .unwrap_or(0.0);
+            self.app.cache().put(&NewEntry {
+                cache_key: &spec.cache_key,
+                api: &spec.api,
+                model: &spec.model,
+                status: trace.row.status,
+                content_type: &self.cache_content_type,
+                is_stream: spec.is_stream,
+                body: &buf,
+                saved_input_tokens: usage.input_total(),
+                saved_output_tokens: usage.output + usage.reasoning.unwrap_or(0),
+                saved_cost_usd: saved_cost,
+                ttl_secs: spec.ttl_secs,
+                now: clock::now(),
+            });
+        }
+        record_finished_span(&self.app, Some(&self.account), &trace, self.usage, 0.0);
+        self.app.log(finish_row(trace.row, trace.started));
         if limited && self.account.kind.quota_source().can_query() {
             self.app.schedule_quota_refresh(&self.account.id, true);
         } else if !failed
@@ -860,7 +1087,7 @@ fn transcode_stream(
         unwrapper: CustomToolUnwrapper::new(wrapped_custom_tools),
         encoder: StreamEncoder::new(client),
         ticker: tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY),
-        finisher: Finisher::new(app, target, trace),
+        finisher: Finisher::new(app, target, trace, "text/event-stream".to_owned()),
         client,
     };
     let stream = futures_util::stream::unfold(state, |mut state| async move {
@@ -887,7 +1114,13 @@ impl Transcode {
         self.finisher.trace.as_ref()?;
         tokio::select! {
             item = self.upstream.next() => match item {
-                Some(Ok(chunk)) => Some(self.convert(&chunk)),
+                Some(Ok(chunk)) => {
+                    let out = self.convert(&chunk);
+                    if !out.is_empty() {
+                        self.finisher.note_chunk(&out);
+                    }
+                    Some(out)
+                }
                 Some(Err(error)) => {
                     let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream stream failed: {error}"));
                     let mut out = self.encoder.push(&ir::Event::Error(body)).concat();
@@ -897,6 +1130,10 @@ impl Transcode {
                 }
                 None => {
                     let out = self.encoder.finish().concat();
+                    if !out.is_empty() {
+                        self.finisher.note_chunk(&out);
+                    }
+                    self.finisher.completed = true;
                     self.finish(None);
                     Some(Bytes::from(out))
                 }
@@ -927,6 +1164,7 @@ impl Transcode {
                             | ir::Event::ReasoningSummaryDelta { .. }
                             | ir::Event::ReasoningOrigin { .. }
                             | ir::Event::ToolArgumentsDelta { .. }
+                            | ir::Event::Media { .. }
                             | ir::Event::BlockStop { .. }
                             | ir::Event::Stop(_) => {}
                         }
@@ -958,7 +1196,7 @@ async fn collect_stream(
     client: Api,
     upstream: Api,
     response: reqwest::Response,
-    account: &Account,
+    target: &Target<'_>,
     wrapped_custom_tools: &BTreeSet<String>,
     mut trace: Trace,
 ) -> Response<Body> {
@@ -971,6 +1209,9 @@ async fn collect_stream(
             let body = ErrorBody::new(502, ErrorKind::Server, "upstream stream failed");
             return finish_error(app, client, &body, trace);
         };
+        if trace.row.ttft_ms.is_none() && !chunk.is_empty() {
+            trace.row.ttft_ms = i64::try_from(trace.started.elapsed().as_millis()).ok();
+        }
         for frame in parser.push(&chunk) {
             match decoder.push(&frame) {
                 Ok(events) => events.iter().for_each(|event| collector.push(event)),
@@ -986,7 +1227,7 @@ async fn collect_stream(
         Ok(mut response) => {
             unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
-            json_response(app, client, &response, account, trace)
+            json_response(app, client, &response, target, trace)
         }
         Err(error) => {
             let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream stream: {error}"));
@@ -1000,7 +1241,7 @@ async fn translate_body(
     client: Api,
     upstream: Api,
     response: reqwest::Response,
-    account: &Account,
+    target: &Target<'_>,
     wrapped_custom_tools: &BTreeSet<String>,
     mut trace: Trace,
 ) -> Response<Body> {
@@ -1011,11 +1252,11 @@ async fn translate_body(
             return finish_error(app, client, &body, trace);
         }
     };
-    match codec::decode_response(upstream, &bytes) {
+    match codec::decode_response(upstream, target.model, &bytes) {
         Ok(mut response) => {
             unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
-            json_response(app, client, &response, account, trace)
+            json_response(app, client, &response, target, trace)
         }
         Err(error) => {
             let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream body: {error}"));
@@ -1028,8 +1269,8 @@ fn json_response(
     app: &App,
     client: Api,
     response: &ir::Response,
-    account: &Account,
-    trace: Trace,
+    target: &Target<'_>,
+    mut trace: Trace,
 ) -> Response<Body> {
     let builder = with_gateway_headers(
         Response::builder()
@@ -1038,9 +1279,39 @@ fn json_response(
         &trace,
     );
     let body = codec::encode_response(client, response);
+    apply_cost_and_policy(
+        app,
+        &mut trace.row,
+        target.account,
+        target.caps.pricing.as_ref(),
+        Some(response.usage),
+    );
+    if let Some(spec) = &trace.cache_write {
+        let saved_cost = trace
+            .row
+            .cost_usd
+            .filter(|&c| c > 0.0)
+            .or(trace.row.estimated_value_usd)
+            .unwrap_or(0.0);
+        app.cache().put(&NewEntry {
+            cache_key: &spec.cache_key,
+            api: &spec.api,
+            model: &spec.model,
+            status: 200,
+            content_type: "application/json",
+            is_stream: false,
+            body: &body,
+            saved_input_tokens: response.usage.input_total(),
+            saved_output_tokens: response.usage.output + response.usage.reasoning.unwrap_or(0),
+            saved_cost_usd: saved_cost,
+            ttl_secs: spec.ttl_secs,
+            now: clock::now(),
+        });
+    }
+    record_finished_span(app, Some(target.account), &trace, Some(response.usage), 0.0);
     app.log(finish_row(trace.row, trace.started));
-    if account.kind.quota_source().auto_refresh_on_traffic() {
-        app.schedule_quota_refresh(&account.id, false);
+    if target.account.kind.quota_source().auto_refresh_on_traffic() {
+        app.schedule_quota_refresh(&target.account.id, false);
     }
     build(builder, Body::from(body))
 }
@@ -1158,11 +1429,12 @@ fn transcode_devin_stream(
         unwrapper: CustomToolUnwrapper::new(wrapped_custom_tools),
         encoder: StreamEncoder::new(client),
         ticker: tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY),
-        finisher: Finisher::new(app, target, trace),
+        finisher: Finisher::new(app, target, trace, "text/event-stream".to_owned()),
         pending: Vec::new(),
     };
     let head = state.convert_frames(initial);
     if !head.is_empty() {
+        state.finisher.note_chunk(&head);
         state.pending.push(head);
     }
     let stream = futures_util::stream::unfold(state, |mut state| async move {
@@ -1193,7 +1465,13 @@ impl DevinTranscode {
         tokio::select! {
             item = self.upstream.next() => match item {
                 Some(Ok(chunk)) => match self.parser.push(&chunk) {
-                    Ok(frames) => Some(self.convert_frames(frames)),
+                    Ok(frames) => {
+                        let out = self.convert_frames(frames);
+                        if !out.is_empty() {
+                            self.finisher.note_chunk(&out);
+                        }
+                        Some(out)
+                    }
                     Err(error) => {
                         let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream connect frame: {error}"));
                         let mut out = self.encoder.push(&ir::Event::Error(body)).concat();
@@ -1225,6 +1503,10 @@ impl DevinTranscode {
                         }
                     }
                     out.extend(self.encoder.finish().concat());
+                    if !out.is_empty() {
+                        self.finisher.note_chunk(&out);
+                    }
+                    self.finisher.completed = true;
                     self.finish(None);
                     Some(Bytes::from(out))
                 }
@@ -1336,7 +1618,7 @@ async fn collect_devin_stream(
         Ok(mut response) => {
             unwrap_response_custom_tools(&mut response, wrapped_custom_tools);
             apply_usage(&mut trace.row, Some(response.usage));
-            json_response(app, client, &response, target.account, trace)
+            json_response(app, client, &response, target, trace)
         }
         Err(error) => {
             let body = ErrorBody::new(502, ErrorKind::Server, format!("upstream stream: {error}"));
@@ -1351,10 +1633,7 @@ pub(crate) fn describe_limit(account: &str, limit: &Limit) -> String {
         crate::provider::Scope::Family(family) => format!("{family} limit"),
     };
     match limit.reset_at {
-        Some(reset_at) => format!(
-            "{account} {scope}, reset {}",
-            crate::clock::format_utc(reset_at)
-        ),
+        Some(reset_at) => format!("{account} {scope}, reset {}", clock::format_utc(reset_at)),
         None => format!("{account} {scope}"),
     }
 }
@@ -1458,6 +1737,7 @@ mod tests {
             effort_override: None,
             session: Some("sess-1"),
             affinity: "sess-1",
+            can_retry_5xx: false,
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1520,6 +1800,7 @@ mod tests {
             effort_override: None,
             session: None,
             affinity: "og-test",
+            can_retry_5xx: false,
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1594,6 +1875,7 @@ mod tests {
                 effort_override: None,
                 session: Some("sess-1"),
                 affinity: "sess-1",
+                can_retry_5xx: false,
             };
 
             let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1662,6 +1944,7 @@ mod tests {
             effort_override: None,
             session: None,
             affinity: "og-test",
+            can_retry_5xx: false,
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1715,6 +1998,7 @@ mod tests {
             effort_override: None,
             session: None,
             affinity: "og-test",
+            can_retry_5xx: false,
         };
         prepare(&inbound, &target, &Rewrites::default()).unwrap()
     }
@@ -1837,6 +2121,7 @@ mod tests {
             effort_override: None,
             session: None,
             affinity: "og-test",
+            can_retry_5xx: false,
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
@@ -1911,6 +2196,7 @@ mod tests {
             effort_override: None,
             session: None,
             affinity: "og-test",
+            can_retry_5xx: false,
         };
 
         let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();

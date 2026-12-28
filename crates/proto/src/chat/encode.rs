@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use super::types::{
     CallType, Choice, Completion, ContentPart, FileInput, FormatType, FunctionDef, ImageUrl,
-    JsonSchemaDef, Message, MessageRole, OutRequest, ResponseFormat, ResponseMessage,
+    InputAudio, JsonSchemaDef, Message, MessageRole, OutRequest, ResponseFormat, ResponseMessage,
     StreamOptions, StringOrList, ToolCall, ToolCallFunction, ToolChoiceOut, ToolDef, Usage,
 };
 use crate::codec::{EncodeOptions, EncodeResult, Encoded, MaxTokensField, Note};
@@ -359,6 +359,8 @@ fn system_messages(parts: &[Part], messages: &mut Vec<Message>) -> Result<(), Re
             )),
             Part::Image(_) => return Err(Rejection::ImageBlock),
             Part::Document(_) => return Err(Rejection::DocumentBlock),
+            Part::Audio(_) => return Err(Rejection::AudioBlock),
+            Part::Video(_) => return Err(Rejection::VideoBlock),
         }
     }
     Ok(())
@@ -386,6 +388,8 @@ fn text_content(parts: &[Part]) -> Result<StringOrList<ContentPart>, Rejection> 
             Part::Text(text) => texts.push(text.as_str()),
             Part::Image(_) => return Err(Rejection::ImageBlock),
             Part::Document(_) => return Err(Rejection::DocumentBlock),
+            Part::Audio(_) => return Err(Rejection::AudioBlock),
+            Part::Video(_) => return Err(Rejection::VideoBlock),
         }
     }
     Ok(match texts.as_slice() {
@@ -420,26 +424,44 @@ fn user_part(part: &Part) -> Result<ContentPart, Rejection> {
         Part::Text(text) => Ok(ContentPart::Text { text: text.clone() }),
         Part::Image(media) => Ok(ContentPart::ImageUrl {
             image_url: ImageUrl {
-                url: media_url(media),
+                url: media_url(media)?,
                 detail: None,
             },
         }),
         Part::Document(document) => match (&document.media, &document.title) {
             (Media::Base64 { .. }, Some(title)) => Ok(ContentPart::File {
                 file: FileInput {
-                    file_data: Some(media_url(&document.media)),
+                    file_data: Some(media_url(&document.media)?),
                     file_id: None,
                     filename: Some(title.clone()),
                 },
             }),
-            (Media::Base64 { .. }, None) | (Media::Url(_), _) => Err(Rejection::DocumentBlock),
+            (Media::Base64 { .. }, None) | (Media::Url(_) | Media::FileRef { .. }, _) => {
+                Err(Rejection::DocumentBlock)
+            }
         },
+        Part::Audio(Media::Base64 { media_type, data }) => {
+            let format = match media_type.as_str() {
+                "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+                "audio/mpeg" | "audio/mp3" => "mp3",
+                _ => return Err(Rejection::AudioBlock),
+            };
+            Ok(ContentPart::InputAudio {
+                input_audio: InputAudio {
+                    data: data.clone(),
+                    format: format.to_owned(),
+                },
+            })
+        }
+        Part::Audio(Media::Url(_) | Media::FileRef { .. }) => Err(Rejection::AudioBlock),
+        Part::Video(_) => Err(Rejection::VideoBlock),
     }
 }
 
-fn media_url(media: &Media) -> String {
+fn media_url(media: &Media) -> Result<String, Rejection> {
     match media {
-        Media::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
-        Media::Url(url) => url.clone(),
+        Media::Base64 { media_type, data } => Ok(format!("data:{media_type};base64,{data}")),
+        Media::Url(url) => Ok(url.clone()),
+        Media::FileRef { .. } => Err(Rejection::unsupported("file_id")),
     }
 }

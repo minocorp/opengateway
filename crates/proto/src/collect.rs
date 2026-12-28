@@ -28,6 +28,7 @@ struct Slot {
 #[derive(Debug)]
 enum Content {
     Text(String),
+    Media(Option<Part>),
     Reasoning {
         text: String,
         summary: String,
@@ -60,14 +61,14 @@ impl Collector {
                     buffer.push_str(text);
                     true
                 }
-                Content::Reasoning { .. } | Content::Tool { .. } => false,
+                Content::Media(_) | Content::Reasoning { .. } | Content::Tool { .. } => false,
             }),
             Event::ReasoningDelta { index, text } => self.edit(*index, |content| match content {
                 Content::Reasoning { text: buffer, .. } => {
                     buffer.push_str(text);
                     true
                 }
-                Content::Text(_) | Content::Tool { .. } => false,
+                Content::Text(_) | Content::Media(_) | Content::Tool { .. } => false,
             }),
             Event::ReasoningSummaryDelta { index, text } => {
                 self.edit(*index, |content| match content {
@@ -77,7 +78,7 @@ impl Collector {
                         buffer.push_str(text);
                         true
                     }
-                    Content::Text(_) | Content::Tool { .. } => false,
+                    Content::Text(_) | Content::Media(_) | Content::Tool { .. } => false,
                 })
             }
             Event::ReasoningOrigin { index, origin } => {
@@ -86,7 +87,7 @@ impl Collector {
                         *slot = Some(origin.clone());
                         true
                     }
-                    Content::Text(_) | Content::Tool { .. } => false,
+                    Content::Text(_) | Content::Media(_) | Content::Tool { .. } => false,
                 })
             }
             Event::ToolArgumentsDelta { index, json } => {
@@ -95,9 +96,16 @@ impl Collector {
                         arguments.push_str(json);
                         true
                     }
-                    Content::Text(_) | Content::Reasoning { .. } => false,
+                    Content::Text(_) | Content::Media(_) | Content::Reasoning { .. } => false,
                 })
             }
+            Event::Media { index, part } => self.edit(*index, |content| match content {
+                Content::Media(slot) => {
+                    *slot = Some(part.clone());
+                    true
+                }
+                Content::Text(_) | Content::Reasoning { .. } | Content::Tool { .. } => false,
+            }),
             Event::BlockStop { .. } => Ok(()),
             Event::Usage(usage) => {
                 self.usage = *usage;
@@ -142,6 +150,17 @@ impl Collector {
                         parts: vec![Part::Text(text)],
                     }),
                 },
+                Content::Media(Some(part)) => match output.last_mut() {
+                    Some(Item::Message {
+                        role: Role::Assistant,
+                        parts,
+                    }) => parts.push(part),
+                    _ => output.push(Item::Message {
+                        role: Role::Assistant,
+                        parts: vec![part],
+                    }),
+                },
+                Content::Media(None) => {}
                 Content::Reasoning {
                     text,
                     summary,
@@ -187,6 +206,7 @@ impl Collector {
         }
         let content = match block {
             Block::Text => Content::Text(String::new()),
+            Block::Media => Content::Media(None),
             Block::Reasoning => Content::Reasoning {
                 text: String::new(),
                 summary: String::new(),

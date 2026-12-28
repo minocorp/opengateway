@@ -18,6 +18,7 @@ pub enum UpstreamKind {
     Messages,
     Responses,
     Chat,
+    Gemini,
     Devin,
 }
 
@@ -255,6 +256,7 @@ impl CustomToolUnwrapper {
             | Event::ReasoningDelta { .. }
             | Event::ReasoningSummaryDelta { .. }
             | Event::ReasoningOrigin { .. }
+            | Event::Media { .. }
             | Event::Usage(_)
             | Event::Stop(_)
             | Event::Error(_) => vec![event],
@@ -353,7 +355,11 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
                     Part::Text(text) if text.trim().is_empty() => {
                         changed = true;
                     }
-                    other @ (Part::Text(_) | Part::Image(_) | Part::Document(_)) => {
+                    other @ (Part::Text(_)
+                    | Part::Image(_)
+                    | Part::Document(_)
+                    | Part::Audio(_)
+                    | Part::Video(_)) => {
                         relocated.push(other);
                         changed = true;
                     }
@@ -417,7 +423,7 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
     if changed {
         request.system.retain(|part| match part {
             Part::Text(text) => !text.trim().is_empty(),
-            Part::Image(_) | Part::Document(_) => true,
+            Part::Image(_) | Part::Document(_) | Part::Audio(_) | Part::Video(_) => true,
         });
         for item in &mut request.items {
             match item {
@@ -428,7 +434,9 @@ fn adapt_system(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
                 } => {
                     parts.retain(|part| match part {
                         Part::Text(text) => !text.trim().is_empty(),
-                        Part::Image(_) | Part::Document(_) => true,
+                        Part::Image(_) | Part::Document(_) | Part::Audio(_) | Part::Video(_) => {
+                            true
+                        }
                     });
                 }
                 Item::Message {
@@ -638,13 +646,18 @@ fn is_native_reasoning(origin: &Origin, upstream: UpstreamKind) -> bool {
         (UpstreamKind::Messages, Origin::Anthropic { .. } | Origin::AnthropicRedacted { .. })
         | (UpstreamKind::Responses, Origin::OpenAi { .. })
         | (UpstreamKind::Chat, Origin::Plain)
+        | (UpstreamKind::Gemini, Origin::Gemini { .. })
         | (UpstreamKind::Devin, Origin::Devin { .. } | Origin::Plain) => true,
-        (UpstreamKind::Messages, Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Plain)
+        (
+            UpstreamKind::Messages,
+            Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Gemini { .. } | Origin::Plain,
+        )
         | (
             UpstreamKind::Responses,
             Origin::Anthropic { .. }
             | Origin::AnthropicRedacted { .. }
             | Origin::Devin { .. }
+            | Origin::Gemini { .. }
             | Origin::Plain,
         )
         | (
@@ -652,11 +665,23 @@ fn is_native_reasoning(origin: &Origin, upstream: UpstreamKind) -> bool {
             Origin::Anthropic { .. }
             | Origin::AnthropicRedacted { .. }
             | Origin::OpenAi { .. }
-            | Origin::Devin { .. },
+            | Origin::Devin { .. }
+            | Origin::Gemini { .. },
+        )
+        | (
+            UpstreamKind::Gemini,
+            Origin::Anthropic { .. }
+            | Origin::AnthropicRedacted { .. }
+            | Origin::OpenAi { .. }
+            | Origin::Devin { .. }
+            | Origin::Plain,
         )
         | (
             UpstreamKind::Devin,
-            Origin::Anthropic { .. } | Origin::AnthropicRedacted { .. } | Origin::OpenAi { .. },
+            Origin::Anthropic { .. }
+            | Origin::AnthropicRedacted { .. }
+            | Origin::OpenAi { .. }
+            | Origin::Gemini { .. },
         ) => false,
     }
 }
@@ -767,7 +792,7 @@ fn adapt_custom_tools(
 // https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta (schemas.Schema.properties.type)
 fn wire_explicit_schema_types(upstream: UpstreamKind) -> bool {
     match upstream {
-        UpstreamKind::Devin => true,
+        UpstreamKind::Devin | UpstreamKind::Gemini => true,
         UpstreamKind::Messages | UpstreamKind::Responses | UpstreamKind::Chat => false,
     }
 }
@@ -938,6 +963,13 @@ fn wire_efforts(upstream: UpstreamKind) -> &'static [Effort] {
             Effort::High,
             Effort::Xhigh,
         ],
+        UpstreamKind::Gemini => &[
+            Effort::None,
+            Effort::Minimal,
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+        ],
     }
 }
 
@@ -990,7 +1022,7 @@ pub fn nearest_effort(requested: Effort, allowed: &[Effort]) -> Option<Effort> {
 
 fn wire_thinking(upstream: UpstreamKind) -> &'static [ThinkingKind] {
     match upstream {
-        UpstreamKind::Messages => &[
+        UpstreamKind::Messages | UpstreamKind::Gemini => &[
             ThinkingKind::Adaptive,
             ThinkingKind::Enabled,
             ThinkingKind::Disabled,

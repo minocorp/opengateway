@@ -1,21 +1,26 @@
 mod account;
 mod browser;
+mod cache;
 mod catalog;
 mod cli;
 mod clock;
 mod codec;
+mod config;
 mod display;
 mod format;
 mod forward;
 mod home;
 mod id;
 mod ops;
+mod policy;
+mod pricing;
 mod provider;
 mod rewrite;
 mod select;
 mod serve;
 mod session;
 mod store;
+mod telemetry;
 mod tui;
 mod web;
 

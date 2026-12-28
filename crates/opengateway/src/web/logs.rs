@@ -97,6 +97,7 @@ pub(super) struct LogItem {
     pub(super) session: Option<String>,
     pub(super) api: String,
     pub(super) model: String,
+    pub(super) requested_model: Option<String>,
     pub(super) account_id: Option<AccountId>,
     pub(super) account: Option<String>,
     pub(super) account_deleted: bool,
@@ -109,7 +110,12 @@ pub(super) struct LogItem {
     pub(super) cache_read: Option<i64>,
     pub(super) cache_write: Option<i64>,
     pub(super) output: Option<i64>,
+    pub(super) reasoning_tokens: Option<i64>,
     pub(super) duration_ms: i64,
+    pub(super) ttft_ms: Option<i64>,
+    pub(super) cost_usd: Option<f64>,
+    pub(super) estimated_value_usd: Option<f64>,
+    pub(super) cache_status: Option<String>,
 }
 
 impl From<&LogRow> for LogItem {
@@ -123,6 +129,7 @@ impl From<&LogRow> for LogItem {
             session: row.session.clone(),
             api: row.api.clone(),
             model: row.model.clone(),
+            requested_model: row.requested_model.clone(),
             account_id: row.account_id.clone(),
             account: row.account.clone(),
             account_deleted: row.account_deleted,
@@ -135,7 +142,12 @@ impl From<&LogRow> for LogItem {
             cache_read: row.cache_read,
             cache_write: row.cache_write,
             output: row.output,
+            reasoning_tokens: row.reasoning_tokens,
             duration_ms: row.duration_ms,
+            ttft_ms: row.ttft_ms,
+            cost_usd: row.cost_usd,
+            estimated_value_usd: row.estimated_value_usd,
+            cache_status: row.cache_status.clone(),
         }
     }
 }

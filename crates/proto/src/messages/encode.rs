@@ -166,6 +166,8 @@ fn encode_system(parts: &[Part]) -> Result<Vec<BlockOut<'_>>, Rejection> {
             }
             Part::Image(_) => return Err(Rejection::ImageBlock),
             Part::Document(_) => return Err(Rejection::DocumentBlock),
+            Part::Audio(_) => return Err(Rejection::AudioBlock),
+            Part::Video(_) => return Err(Rejection::VideoBlock),
         }
     }
     if let Some(BlockOut::Text { cache_control, .. }) = blocks.last_mut() {
@@ -230,11 +232,13 @@ fn encode_parts(parts: &[Part], text_only: bool) -> Result<Vec<BlockOut<'_>>, Re
             Part::Text(text) => blocks.extend(text_block(text)),
             Part::Image(_) if text_only => return Err(Rejection::ImageBlock),
             Part::Document(_) if text_only => return Err(Rejection::DocumentBlock),
+            Part::Audio(_) => return Err(Rejection::AudioBlock),
+            Part::Video(_) => return Err(Rejection::VideoBlock),
             Part::Image(media) => blocks.push(BlockOut::Image {
-                source: source(media),
+                source: source(media)?,
             }),
             Part::Document(Document { media, title }) => blocks.push(BlockOut::Document {
-                source: source(media),
+                source: source(media)?,
                 title: title.as_deref(),
             }),
         }
@@ -242,10 +246,11 @@ fn encode_parts(parts: &[Part], text_only: bool) -> Result<Vec<BlockOut<'_>>, Re
     Ok(blocks)
 }
 
-fn source(media: &Media) -> SourceOut<'_> {
+fn source(media: &Media) -> Result<SourceOut<'_>, Rejection> {
     match media {
-        Media::Base64 { media_type, data } => SourceOut::Base64 { media_type, data },
-        Media::Url(url) => SourceOut::Url { url },
+        Media::Base64 { media_type, data } => Ok(SourceOut::Base64 { media_type, data }),
+        Media::Url(url) => Ok(SourceOut::Url { url }),
+        Media::FileRef { .. } => Err(Rejection::unsupported("file_id")),
     }
 }
 
@@ -256,7 +261,7 @@ fn encode_reasoning(reasoning: &Reasoning) -> Result<BlockOut<'_>, Rejection> {
             signature: Cow::Borrowed(signature),
         }),
         Origin::AnthropicRedacted { data } => Ok(BlockOut::RedactedThinking { data }),
-        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Plain => {
+        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Gemini { .. } | Origin::Plain => {
             Err(Rejection::ThinkingSignature)
         }
     }
@@ -350,10 +355,12 @@ fn client_reasoning(reasoning: &Reasoning) -> BlockOut<'_> {
             signature: Cow::Borrowed(signature),
         },
         Origin::AnthropicRedacted { data } => BlockOut::RedactedThinking { data },
-        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Plain => BlockOut::Thinking {
-            thinking,
-            signature: Cow::Owned(envelope::seal(&reasoning.origin)),
-        },
+        Origin::OpenAi { .. } | Origin::Devin { .. } | Origin::Gemini { .. } | Origin::Plain => {
+            BlockOut::Thinking {
+                thinking,
+                signature: Cow::Owned(envelope::seal(&reasoning.origin)),
+            }
+        }
     }
 }
 

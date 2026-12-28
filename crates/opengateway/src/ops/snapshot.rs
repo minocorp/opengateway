@@ -6,6 +6,7 @@ use crate::catalog::view::{self, ModelView};
 use crate::clock;
 use crate::id::{AccountId, KeyId};
 use crate::ops::{self, model};
+use crate::policy::KeyPolicy;
 use crate::select::{Choice, NoCandidate};
 use crate::store::{AccountUse, LogRow, LogSummary};
 
@@ -18,6 +19,8 @@ const HEARTBEAT_FRESH_SECS: i64 = 10;
 pub(crate) struct KeyInfo {
     pub(crate) id: KeyId,
     pub(crate) name: String,
+    pub(crate) policy: KeyPolicy,
+    pub(crate) expires_at: Option<i64>,
     pub(crate) created_at: i64,
     pub(crate) last_used: Option<i64>,
 }
@@ -110,6 +113,8 @@ pub(crate) async fn load(home: &Path) -> anyhow::Result<Snapshot> {
                 .map(|(_, at)| *at),
             id: key.id,
             name: key.name,
+            policy: key.policy,
+            expires_at: key.expires_at,
             created_at: key.created_at,
         })
         .collect();

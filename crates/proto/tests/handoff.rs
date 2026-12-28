@@ -142,6 +142,10 @@ fn anthropic_history_hands_off_to_every_upstream() {
                 let encoded = chat::encode_request(&req, &encode_options()).unwrap();
                 assert!(!encoded.body.is_empty());
             }
+            UpstreamKind::Gemini => {
+                let encoded = proto::gemini::encode_request(&req, &encode_options()).unwrap();
+                assert!(!encoded.body.is_empty());
+            }
             UpstreamKind::Devin => {
                 let encoded = encode_devin(&req, &encode_options(), &devin_meta()).unwrap();
                 assert!(!encoded.body.is_empty());
@@ -188,7 +192,9 @@ fn anthropic_unnamed_schema_and_untitled_document_hand_off_to_openai() {
                     .body
             }
             UpstreamKind::Chat => chat::encode_request(&req, &encode_options()).unwrap().body,
-            UpstreamKind::Messages | UpstreamKind::Devin => unreachable!(),
+            UpstreamKind::Messages | UpstreamKind::Gemini | UpstreamKind::Devin => {
+                unreachable!()
+            }
         };
         let value: Value = serde_json::from_slice(&body).unwrap();
         let text = value.to_string();
@@ -271,6 +277,7 @@ fn openai_responses_history_hands_off_to_every_upstream() {
     for upstream in [
         UpstreamKind::Responses,
         UpstreamKind::Chat,
+        UpstreamKind::Gemini,
         UpstreamKind::Devin,
     ] {
         let mut req = decoded.request.clone();
@@ -281,6 +288,9 @@ fn openai_responses_history_hands_off_to_every_upstream() {
             }
             UpstreamKind::Chat => {
                 chat::encode_request(&req, &encode_options()).unwrap();
+            }
+            UpstreamKind::Gemini => {
+                proto::gemini::encode_request(&req, &encode_options()).unwrap();
             }
             UpstreamKind::Devin => {
                 encode_devin(&req, &encode_options(), &devin_meta()).unwrap();
@@ -323,6 +333,7 @@ fn openai_chat_history_hands_off_to_every_upstream() {
         UpstreamKind::Messages,
         UpstreamKind::Responses,
         UpstreamKind::Chat,
+        UpstreamKind::Gemini,
         UpstreamKind::Devin,
     ] {
         let mut req = decoded.request.clone();
@@ -339,6 +350,9 @@ fn openai_chat_history_hands_off_to_every_upstream() {
             }
             UpstreamKind::Chat => {
                 chat::encode_request(&req, &encode_options()).unwrap();
+            }
+            UpstreamKind::Gemini => {
+                proto::gemini::encode_request(&req, &encode_options()).unwrap();
             }
             UpstreamKind::Devin => {
                 encode_devin(&req, &encode_options(), &devin_meta()).unwrap();

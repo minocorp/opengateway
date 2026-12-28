@@ -12,13 +12,14 @@ pub(crate) enum PointOutcome {
     Capability,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Point {
     pub(crate) ts: i64,
     pub(crate) key_id: Option<KeyId>,
     pub(crate) key: Option<String>,
     pub(crate) key_deleted: bool,
     pub(crate) model: String,
+    pub(crate) requested_model: Option<String>,
     pub(crate) account_id: Option<AccountId>,
     pub(crate) account: Option<String>,
     pub(crate) account_deleted: bool,
@@ -27,7 +28,12 @@ pub(crate) struct Point {
     pub(crate) cache_read: i64,
     pub(crate) cache_write: i64,
     pub(crate) output: i64,
+    pub(crate) reasoning_tokens: i64,
     pub(crate) duration_ms: i64,
+    pub(crate) ttft_ms: Option<i64>,
+    pub(crate) cost_usd: f64,
+    pub(crate) estimated_value_usd: f64,
+    pub(crate) cache_status: Option<String>,
 }
 
 const POINT_SELECT: &str = "
@@ -46,7 +52,13 @@ const POINT_SELECT: &str = "
     COALESCE(l.cache_read, 0),
     COALESCE(l.cache_write, 0),
     COALESCE(l.output, 0),
-    l.duration_ms
+    l.duration_ms,
+    l.requested_model,
+    COALESCE(l.reasoning_tokens, 0),
+    l.ttft_ms,
+    COALESCE(l.cost_usd, 0.0),
+    COALESCE(l.estimated_value_usd, 0.0),
+    l.cache_status
 ";
 
 fn read_point(row: &Row<'_>) -> rusqlite::Result<Point> {
@@ -68,6 +80,7 @@ fn read_point(row: &Row<'_>) -> rusqlite::Result<Point> {
         key: row.get(2)?,
         key_deleted: row.get::<_, i64>(3)? != 0,
         model: row.get(4)?,
+        requested_model: row.get(16)?,
         account_id: row.get::<_, Option<String>>(5)?.map(AccountId::from_stored),
         account: row.get(6)?,
         account_deleted: row.get::<_, i64>(7)? != 0,
@@ -76,7 +89,12 @@ fn read_point(row: &Row<'_>) -> rusqlite::Result<Point> {
         cache_read: row.get(12)?,
         cache_write: row.get(13)?,
         output: row.get(14)?,
+        reasoning_tokens: row.get(17)?,
         duration_ms: row.get(15)?,
+        ttft_ms: row.get(18)?,
+        cost_usd: row.get(19)?,
+        estimated_value_usd: row.get(20)?,
+        cache_status: row.get(21)?,
     })
 }
 

@@ -3,6 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
 use crate::id::{KeyId, Name, NameError};
+use crate::policy::KeyPolicy;
 use crate::store::{self, Store};
 
 const PREFIX: &str = "og_";
@@ -44,6 +45,17 @@ pub(crate) fn create(
     base_url: &str,
     now: i64,
 ) -> Result<Issued, Error> {
+    create_with_policy(store, name, base_url, &KeyPolicy::default(), None, now)
+}
+
+pub(crate) fn create_with_policy(
+    store: &Store,
+    name: &Name,
+    base_url: &str,
+    policy: &KeyPolicy,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<Issued, Error> {
     if store.keys()?.iter().any(|k| k.name == name.as_str()) {
         return Err(Error::Exists(name.as_str().to_owned()));
     }
@@ -51,7 +63,7 @@ pub(crate) fn create(
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| Error::Random)?;
     let key = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
-    store.insert_key(&id, name, &hash(&key), now)?;
+    store.insert_key_with_policy(&id, name, &hash(&key), policy, expires_at, now)?;
     let snippets = snippets(base_url, &key);
     Ok(Issued { id, key, snippets })
 }
@@ -132,6 +144,15 @@ pub(crate) fn snippets(base_url: &str, key: &str) -> Vec<Snippet> {
                 ),
             )],
         ),
+        snippet(
+            "Gemini SDK",
+            vec![(
+                "shell",
+                format!(
+                    "export GOOGLE_GEMINI_BASE_URL={base_url}\nexport GEMINI_API_KEY={key}\n"
+                ),
+            )],
+        ),
     ]
 }
 
@@ -171,6 +192,12 @@ mod tests {
                 "pi",
                 format!(
                     "models.yml\nproviders:\n  opengateway:\n    baseUrl: {base_url}/v1\n    api: openai-responses\n    apiKey: {key}\n"
+                ),
+            ),
+            (
+                "Gemini SDK",
+                format!(
+                    "shell\nexport GOOGLE_GEMINI_BASE_URL={base_url}\nexport GEMINI_API_KEY={key}\n"
                 ),
             ),
         ]

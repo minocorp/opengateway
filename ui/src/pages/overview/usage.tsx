@@ -5,7 +5,7 @@ import { Panel } from "@/components/section";
 import { StatCard, StatGrid, type Trend } from "@/components/stat-card";
 import { Table, TableFrame, Td, Th, Tr } from "@/components/ui/table";
 import { timeLabels } from "@/lib/axis";
-import { clock, compact, count, day, percent } from "@/lib/format";
+import { clock, compact, count, day, percent, seconds, usd } from "@/lib/format";
 import { useMobile } from "@/lib/use-mobile";
 
 const TOKEN_LAYERS = [
@@ -33,11 +33,20 @@ function points(current: number | null, previous: number | null, higherIsBetter:
 export function UsageStats({ current, previous }: { current: Kpis; previous: Kpis }) {
   const cache = points(current.cache_ratio, previous.cache_ratio, true);
   const errors = points(current.error_ratio, previous.error_ratio, false);
+  const spendDelta =
+    current.estimated_value_usd > 0 ? `~${usd(current.estimated_value_usd)} sub` : change(current.cost_usd, previous.cost_usd);
   return (
     <StatGrid>
       <StatCard label="Requests" value={count(current.requests)} delta={change(current.requests, previous.requests)} />
       <StatCard label="Tokens" value={compact(current.tokens)} delta={change(current.tokens, previous.tokens)} />
-      <StatCard label="Cache hit" value={percent(current.cache_ratio)} delta={cache.delta} trend={cache.trend} />
+      <StatCard label="API spend" value={usd(current.cost_usd)} delta={spendDelta} />
+      <StatCard
+        label="Cache hit"
+        value={percent(current.cache_ratio)}
+        delta={current.cache_hits > 0 ? `${count(current.cache_hits)} exact` : cache.delta}
+        trend={cache.trend}
+      />
+      <StatCard label="TTFT p50" value={seconds(current.ttft_p50_ms)} />
       <StatCard label="Error rate" value={percent(current.error_ratio, 1)} delta={errors.delta} trend={errors.trend} />
     </StatGrid>
   );
@@ -87,12 +96,15 @@ export function TopModels({ models }: { models: OverviewBody["usage"]["models"] 
         <Table>
           <thead>
             <tr>
-              <Th className="w-[52%]">Model</Th>
-              <Th align="right" className="hidden w-[24%] sm:table-cell">
+              <Th className="w-[44%]">Model</Th>
+              <Th align="right" className="hidden w-[18%] sm:table-cell">
                 Requests
               </Th>
-              <Th align="right" className="w-[24%]">
+              <Th align="right" className="w-[19%]">
                 Tokens
+              </Th>
+              <Th align="right" className="w-[19%]">
+                Spend
               </Th>
             </tr>
           </thead>
@@ -104,6 +116,7 @@ export function TopModels({ models }: { models: OverviewBody["usage"]["models"] 
                   {count(model.requests)}
                 </Td>
                 <Td align="right">{compact(model.tokens)}</Td>
+                <Td align="right" className="text-subtle-foreground">{model.cost_usd > 0 ? usd(model.cost_usd) : "—"}</Td>
               </Tr>
             ))}
           </tbody>

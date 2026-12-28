@@ -51,12 +51,21 @@ pub enum Part {
     Text(String),
     Image(Media),
     Document(Document),
+    Audio(Media),
+    Video(Media),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Media {
-    Base64 { media_type: String, data: String },
+    Base64 {
+        media_type: String,
+        data: String,
+    },
     Url(String),
+    FileRef {
+        id: String,
+        media_type: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +96,9 @@ pub enum Origin {
     Devin {
         signature: String,
         signature_type: Option<String>,
+    },
+    Gemini {
+        thought_signature: Option<String>,
     },
     Plain,
 }
@@ -234,6 +246,7 @@ pub enum Event {
     ReasoningSummaryDelta { index: u32, text: String },
     ReasoningOrigin { index: u32, origin: Origin },
     ToolArgumentsDelta { index: u32, json: String },
+    Media { index: u32, part: Part },
     BlockStop { index: u32 },
     Usage(Usage),
     Stop(StopReason),
@@ -244,6 +257,7 @@ pub enum Event {
 pub enum Block {
     Text,
     Reasoning,
+    Media,
     ToolCall {
         id: String,
         name: String,

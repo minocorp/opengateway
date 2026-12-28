@@ -11,11 +11,14 @@ use proto::error::{ErrorBody, ErrorKind};
 use serde_json::Value;
 
 use super::{
-    Outcome, Trace, X_OPENGATEWAY_NOTE, build, copy_request_headers, copy_response_headers,
-    excerpt, finish_row, read_limited, relay_error, with_gateway_headers,
+    Outcome, Trace, X_OPENGATEWAY_NOTE, apply_cost_and_policy, build, copy_request_headers,
+    copy_response_headers, excerpt, finish_row, read_limited, record_finished_span, relay_error,
+    with_gateway_headers,
 };
 use crate::account::{Account, Secret};
+use crate::cache::NewEntry;
 use crate::catalog::Capabilities;
+use crate::clock;
 use crate::provider::{Provider, limit_signal, usage_from_headers};
 use crate::rewrite::Rewrites;
 use crate::select::decision_dialect_for;
@@ -26,6 +29,7 @@ pub(crate) struct DecisionTarget<'a> {
     pub(crate) account: &'a Account,
     pub(crate) caps: &'a Capabilities,
     pub(crate) model: &'a str,
+    pub(crate) can_retry_5xx: bool,
 }
 
 pub(crate) struct DecisionInbound<'a> {
@@ -90,6 +94,13 @@ pub(crate) async fn forward(
         if let Some(limit) = limit_signal(kind, status.as_u16(), &headers, json.as_ref()) {
             return Outcome::Limited(limit);
         }
+        if target.can_retry_5xx && matches!(status.as_u16(), 502 | 503 | 529) {
+            return Outcome::RetryableServerError(format!(
+                "{} returned {}",
+                target.account.name,
+                status.as_u16()
+            ));
+        }
         trace.row.status = status.as_u16();
         trace.row.error = Some(excerpt(&bytes));
         let response = if prepared.relay {
@@ -113,7 +124,7 @@ pub(crate) async fn forward(
     }
 
     if let Some(usage) = usage_from_headers(kind, &headers) {
-        app.record_usage(&target.account.id, usage);
+        app.record_usage(target.account, usage);
     }
     trace.row.status = status.as_u16();
 
@@ -130,13 +141,52 @@ pub(crate) async fn forward(
     };
 
     if prepared.relay {
-        apply_decision_usage(&mut trace.row, tap_usage(prepared.dialect, &raw));
+        let usage = tap_usage(prepared.dialect, &raw);
+        apply_decision_usage(&mut trace.row, usage);
+        let ir_usage = usage.map(decision_to_ir_usage);
+        apply_cost_and_policy(
+            app,
+            &mut trace.row,
+            target.account,
+            target.caps.pricing.as_ref(),
+            ir_usage,
+        );
         attach_notes(&mut trace, &prepared.notes);
+        if !headers.contains_key(header::SET_COOKIE)
+            && let Some(spec) = &trace.cache_write
+        {
+            let content_type = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/json");
+            let u = ir_usage.unwrap_or_default();
+            let saved_cost = trace
+                .row
+                .cost_usd
+                .filter(|&c| c > 0.0)
+                .or(trace.row.estimated_value_usd)
+                .unwrap_or(0.0);
+            app.cache().put(&NewEntry {
+                cache_key: &spec.cache_key,
+                api: &spec.api,
+                model: &spec.model,
+                status: status.as_u16(),
+                content_type,
+                is_stream: false,
+                body: &raw,
+                saved_input_tokens: u.input_total(),
+                saved_output_tokens: u.output,
+                saved_cost_usd: saved_cost,
+                ttl_secs: spec.ttl_secs,
+                now: clock::now(),
+            });
+        }
         let mut builder = Response::builder().status(status.as_u16());
         if let Some(map) = builder.headers_mut() {
             copy_response_headers(&headers, map);
         }
         let response = build(with_gateway_headers(builder, &trace), Body::from(raw));
+        record_finished_span(app, Some(target.account), &trace, ir_usage, 0.0);
         app.log(finish_row(trace.row, trace.started));
         return Outcome::Done(response);
     }
@@ -157,6 +207,14 @@ pub(crate) async fn forward(
         }
     };
     apply_decision_usage(&mut trace.row, Some(decoded_response.usage));
+    let ir_usage = decision_to_ir_usage(decoded_response.usage);
+    apply_cost_and_policy(
+        app,
+        &mut trace.row,
+        target.account,
+        target.caps.pricing.as_ref(),
+        Some(ir_usage),
+    );
     let (encoded_body, resp_notes) =
         match encode_response(inbound.api, decoded_request, &decoded_response) {
             Ok(encoded) => encoded,
@@ -175,6 +233,28 @@ pub(crate) async fn forward(
     all_notes.dedup();
     attach_notes(&mut trace, &all_notes);
 
+    if let Some(spec) = &trace.cache_write {
+        let saved_cost = trace
+            .row
+            .cost_usd
+            .filter(|&c| c > 0.0)
+            .or(trace.row.estimated_value_usd)
+            .unwrap_or(0.0);
+        app.cache().put(&NewEntry {
+            cache_key: &spec.cache_key,
+            api: &spec.api,
+            model: &spec.model,
+            status: 200,
+            content_type: "application/json",
+            is_stream: false,
+            body: &encoded_body,
+            saved_input_tokens: ir_usage.input_total(),
+            saved_output_tokens: ir_usage.output,
+            saved_cost_usd: saved_cost,
+            ttl_secs: spec.ttl_secs,
+            now: clock::now(),
+        });
+    }
     let builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json");
@@ -182,8 +262,20 @@ pub(crate) async fn forward(
         with_gateway_headers(builder, &trace),
         Body::from(encoded_body),
     );
+    record_finished_span(app, Some(target.account), &trace, Some(ir_usage), 0.0);
     app.log(finish_row(trace.row, trace.started));
     Outcome::Done(response)
+}
+
+fn decision_to_ir_usage(usage: DecisionUsage) -> proto::ir::Usage {
+    let cached = usage.cached_tokens.unwrap_or(0);
+    proto::ir::Usage {
+        input_uncached: usage.input_tokens.saturating_sub(cached),
+        cache_read: cached,
+        cache_write: 0,
+        output: usage.output_tokens,
+        reasoning: None,
+    }
 }
 
 fn prepare(

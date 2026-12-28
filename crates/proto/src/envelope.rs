@@ -23,6 +23,9 @@ enum Sealed {
         s: String,
         t: Option<String>,
     },
+    Gemini {
+        s: Option<String>,
+    },
     Plain,
 }
 
@@ -40,6 +43,9 @@ pub fn seal(origin: &Origin) -> String {
         } => Sealed::Devin {
             s: signature,
             t: signature_type,
+        },
+        Origin::Gemini { thought_signature } => Sealed::Gemini {
+            s: thought_signature,
         },
         Origin::Plain => Sealed::Plain,
     };
@@ -60,6 +66,9 @@ pub fn open(value: &str) -> Option<Origin> {
         Sealed::Devin { s, t } => Origin::Devin {
             signature: s,
             signature_type: t,
+        },
+        Sealed::Gemini { s } => Origin::Gemini {
+            thought_signature: s,
         },
         Sealed::Plain => Origin::Plain,
     })

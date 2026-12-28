@@ -218,8 +218,15 @@ pub(super) enum ContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrl },
     File { file: FileInput },
-    InputAudio { input_audio: Value },
+    InputAudio { input_audio: InputAudio },
     Refusal { refusal: String },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InputAudio {
+    pub(super) data: String,
+    pub(super) format: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

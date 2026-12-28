@@ -41,6 +41,10 @@ struct TrafficTotals {
     errors: i64,
     p50_ms: Option<i64>,
     p95_ms: Option<i64>,
+    ttft_p50_ms: Option<i64>,
+    cost_usd: f64,
+    estimated_value_usd: f64,
+    cache_hits: i64,
 }
 
 #[derive(Serialize)]
@@ -77,6 +81,10 @@ struct BreakdownRow {
     errors: i64,
     p50_ms: Option<i64>,
     p95_ms: Option<i64>,
+    ttft_p50_ms: Option<i64>,
+    cost_usd: f64,
+    estimated_value_usd: f64,
+    cache_hits: i64,
     share: f64,
 }
 
@@ -151,6 +159,10 @@ pub(super) async fn get(
                 errors: row.errors,
                 p50_ms: row.percentile(0.5),
                 p95_ms: row.percentile(0.95),
+                ttft_p50_ms: row.ttft_percentile(0.5),
+                cost_usd: row.cost_usd,
+                estimated_value_usd: row.estimated_value_usd,
+                cache_hits: row.cache_hits,
                 share,
             }
         })
@@ -176,6 +188,10 @@ pub(super) async fn get(
             errors: totals.errors,
             p50_ms: totals.percentile(0.5),
             p95_ms: totals.percentile(0.95),
+            ttft_p50_ms: totals.ttft_percentile(0.5),
+            cost_usd: totals.cost_usd,
+            estimated_value_usd: totals.estimated_value_usd,
+            cache_hits: totals.cache_hits,
         },
         groups,
         buckets: bucket_rows,

@@ -59,6 +59,10 @@ export interface Kpis {
   tokens: number;
   cache_ratio: number | null;
   error_ratio: number | null;
+  cost_usd: number;
+  estimated_value_usd: number;
+  cache_hits: number;
+  ttft_p50_ms: number | null;
 }
 
 export interface TokenBucket {
@@ -79,7 +83,7 @@ export interface OverviewBody {
     current: Kpis;
     previous: Kpis;
     buckets: TokenBucket[];
-    models: { model: string; requests: number; tokens: number }[];
+    models: { model: string; requests: number; tokens: number; cost_usd: number }[];
   };
 }
 
@@ -107,6 +111,10 @@ export interface BreakdownRow {
   errors: number;
   p50_ms: number | null;
   p95_ms: number | null;
+  ttft_p50_ms: number | null;
+  cost_usd: number;
+  estimated_value_usd: number;
+  cache_hits: number;
   share: number;
 }
 
@@ -129,6 +137,10 @@ export interface TrafficBody {
     errors: number;
     p50_ms: number | null;
     p95_ms: number | null;
+    ttft_p50_ms: number | null;
+    cost_usd: number;
+    estimated_value_usd: number;
+    cache_hits: number;
   };
   groups: string[];
   buckets: TrafficBucket[];
@@ -145,6 +157,7 @@ export interface LogItem {
   session: string | null;
   api: string;
   model: string;
+  requested_model: string | null;
   account_id: string | null;
   account: string | null;
   account_deleted: boolean;
@@ -157,7 +170,12 @@ export interface LogItem {
   cache_read: number | null;
   cache_write: number | null;
   output: number | null;
+  reasoning_tokens: number | null;
   duration_ms: number;
+  ttft_ms: number | null;
+  cost_usd: number | null;
+  estimated_value_usd: number | null;
+  cache_status: string | null;
 }
 
 export interface LogsBody {
@@ -354,6 +372,15 @@ export interface ModelsRefreshBody {
   failed: string[];
 }
 
+export interface KeyPolicy {
+  models?: string[];
+  billing?: "sub" | "api" | null;
+  rpm?: number | null;
+  tpm?: number | null;
+  daily_budget_usd?: number | null;
+  monthly_budget_usd?: number | null;
+}
+
 export interface KeySummary {
   id: string;
   name: string;
@@ -361,6 +388,11 @@ export interface KeySummary {
   last_used_at: number | null;
   requests_30d: number;
   tokens_30d: number;
+  cost_30d_usd: number;
+  spend_today_usd: number;
+  spend_month_usd: number;
+  policy: KeyPolicy;
+  expires_at: number | null;
   last_model: string | null;
 }
 

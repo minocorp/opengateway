@@ -9,6 +9,7 @@ use crate::catalog::Capabilities;
 use crate::clock;
 use crate::id::Name;
 use crate::ops::{self, log::Filter};
+use crate::policy::{KeyPolicy, PolicyBilling, parse_duration_secs};
 use crate::provider::{Kind, Method, Prompt, Provider};
 
 #[derive(Subcommand)]
@@ -56,6 +57,40 @@ pub(crate) enum KeyCommand {
         name: String,
         #[arg(long)]
         url: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        models: Vec<String>,
+        #[arg(long)]
+        billing: Option<String>,
+        #[arg(long)]
+        rpm: Option<u32>,
+        #[arg(long)]
+        tpm: Option<u64>,
+        #[arg(long)]
+        daily_budget: Option<f64>,
+        #[arg(long)]
+        monthly_budget: Option<f64>,
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    #[command(about = "update policy or expiry of an existing key")]
+    Update {
+        name: String,
+        #[arg(long, value_delimiter = ',')]
+        models: Option<Vec<String>>,
+        #[arg(long)]
+        billing: Option<String>,
+        #[arg(long)]
+        rpm: Option<u32>,
+        #[arg(long)]
+        tpm: Option<u64>,
+        #[arg(long)]
+        daily_budget: Option<f64>,
+        #[arg(long)]
+        monthly_budget: Option<f64>,
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long)]
+        clear_policy: bool,
     },
     #[command(about = "list keys")]
     List,
@@ -256,11 +291,11 @@ async fn add(
     let secret = if provider == Provider::Custom {
         let url = url.context("custom accounts need --url")?;
         let api = api.context(
-            "custom accounts need --api messages|responses|chat|systemone|decisions|gemini-decisions|microsoft",
+            "custom accounts need --api messages|responses|chat|gemini|systemone|decisions|gemini-decisions|microsoft",
         )?;
         if !crate::forward::parse_custom_api(&api) {
             bail!(
-                "--api must be messages, responses, chat, systemone, decisions, gemini-decisions or microsoft"
+                "--api must be messages, responses, chat, gemini, systemone, decisions, gemini-decisions or microsoft"
             );
         }
         let key = read_secret("key (empty for none): ")?;
@@ -471,14 +506,53 @@ pub(crate) async fn admin(home: &Path, command: AdminCommand) -> anyhow::Result<
 
 pub(crate) async fn key(home: &Path, command: KeyCommand) -> anyhow::Result<()> {
     match command {
-        KeyCommand::Create { name, url } => {
+        KeyCommand::Create {
+            name,
+            url,
+            models,
+            billing,
+            rpm,
+            tpm,
+            daily_budget,
+            monthly_budget,
+            expires,
+        } => {
             let parsed = Name::parse(name.trim())?;
             let base = match url {
                 Some(url) => url,
                 None => server_url(home).await?,
             };
+            let now = clock::now();
+            let billing = match billing.as_deref() {
+                Some(raw) => Some(
+                    PolicyBilling::parse(raw.trim())
+                        .with_context(|| format!("--billing must be sub or api, got {raw}"))?,
+                ),
+                None => None,
+            };
+            let expires_at = match expires.as_deref() {
+                Some(raw) => {
+                    let secs = parse_duration_secs(raw).with_context(|| {
+                        format!("--expires must be a duration like 30d, 24h, 90m; got {raw}")
+                    })?;
+                    Some(now.saturating_add(secs))
+                }
+                None => None,
+            };
+            let policy = KeyPolicy {
+                models: models
+                    .into_iter()
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty())
+                    .collect(),
+                billing,
+                rpm,
+                tpm,
+                daily_budget_usd: daily_budget,
+                monthly_budget_usd: monthly_budget,
+            };
             let created = ops::with_store(home, move |store| {
-                ops::key::create(store, &parsed, &base, clock::now())
+                ops::key::create_with_policy(store, &parsed, &base, &policy, expires_at, now)
                     .map_err(|error| crate::store::Error::Invalid(error.to_string()))
             })
             .await?;
@@ -488,13 +562,99 @@ pub(crate) async fn key(home: &Path, command: KeyCommand) -> anyhow::Result<()> 
             }
             Ok(())
         }
+        KeyCommand::Update {
+            name,
+            models,
+            billing,
+            rpm,
+            tpm,
+            daily_budget,
+            monthly_budget,
+            expires,
+            clear_policy,
+        } => {
+            let wanted = name.clone();
+            let existing = ops::with_store(home, move |store| store.resolve_key(&wanted))
+                .await?
+                .with_context(|| format!("no key named {name}"))?;
+            let now = clock::now();
+            let mut policy = if clear_policy {
+                KeyPolicy::default()
+            } else {
+                existing.policy.clone()
+            };
+            if let Some(models) = models {
+                policy.models = models
+                    .into_iter()
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+            }
+            if let Some(raw) = billing.as_deref() {
+                let trimmed = raw.trim();
+                policy.billing =
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("any") {
+                        None
+                    } else {
+                        Some(PolicyBilling::parse(trimmed).with_context(|| {
+                            format!("--billing must be sub, api or any; got {raw}")
+                        })?)
+                    };
+            }
+            if let Some(v) = rpm {
+                policy.rpm = (v > 0).then_some(v);
+            }
+            if let Some(v) = tpm {
+                policy.tpm = (v > 0).then_some(v);
+            }
+            if let Some(v) = daily_budget {
+                policy.daily_budget_usd = (v > 0.0).then_some(v);
+            }
+            if let Some(v) = monthly_budget {
+                policy.monthly_budget_usd = (v > 0.0).then_some(v);
+            }
+            let expires_at = match expires.as_deref() {
+                Some(raw) if raw.trim().eq_ignore_ascii_case("none") || raw.trim().is_empty() => {
+                    None
+                }
+                Some(raw) => {
+                    let secs = parse_duration_secs(raw).with_context(|| {
+                        format!("--expires must be a duration like 30d, 24h, or none; got {raw}")
+                    })?;
+                    Some(now.saturating_add(secs))
+                }
+                None => existing.expires_at,
+            };
+            let id = existing.id.clone();
+            let updated_policy = policy.clone();
+            ops::with_store(home, move |store| {
+                store.update_key_policy(&id, &updated_policy, expires_at)
+            })
+            .await?;
+            let summary = format_key_policy(&policy, expires_at);
+            if summary.is_empty() {
+                out(&format!("{}: updated (unrestricted)", existing.name));
+            } else {
+                out(&format!("{}: updated ({summary})", existing.name));
+            }
+            Ok(())
+        }
         KeyCommand::List => {
             for key in ops::with_store(home, |store| store.keys()).await? {
-                out(&format!(
-                    "{:<20} {}",
-                    key.name,
-                    clock::format_utc(key.created_at)
-                ));
+                let meta = format_key_policy(&key.policy, key.expires_at);
+                if meta.is_empty() {
+                    out(&format!(
+                        "{:<20} {}",
+                        key.name,
+                        clock::format_utc(key.created_at)
+                    ));
+                } else {
+                    out(&format!(
+                        "{:<20} {}  {meta}",
+                        key.name,
+                        clock::format_utc(key.created_at)
+                    ));
+                }
             }
             Ok(())
         }
@@ -565,15 +725,47 @@ pub(crate) async fn model(home: &Path, command: ModelCommand) -> anyhow::Result<
     }
 }
 
+fn format_key_policy(policy: &KeyPolicy, expires_at: Option<i64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(exp) = expires_at {
+        parts.push(format!("expires {}", clock::format_utc(exp)));
+    }
+    if !policy.models.is_empty() {
+        parts.push(format!("models={}", policy.models.join(",")));
+    }
+    if let Some(b) = policy.billing {
+        parts.push(format!("billing={}", b.as_str()));
+    }
+    if let Some(rpm) = policy.rpm {
+        parts.push(format!("rpm={rpm}"));
+    }
+    if let Some(tpm) = policy.tpm {
+        parts.push(format!("tpm={tpm}"));
+    }
+    if let Some(d) = policy.daily_budget_usd {
+        parts.push(format!("daily=${d:.2}"));
+    }
+    if let Some(m) = policy.monthly_budget_usd {
+        parts.push(format!("monthly=${m:.2}"));
+    }
+    parts.join(" ")
+}
+
 fn describe_caps(caps: &Capabilities) -> String {
     let known = |value: Option<String>| value.unwrap_or_else(|| "?".to_owned());
+    let price = caps.pricing.as_ref().map_or_else(
+        || "?".to_owned(),
+        |p| format!("${:.2}/${:.2}", p.input_per_m, p.output_per_m),
+    );
     format!(
-        "context {}   max_output {}   efforts {}   fast {}   image {}   unsupported [{}]",
+        "context {}   max_output {}   efforts {}   fast {}   image {}   audio {}   video {}   price {price}   unsupported [{}]",
         known(caps.context.map(|v| v.to_string())),
         known(caps.max_output.map(|v| v.to_string())),
         known(caps.efforts.as_ref().map(|v| v.join(","))),
         known(caps.fast.map(|v| v.to_string())),
         known(caps.image.map(|v| v.to_string())),
+        known(caps.audio.map(|v| v.to_string())),
+        known(caps.video.map(|v| v.to_string())),
         caps.unsupported.join(",")
     )
 }
@@ -587,15 +779,37 @@ pub(crate) async fn log(home: &Path, follow: bool, filter: Option<&str>) -> anyh
         for row in &rows {
             last = last.max(row.id);
             if filter.matches(row) {
+                let model = match row.requested_model.as_deref() {
+                    Some(req) if req != row.model => format!("{req}->{}", row.model),
+                    _ => row.model.clone(),
+                };
+                let mut extras = Vec::new();
+                if let Some(ttft) = row.ttft_ms {
+                    extras.push(format!("ttft={ttft}ms"));
+                }
+                if let Some(cost) = row.cost_usd.filter(|&c| c > 0.0) {
+                    extras.push(format!("${cost:.4}"));
+                } else if let Some(val) = row.estimated_value_usd.filter(|&v| v > 0.0) {
+                    extras.push(format!("~${val:.4}"));
+                }
+                if let Some(cache) = row.cache_status.as_deref() {
+                    extras.push(format!("cache={cache}"));
+                }
+                if let Some(err) = row.error.as_deref() {
+                    extras.push(err.to_owned());
+                }
+                if let Some(note) = row.note.as_deref() {
+                    extras.push(note.to_owned());
+                }
                 out(&format!(
-                    "{} {:<10} {:<8} {:<10} {:<28} {:<22} {:<10} {} in {} (cached {}, written {}) out {} {}ms {} {}",
+                    "{} {:<10} {:<8} {:<10} {:<28} {:<22} {:<10} {} in {} (cached {}, written {}) out {} {}ms {}",
                     clock::format_utc(row.ts),
                     row.key.as_deref().unwrap_or("-"),
                     row.session
                         .as_deref()
                         .map_or("-", |s| s.get(..8).unwrap_or(s)),
                     row.api,
-                    row.model,
+                    model,
                     row.account.as_deref().unwrap_or("-"),
                     row.reason,
                     row.status,
@@ -606,8 +820,7 @@ pub(crate) async fn log(home: &Path, follow: bool, filter: Option<&str>) -> anyh
                     row.cache_write.unwrap_or_default(),
                     row.output.unwrap_or_default(),
                     row.duration_ms,
-                    row.error.as_deref().unwrap_or_default(),
-                    row.note.as_deref().unwrap_or_default(),
+                    extras.join(" "),
                 ));
             }
         }

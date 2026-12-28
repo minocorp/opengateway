@@ -49,6 +49,10 @@ struct Kpis {
     tokens: i64,
     cache_ratio: Option<f64>,
     error_ratio: Option<f64>,
+    cost_usd: f64,
+    estimated_value_usd: f64,
+    cache_hits: i64,
+    ttft_p50_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +70,7 @@ struct ModelUsage {
     model: String,
     requests: i64,
     tokens: i64,
+    cost_usd: f64,
 }
 
 struct Data {
@@ -115,8 +120,8 @@ pub(super) async fn get(
         accounts: data.accounts.len(),
         capacity: capacity(&data, from, ctx.now),
         usage: Usage {
-            current: kpis(&stats::total(&current)),
-            previous: kpis(&stats::total(&previous)),
+            current: kpis(&mut stats::total(&current)),
+            previous: kpis(&mut stats::total(&previous)),
             buckets: token_buckets(&current, &buckets),
             models: stats::by_group(&current, By::Model)
                 .into_iter()
@@ -125,6 +130,7 @@ pub(super) async fn get(
                     model: group.label,
                     requests: totals.requests,
                     tokens: totals.tokens(),
+                    cost_usd: totals.cost_usd,
                 })
                 .collect(),
         },
@@ -170,12 +176,16 @@ fn capacity(data: &Data, from: i64, now: i64) -> Vec<ProviderCapacity> {
         .collect()
 }
 
-fn kpis(totals: &Totals) -> Kpis {
+fn kpis(totals: &mut Totals) -> Kpis {
     Kpis {
         requests: totals.requests,
         tokens: totals.tokens(),
         cache_ratio: totals.cache_ratio(),
         error_ratio: (totals.requests > 0).then(|| float(totals.errors) / float(totals.requests)),
+        cost_usd: totals.cost_usd,
+        estimated_value_usd: totals.estimated_value_usd,
+        cache_hits: totals.cache_hits,
+        ttft_p50_ms: totals.ttft_percentile(0.5),
     }
 }
 

@@ -12,13 +12,21 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetBody, SheetContent, SheetFooter, SheetHeader } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { copy } from "@/lib/clipboard";
-import { clockSeconds, count, dateTime, seconds } from "@/lib/format";
+import { clockSeconds, count, dateTime, seconds, usd } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const API_NAMES: Record<string, string> = {
   messages: "Messages",
   responses: "Responses",
   chat: "Chat Completions",
+  gemini: "Gemini",
+  embeddings: "Embeddings",
+  images: "Images",
+  audio: "Audio",
+  videos: "Videos",
+  files: "Files",
+  realtime: "OpenAI Realtime",
+  gemini_live: "Gemini Live",
 };
 
 export function RequestSheet({ id, onClose, onSelect }: { id: number | undefined; onClose: () => void; onSelect: (id: number) => void }) {
@@ -40,7 +48,10 @@ export function RequestSheet({ id, onClose, onSelect }: { id: number | undefined
             <>
               <KeyValueGrid>
                 <KeyValue label="Time">{dateTime(item.ts)}</KeyValue>
-                <KeyValue label="Latency">{seconds(item.duration_ms)}</KeyValue>
+                <KeyValue label="Latency">
+                  {seconds(item.duration_ms)}
+                  {item.ttft_ms !== null ? ` (TTFT ${seconds(item.ttft_ms)})` : ""}
+                </KeyValue>
                 <KeyValue label="Account">
                   {item.account_id && !item.account_deleted ? (
                     <Link to="/accounts" search={{ account: item.account_id }} className="text-link hover:underline">
@@ -52,7 +63,22 @@ export function RequestSheet({ id, onClose, onSelect }: { id: number | undefined
                 </KeyValue>
                 <KeyValue label="Key">{item.key ?? "—"}</KeyValue>
                 <KeyValue label="API">{API_NAMES[item.api.toLowerCase()] ?? item.api}</KeyValue>
-                <KeyValue label="Routing">{item.reason}</KeyValue>
+                <KeyValue label="Routing">
+                  {item.reason}
+                  {item.cache_status ? ` · cache ${item.cache_status}` : ""}
+                </KeyValue>
+                {item.requested_model && item.requested_model !== item.model ? (
+                  <KeyValue label="Fallback">{`${item.requested_model} → ${item.model}`}</KeyValue>
+                ) : null}
+                {item.cost_usd !== null || item.estimated_value_usd !== null ? (
+                  <KeyValue label="Cost">
+                    {item.cost_usd && item.cost_usd > 0
+                      ? usd(item.cost_usd)
+                      : item.estimated_value_usd && item.estimated_value_usd > 0
+                        ? `$0.00 (~${usd(item.estimated_value_usd)} value)`
+                        : "$0.00"}
+                  </KeyValue>
+                ) : null}
               </KeyValueGrid>
               {item.error ? (
                 <Block title="Error">
@@ -130,10 +156,13 @@ function TokenGrid({ item }: { item: LogItem }) {
     ["Cache write", item.cache_write],
     ["Output", item.output],
   ];
+  if (item.reasoning_tokens !== null) {
+    cells.push(["Reasoning", item.reasoning_tokens]);
+  }
   return (
     <div className="grid grid-cols-2 overflow-hidden rounded-[10px] border">
       {cells.map(([label, value], index) => (
-        <div key={label} className={cn("px-3.5 py-2.5", index % 2 === 0 && "border-r", index < 2 && "border-b")}>
+        <div key={label} className={cn("px-3.5 py-2.5", index % 2 === 0 && "border-r", index < cells.length - (cells.length % 2 === 0 ? 2 : 1) && "border-b")}>
           <KeyValue label={label}>{value === null ? "—" : count(value)}</KeyValue>
         </div>
       ))}

@@ -3,6 +3,7 @@ import type {
   ActionResult,
   CreateAccountResponse,
   IssuedKey,
+  KeyPolicy,
   LoginState,
   ModelsRefreshBody,
   RefreshAllBody,
@@ -47,6 +48,21 @@ export const retryLogin = (id: string) => request<{ login_id: string }>(`/logins
 
 export const refreshModels = () => request<ModelsRefreshBody>("/models/refresh", { method: "POST" });
 
-export const createKey = (name: string, url: string) => request<IssuedKey>("/keys", { method: "POST", body: { name, url } });
+export interface CreateKeyPayload {
+  name: string;
+  url: string;
+  policy?: KeyPolicy;
+  expires_in?: string;
+}
+
+export interface UpdateKeyPayload {
+  policy: KeyPolicy;
+  expires_in?: string;
+  clear_expires?: boolean;
+}
+
+export const createKey = (body: CreateKeyPayload) => request<IssuedKey>("/keys", { method: "POST", body });
+export const updateKey = (id: string, body: UpdateKeyPayload) =>
+  request<ActionResult>(`/keys/${path(id)}`, { method: "PATCH", body });
 export const finishIssued = (id: string) => request<unknown>(`/keys/issued/${path(id)}/done`, { method: "POST" });
 export const revokeKey = (id: string) => request<ActionResult>(`/keys/${path(id)}`, { method: "DELETE" });

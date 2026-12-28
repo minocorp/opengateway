@@ -3,8 +3,8 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, Visitor};
 
-use super::Peek;
 use super::flexible::{Flexible, items};
+use super::{Peek, ResourceKind, ResourceRef};
 use crate::adapt::CLAUDE_CODE_IDENTITIES;
 use crate::codec::DecodeError;
 use crate::features::{Feature, Features, ThinkingKind};
@@ -16,7 +16,7 @@ struct Request {
     #[serde(default)]
     stream: bool,
     max_tokens: Option<IgnoredAny>,
-    temperature: Option<IgnoredAny>,
+    temperature: Option<f64>,
     top_p: Option<IgnoredAny>,
     stop_sequences: Option<Vec<IgnoredAny>>,
     thinking: Option<Thinking>,
@@ -64,8 +64,16 @@ struct Block {
     #[serde(rename = "type")]
     kind: Option<String>,
     text: Option<IdentityText>,
+    source: Option<SourceRef>,
     content: Option<Flexible<Block>>,
     cache_control: Option<CacheControl>,
+}
+
+#[derive(Deserialize)]
+struct SourceRef {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    file_id: Option<String>,
 }
 
 impl Block {
@@ -100,6 +108,7 @@ impl Visitor<'_> for IdentityVisitor {
 struct Scan {
     features: Features,
     cache_ttl: Option<u64>,
+    resource_refs: Vec<ResourceRef>,
 }
 
 impl Scan {
@@ -118,6 +127,15 @@ impl Scan {
                 Some("image") => self.features.insert(Feature::ImageInput),
                 Some("document") => self.features.insert(Feature::DocumentInput),
                 _ => {}
+            }
+            if let Some(source) = &block.source
+                && source.kind.as_deref() == Some("file")
+                && let Some(id) = &source.file_id
+            {
+                self.resource_refs.push(ResourceRef {
+                    kind: ResourceKind::AnthropicFile,
+                    id: id.clone(),
+                });
             }
             self.control(block.cache_control.as_ref());
             self.blocks(items(block.content.as_ref()));
@@ -191,5 +209,7 @@ pub(super) fn peek(body: &[u8]) -> Result<Peek, DecodeError> {
         cache_ttl: scan.cache_ttl,
         features: scan.features,
         claude_code_identity,
+        temperature: request.temperature,
+        resource_refs: scan.resource_refs,
     })
 }

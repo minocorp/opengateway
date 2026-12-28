@@ -14,7 +14,7 @@ import { SearchInput } from "@/components/search-input";
 import { Dot, HttpStatus } from "@/components/status";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Th } from "@/components/ui/table";
-import { logTime, seconds, tokens } from "@/lib/format";
+import { logTime, seconds, tokens, usd } from "@/lib/format";
 import { useMobile } from "@/lib/use-mobile";
 import { cn } from "@/lib/utils";
 
@@ -133,25 +133,32 @@ export function LogsPage() {
           <table className="w-full min-w-[760px] table-fixed border-separate border-spacing-0">
             <thead>
               <tr>
-                <Th className="w-[11%]">Time</Th>
-                <Th className="w-[22%]">Model</Th>
-                <Th className="w-[18%]">Account</Th>
-                <Th className="w-[14%]">Key</Th>
-                <Th align="right" className="w-[12%]">Tokens</Th>
-                <Th align="right" className="w-[12%]">Latency</Th>
-                <Th align="right" className="w-[11%]">Status</Th>
+                <Th className="w-[10%]">Time</Th>
+                <Th className="w-[23%]">Model</Th>
+                <Th className="w-[16%]">Account</Th>
+                <Th className="w-[12%]">Key</Th>
+                <Th align="right" className="w-[10%]">Tokens</Th>
+                <Th align="right" className="w-[9%]">Cost</Th>
+                <Th align="right" className="w-[10%]">Latency</Th>
+                <Th align="right" className="w-[10%]">Status</Th>
               </tr>
             </thead>
             <tbody>
               {before ? (
                 <tr aria-hidden>
-                  <td colSpan={7} style={{ height: before }} />
+                  <td colSpan={8} style={{ height: before }} />
                 </tr>
               ) : null}
               {items.map((virtual) => {
                 const row = stream.rows[virtual.index];
                 if (!row) return null;
                 const selected = row.id === search.request;
+                const costLabel =
+                  row.cost_usd && row.cost_usd > 0
+                    ? usd(row.cost_usd)
+                    : row.estimated_value_usd && row.estimated_value_usd > 0
+                      ? `~${usd(row.estimated_value_usd)}`
+                      : "—";
                 return (
                   <tr
                     key={row.id}
@@ -169,10 +176,23 @@ export function LogsPage() {
                     )}
                   >
                     <td className="font-mono text-xs text-muted-foreground">{logTime(row.ts, now)}</td>
-                    <td className="font-medium">{row.model}</td>
+                    <td className="font-medium">
+                      {row.requested_model && row.requested_model !== row.model ? (
+                        <span title={`Requested ${row.requested_model}`}>
+                          <span className="text-muted-foreground">{row.requested_model} → </span>
+                          {row.model}
+                        </span>
+                      ) : (
+                        row.model
+                      )}
+                      {row.cache_status === "HIT" ? (
+                        <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-ok">HIT</span>
+                      ) : null}
+                    </td>
                     <td>{row.account ?? "—"}</td>
                     <td className="text-subtle-foreground">{row.key ?? "—"}</td>
                     <td className="text-right">{tokens(totalTokens(row))}</td>
+                    <td className="text-right text-subtle-foreground">{costLabel}</td>
                     <td className="text-right text-subtle-foreground">{seconds(row.duration_ms)}</td>
                     <td className="text-right">
                       <HttpStatus status={row.status} tone={row.tone} />
@@ -182,7 +202,7 @@ export function LogsPage() {
               })}
               {after ? (
                 <tr aria-hidden>
-                  <td colSpan={7} style={{ height: after }} />
+                  <td colSpan={8} style={{ height: after }} />
                 </tr>
               ) : null}
             </tbody>

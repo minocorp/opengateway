@@ -107,3 +107,10 @@ export function axisTime(ts: number, rangeSecs: number): string {
 export function tokens(value: number | null | undefined): string {
   return value === null || value === undefined ? "—" : compact(value);
 }
+
+export function usd(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  if (value === 0) return "$0.00";
+  if (Math.abs(value) < 0.01) return `$${value.toFixed(4)}`;
+  return `$${value.toFixed(2)}`;
+}

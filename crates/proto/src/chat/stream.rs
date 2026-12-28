@@ -265,9 +265,10 @@ impl StreamEncoder {
                 vec![body.sse(Api::Chat)]
             }
             Event::BlockStart {
-                block: Block::Text | Block::Reasoning,
+                block: Block::Text | Block::Reasoning | Block::Media,
                 ..
             }
+            | Event::Media { .. }
             | Event::ReasoningOrigin { .. }
             | Event::BlockStop { .. } => Vec::new(),
         }

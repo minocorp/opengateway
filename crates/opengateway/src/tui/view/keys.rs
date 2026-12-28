@@ -279,15 +279,43 @@ impl State {
 
     fn render_detail(&self, frame: &mut Frame<'_>, area: Rect, key: &KeyInfo, env: &Env<'_>) {
         let theme = env.theme;
-        let head = vec![
+        let mut head = vec![
             Line::styled(format!(" {}", key.name), theme.accent()),
             Line::styled(
                 format!(" created {}", env.clock.when(key.created_at)),
                 Theme::dim(),
             ),
-            Line::raw(""),
-            heading("Connect a client"),
         ];
+        let mut policy_parts = Vec::new();
+        if let Some(exp) = key.expires_at {
+            policy_parts.push(format!("expires {}", env.clock.when(exp)));
+        }
+        if !key.policy.models.is_empty() {
+            policy_parts.push(format!("models {}", key.policy.models.join(",")));
+        }
+        if let Some(b) = key.policy.billing {
+            policy_parts.push(format!("billing {}", b.as_str()));
+        }
+        if let Some(rpm) = key.policy.rpm {
+            policy_parts.push(format!("rpm {rpm}"));
+        }
+        if let Some(tpm) = key.policy.tpm {
+            policy_parts.push(format!("tpm {tpm}"));
+        }
+        if let Some(d) = key.policy.daily_budget_usd {
+            policy_parts.push(format!("daily ${d:.2}"));
+        }
+        if let Some(m) = key.policy.monthly_budget_usd {
+            policy_parts.push(format!("monthly ${m:.2}"));
+        }
+        if !policy_parts.is_empty() {
+            head.push(Line::styled(
+                format!(" policy {}", policy_parts.join("  ")),
+                Theme::dim(),
+            ));
+        }
+        head.push(Line::raw(""));
+        head.push(heading("Connect a client"));
         let used = u16::try_from(head.len()).unwrap_or(4);
         draw(frame, area, head);
         let below = Rect {
