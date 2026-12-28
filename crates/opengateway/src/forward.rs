@@ -1851,4 +1851,71 @@ mod tests {
         assert!(sent.get("max_output_tokens").is_none());
         assert!(sent.get("temperature").is_none());
     }
+
+    #[test]
+    fn prepare_devin_accepts_anthropic_tool_use_caller_history() {
+        let account = Account {
+            id: AccountId::from_stored("acc_devin".to_owned()),
+            name: "devin-1".to_owned(),
+            kind: Kind::new(Provider::Devin, Method::Oauth).unwrap(),
+            secret: Secret::Devin {
+                api_key: "devin-session-token$test".to_owned(),
+                user_jwt: "jwt".to_owned(),
+                expires_at: 9_999_999_999,
+                server_url: None,
+            },
+            state: State::Active,
+            blocks: Vec::new(),
+            usage: None,
+            usage_at: None,
+            usage_error: None,
+            usage_error_at: None,
+            created_at: 0,
+        };
+        let caps = Capabilities::default();
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": "claude-opus-4-6",
+                "max_tokens": 4096,
+                "system": [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}],
+                "tools": [{
+                    "name": "Bash",
+                    "description": "run shell",
+                    "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+                }],
+                "messages": [
+                    {"role": "user", "content": "check"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"cmd": "ls"}, "caller": {"type": "direct"}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+                    ]}
+                ]
+            })
+            .to_string(),
+        );
+        let peek = proto::passthrough::peek(Api::Messages, &body).unwrap();
+        let headers = HeaderMap::new();
+        let inbound = Inbound {
+            api: Api::Messages,
+            path: "/v1/messages",
+            headers: &headers,
+            body: &body,
+            peek: &peek,
+        };
+        let target = Target {
+            account: &account,
+            caps: &caps,
+            model: "claude-opus-4-6",
+            effort_override: None,
+            session: None,
+            affinity: "og-test",
+        };
+
+        let prepared = prepare(&inbound, &target, &Rewrites::default()).unwrap();
+        assert!(!prepared.relay);
+        assert_eq!(prepared.upstream, Upstream::Devin);
+        assert!(!prepared.notes.contains(&Note::HistoryMetadataDropped));
+    }
 }

@@ -102,34 +102,6 @@ pub(super) struct DocumentIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ThinkingBlockIn {
-    #[serde(rename = "type")]
-    _kind: IgnoredAny,
-    pub(super) thinking: String,
-    pub(super) signature: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RedactedThinkingIn {
-    #[serde(rename = "type")]
-    _kind: IgnoredAny,
-    pub(super) data: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ToolUseIn {
-    #[serde(rename = "type")]
-    _kind: IgnoredAny,
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) input: RawJson,
-    pub(super) cache_control: Option<CacheControl>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct ToolResultIn {
     #[serde(rename = "type")]
     _kind: IgnoredAny,

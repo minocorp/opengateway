@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -189,7 +190,6 @@ pub(super) enum MessageRole {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Message {
     pub(super) role: MessageRole,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,6 +208,8 @@ pub(super) struct Message {
     pub(super) function_call: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) audio: Option<Value>,
+    #[serde(default, flatten, skip_serializing)]
+    pub(super) extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -247,7 +249,6 @@ pub(super) enum CallType {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct ToolCall {
     pub(super) id: String,
     #[serde(rename = "type")]
@@ -256,6 +257,8 @@ pub(super) struct ToolCall {
     pub(super) function: Option<ToolCallFunction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) custom: Option<Value>,
+    #[serde(default, flatten, skip_serializing)]
+    pub(super) extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

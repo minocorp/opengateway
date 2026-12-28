@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::codec::Note;
 use crate::features::{Feature, Features, ThinkingKind};
 use crate::ir::{
-    Block, Effort, Event, Item, Origin, Part, Request, Response, Role, Thinking, Tool, ToolChoice,
-    ToolKind,
+    Block, Document, Effort, Event, Item, Media, Origin, Part, Request, Response, Role, Thinking,
+    Tool, ToolChoice, ToolKind,
 };
 use crate::passthrough::Peek;
 use crate::raw::RawJson;
@@ -164,6 +164,8 @@ pub fn adapt(request: &mut Request, target: &Target) -> Adapted {
     adapt_tool_descriptions(request, target, &mut notes);
     let wrapped_custom_tools = adapt_custom_tools(request, target, &mut notes);
     adapt_tool_schemas(request, target, &mut notes);
+    adapt_tool_call_ids(request, target, &mut notes);
+    adapt_openai_labels(request, target, &mut notes);
     adapt_effort(request, target, &mut notes);
     adapt_thinking(request, target, &mut notes);
     adapt_params(request, target, &mut notes);
@@ -790,6 +792,131 @@ fn adapt_tool_schemas(request: &mut Request, target: &Target, notes: &mut Vec<No
     }
     if changed {
         notes.push(Note::ToolSchemasNormalized);
+    }
+}
+
+// Anthropic requires tool_use.id and tool_result.tool_use_id to match ^[a-zA-Z0-9_-]{1,64}$.
+// https://platform.claude.com/docs/en/api/messages
+fn is_valid_anthropic_tool_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn adapt_tool_call_ids(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
+    if target.upstream != UpstreamKind::Messages {
+        return;
+    }
+    let mut used = BTreeSet::new();
+    let mut needs_fix = false;
+    for item in &request.items {
+        let id = match item {
+            Item::ToolCall(call) => call.id.as_str(),
+            Item::ToolResult(result) => result.call_id.as_str(),
+            Item::Message { .. } | Item::System { .. } | Item::Reasoning(_) => continue,
+        };
+        if is_valid_anthropic_tool_id(id) {
+            used.insert(id.to_owned());
+        } else {
+            needs_fix = true;
+        }
+    }
+    if !needs_fix {
+        return;
+    }
+    let mut mapped: BTreeMap<String, String> = BTreeMap::new();
+    for item in &mut request.items {
+        let id = match item {
+            Item::ToolCall(call) => &mut call.id,
+            Item::ToolResult(result) => &mut result.call_id,
+            Item::Message { .. } | Item::System { .. } | Item::Reasoning(_) => continue,
+        };
+        if is_valid_anthropic_tool_id(id) {
+            continue;
+        }
+        let replacement = if let Some(existing) = mapped.get(id.as_str()) {
+            existing.clone()
+        } else {
+            let base = format!("toolu_gw_{:016x}", fnv1a_64(id.as_bytes()));
+            let mut candidate = base.clone();
+            let mut suffix: u32 = 1;
+            while !used.insert(candidate.clone()) {
+                candidate = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            mapped.insert(id.clone(), candidate.clone());
+            candidate
+        };
+        *id = replacement;
+    }
+    notes.push(Note::ToolCallIdsNormalized);
+}
+
+fn default_document_filename(media_type: &str) -> &'static str {
+    match media_type {
+        "application/pdf" => "document.pdf",
+        "text/plain" => "document.txt",
+        "text/markdown" => "document.md",
+        "text/csv" => "document.csv",
+        "application/json" => "document.json",
+        _ => "document",
+    }
+}
+
+fn fill_document_titles(parts: &mut [Part]) -> bool {
+    let mut changed = false;
+    for part in parts {
+        if let Part::Document(Document {
+            media: Media::Base64 { media_type, .. },
+            title,
+        }) = part
+            && title.is_none()
+        {
+            *title = Some(default_document_filename(media_type).to_owned());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn adapt_openai_labels(request: &mut Request, target: &Target, notes: &mut Vec<Note>) {
+    if !matches!(
+        target.upstream,
+        UpstreamKind::Responses | UpstreamKind::Chat
+    ) {
+        return;
+    }
+    if let Some(output) = &mut request.structured_output
+        && output.name.is_none()
+    {
+        output.name = Some("output".to_owned());
+        notes.push(Note::SchemaNameDefaulted);
+    }
+    let mut titled = fill_document_titles(&mut request.system);
+    for item in &mut request.items {
+        match item {
+            Item::Message { parts, .. } | Item::System { parts } => {
+                titled |= fill_document_titles(parts);
+            }
+            Item::ToolResult(result) => {
+                titled |= fill_document_titles(&mut result.parts);
+            }
+            Item::Reasoning(_) | Item::ToolCall(_) => {}
+        }
+    }
+    if titled {
+        notes.push(Note::DocumentTitleDefaulted);
     }
 }
 

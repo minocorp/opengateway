@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
-use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::value::RawValue;
 
 use super::types::{
     BlockHead, CacheControl, ContextManagementIn, DocumentIn, ImageIn, MediaSourceIn, MessageIn,
-    MetadataIn, OutputConfigIn, RedactedThinkingIn, ResponseIn, ResponseRedactedIn, ResponseTextIn,
-    ResponseThinkingIn, ResponseToolUseIn, RoleIn, TextIn, ThinkingBlockIn, ThinkingIn,
-    ToolChoiceIn, ToolHead, ToolIn, ToolResultIn, ToolUseIn, UsageIn,
+    MetadataIn, OutputConfigIn, ResponseIn, ResponseRedactedIn, ResponseTextIn, ResponseThinkingIn,
+    ResponseToolUseIn, RoleIn, TextIn, ThinkingIn, ToolChoiceIn, ToolHead, ToolIn, ToolResultIn,
+    UsageIn,
 };
 use crate::codec::{DecodeError, DecodeResult, Decoded, Note};
 use crate::envelope;
@@ -16,6 +17,7 @@ use crate::ir::{
     StopReason, StructuredOutput, Thinking, Tool, ToolCall, ToolChoice, ToolKind, ToolResult,
     Usage,
 };
+use crate::raw::RawJson;
 use crate::reject::Rejection;
 
 const KNOWN_FIELDS: [&str; 16] = [
@@ -90,6 +92,40 @@ impl Fields {
     fn require<T: DeserializeOwned>(&mut self, key: &str) -> Result<T, Rejection> {
         self.take(key)?
             .ok_or_else(|| Rejection::unsupported(format!("missing field {key}")))
+    }
+
+    fn take_raw(&mut self, key: &str) -> Option<Box<RawValue>> {
+        self.0.remove(key).filter(|raw| raw.get() != "null")
+    }
+
+    fn require_in<T: DeserializeOwned>(
+        &mut self,
+        key: &str,
+        context: &str,
+    ) -> Result<T, Rejection> {
+        match self.0.remove(key) {
+            Some(raw) if raw.get() != "null" => parse(raw.get(), context),
+            Some(_) | None => Err(Rejection::unsupported(format!(
+                "{context}: missing field `{key}`"
+            ))),
+        }
+    }
+
+    fn take_in<T: DeserializeOwned>(
+        &mut self,
+        key: &str,
+        context: &str,
+    ) -> Result<Option<T>, Rejection> {
+        match self.0.remove(key) {
+            Some(raw) if raw.get() != "null" => parse(raw.get(), context).map(Some),
+            Some(_) | None => Ok(None),
+        }
+    }
+
+    fn note_leftovers(&self, notes: &mut Vec<Note>) {
+        if self.0.values().any(|raw| raw.get() != "null") {
+            notes.push(Note::HistoryMetadataDropped);
+        }
     }
 }
 
@@ -191,7 +227,7 @@ fn decode_system(
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    content_blocks(&raw, notes)?
+    content_blocks(&raw, false, notes)?
         .into_iter()
         .map(|block| match block {
             Block::Part(part @ Part::Text(_)) => Ok(part),
@@ -207,7 +243,8 @@ fn decode_message(message: &MessageIn, notes: &mut Vec<Note>) -> Result<Vec<Item
     if message.output_config.is_some() {
         notes.push(Note::PerTurnControlDropped);
     }
-    let blocks = content_blocks(&message.content, notes)?;
+    let assistant = matches!(message.role, RoleIn::Assistant);
+    let blocks = content_blocks(&message.content, assistant, notes)?;
     match message.role {
         RoleIn::User => user_items(blocks),
         RoleIn::Assistant => assistant_items(blocks),
@@ -289,13 +326,23 @@ fn system_items(blocks: Vec<Block>) -> Result<Vec<Item>, Rejection> {
     })
 }
 
-fn content_blocks(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Vec<Block>, Rejection> {
+fn content_blocks(
+    raw: &RawValue,
+    assistant: bool,
+    notes: &mut Vec<Note>,
+) -> Result<Vec<Block>, Rejection> {
     if raw.get().trim_start().starts_with('"') {
         let text: String = parse(raw.get(), "content")?;
         return Ok(vec![Block::Part(Part::Text(text))]);
     }
     let raws: Vec<Box<RawValue>> = parse(raw.get(), "content")?;
-    raws.iter().map(|raw| parse_block(raw, notes)).collect()
+    let mut blocks = Vec::with_capacity(raws.len());
+    for raw in &raws {
+        if let Some(block) = parse_block(raw, assistant, notes)? {
+            blocks.push(block);
+        }
+    }
+    Ok(blocks)
 }
 
 fn note_cache(cache_control: Option<&CacheControl>, notes: &mut Vec<Note>) {
@@ -320,63 +367,131 @@ fn redacted_origin(data: String) -> Origin {
     envelope::open(&data).unwrap_or(Origin::AnthropicRedacted { data })
 }
 
-fn parse_block(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Block, Rejection> {
+fn is_foreign_assistant_block(kind: &str) -> bool {
+    matches!(
+        kind,
+        "server_tool_use" | "mcp_tool_use" | "compaction" | "container_upload"
+    ) || (kind != "tool_result" && kind.ends_with("_tool_result"))
+}
+
+// Anthropic attaches `caller: {"type": "direct"}` to normal tool_use blocks in responses; clients
+// echo assistant blocks back verbatim on later turns.
+// https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling
+fn is_direct_caller(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DirectCaller {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_str::<DirectCaller>(raw.get()).is_ok_and(|caller| caller.kind == "direct")
+}
+
+fn is_empty_array(raw: &RawValue) -> bool {
+    serde_json::from_str::<Vec<IgnoredAny>>(raw.get()).is_ok_and(|items| items.is_empty())
+}
+
+fn block_fields(text: &str, context: &str) -> Result<Fields, Rejection> {
+    let mut map: BTreeMap<String, Box<RawValue>> = parse(text, context)?;
+    map.remove("type");
+    Ok(Fields(map))
+}
+
+fn parse_block(
+    raw: &RawValue,
+    assistant: bool,
+    notes: &mut Vec<Note>,
+) -> Result<Option<Block>, Rejection> {
     let text = raw.get();
     let head: BlockHead = parse(text, "content block")?;
     match head.kind.as_str() {
+        "text" if assistant => {
+            let mut fields = block_fields(text, "text block")?;
+            let value: String = fields.require_in("text", "text block")?;
+            let cache_control: Option<CacheControl> =
+                fields.take_in("cache_control", "text block")?;
+            note_cache(cache_control.as_ref(), notes);
+            if let Some(citations) = fields.take_raw("citations")
+                && !is_empty_array(&citations)
+            {
+                notes.push(Note::HistoryMetadataDropped);
+            }
+            fields.note_leftovers(notes);
+            Ok(Some(Block::Part(Part::Text(value))))
+        }
         "text" => {
             let block: TextIn = parse(text, "text block")?;
             note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::Part(Part::Text(block.text)))
+            Ok(Some(Block::Part(Part::Text(block.text))))
         }
         "image" => {
             let block: ImageIn = parse(text, "image block")?;
             note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::Part(Part::Image(media(block.source)?)))
+            Ok(Some(Block::Part(Part::Image(media(block.source)?))))
         }
         "document" => {
             let block: DocumentIn = parse(text, "document block")?;
             note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::Part(Part::Document(Document {
+            Ok(Some(Block::Part(Part::Document(Document {
                 media: media(block.source)?,
                 title: block.title,
-            })))
+            }))))
         }
         "thinking" => {
-            let block: ThinkingBlockIn = parse(text, "thinking block")?;
-            Ok(Block::Reasoning(Reasoning {
-                text: block.thinking,
+            let mut fields = block_fields(text, "thinking block")?;
+            let thinking: String = fields.require_in("thinking", "thinking block")?;
+            let signature: String = fields.require_in("signature", "thinking block")?;
+            fields.note_leftovers(notes);
+            Ok(Some(Block::Reasoning(Reasoning {
+                text: thinking,
                 summary: Vec::new(),
-                origin: reasoning_origin(block.signature),
-            }))
+                origin: reasoning_origin(signature),
+            })))
         }
         "redacted_thinking" => {
-            let block: RedactedThinkingIn = parse(text, "redacted_thinking block")?;
-            Ok(Block::Reasoning(Reasoning {
+            let mut fields = block_fields(text, "redacted_thinking block")?;
+            let data: String = fields.require_in("data", "redacted_thinking block")?;
+            fields.note_leftovers(notes);
+            Ok(Some(Block::Reasoning(Reasoning {
                 text: String::new(),
                 summary: Vec::new(),
-                origin: redacted_origin(block.data),
-            }))
+                origin: redacted_origin(data),
+            })))
         }
         "tool_use" => {
-            let block: ToolUseIn = parse(text, "tool_use block")?;
-            note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::ToolCall(ToolCall {
-                id: block.id,
-                name: block.name,
+            let mut fields = block_fields(text, "tool_use block")?;
+            let id: String = fields.require_in("id", "tool_use block")?;
+            let name: String = fields.require_in("name", "tool_use block")?;
+            let input: RawJson = fields.require_in("input", "tool_use block")?;
+            let cache_control: Option<CacheControl> =
+                fields.take_in("cache_control", "tool_use block")?;
+            note_cache(cache_control.as_ref(), notes);
+            if let Some(caller) = fields.take_raw("caller")
+                && !is_direct_caller(&caller)
+            {
+                notes.push(Note::HistoryMetadataDropped);
+            }
+            fields.note_leftovers(notes);
+            Ok(Some(Block::ToolCall(ToolCall {
+                id,
+                name,
                 kind: ToolKind::Function,
-                arguments: block.input.as_str().to_owned(),
-            }))
+                arguments: input.as_str().to_owned(),
+            })))
         }
         "tool_result" => {
             let block: ToolResultIn = parse(text, "tool_result block")?;
             note_cache(block.cache_control.as_ref(), notes);
-            Ok(Block::ToolResult(ToolResult {
+            Ok(Some(Block::ToolResult(ToolResult {
                 call_id: block.tool_use_id,
                 kind: ToolKind::Function,
                 parts: tool_result_parts(block.content.as_deref(), notes)?,
                 is_error: block.is_error.unwrap_or(false),
-            }))
+            })))
+        }
+        kind if assistant && is_foreign_assistant_block(kind) => {
+            notes.push(Note::ForeignHistoryDropped);
+            Ok(None)
         }
         "tool_changes" => Err(beta(MID_CONVERSATION_TOOL_CHANGES_BETA)),
         "tool_reference" => Err(beta(TOOL_SEARCH_BETA)),
@@ -401,7 +516,7 @@ fn tool_result_parts(
             vec![Part::Text(text)]
         });
     }
-    content_blocks(raw, notes)?
+    content_blocks(raw, false, notes)?
         .into_iter()
         .map(|block| match block {
             Block::Part(part) => Ok(part),
