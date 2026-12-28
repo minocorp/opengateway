@@ -33,7 +33,7 @@ pub fn decode_request_with_notes(body: &[u8]) -> DecodeResult {
         }
         (completion, legacy) => completion.or(legacy),
     };
-    let (system, items) = decode_messages(wire.messages)?;
+    let (system, items) = decode_messages(wire.messages, &mut notes)?;
     let tools = wire
         .tools
         .unwrap_or_default()
@@ -255,11 +255,14 @@ fn note_soft_fields(wire: &Request, notes: &mut Vec<Note>) {
     }
 }
 
-fn decode_messages(messages: Vec<Message>) -> Result<(Vec<Part>, Vec<Item>), Rejection> {
+fn decode_messages(
+    messages: Vec<Message>,
+    notes: &mut Vec<Note>,
+) -> Result<(Vec<Part>, Vec<Item>), Rejection> {
     let mut system = Vec::new();
     let mut items = Vec::new();
     for message in messages {
-        reject_unsupported_message_fields(&message)?;
+        reject_unsupported_message_fields(&message, notes)?;
         match message.role {
             MessageRole::System | MessageRole::Developer => {
                 let parts = text_parts(message.content)?;
@@ -280,6 +283,11 @@ fn decode_messages(messages: Vec<Message>) -> Result<(Vec<Part>, Vec<Item>), Rej
                     items.push(plain_reasoning(text));
                 }
                 let mut parts = text_parts(message.content)?;
+                if let Some(Value::String(refusal)) = message.refusal
+                    && !refusal.is_empty()
+                {
+                    parts.push(Part::Text(refusal));
+                }
                 parts.retain(|part| !matches!(part, Part::Text(text) if text.is_empty()));
                 if !parts.is_empty() {
                     items.push(Item::Message {
@@ -288,6 +296,13 @@ fn decode_messages(messages: Vec<Message>) -> Result<(Vec<Part>, Vec<Item>), Rej
                     });
                 }
                 for call in message.tool_calls {
+                    if call
+                        .extra
+                        .iter()
+                        .any(|(key, value)| key != "index" && !value.is_null())
+                    {
+                        notes.push(Note::HistoryMetadataDropped);
+                    }
                     items.push(Item::ToolCall(decode_tool_call(call)?));
                 }
             }
@@ -308,10 +323,13 @@ fn decode_messages(messages: Vec<Message>) -> Result<(Vec<Part>, Vec<Item>), Rej
     Ok((system, items))
 }
 
-fn reject_unsupported_message_fields(message: &Message) -> Result<(), Rejection> {
+fn reject_unsupported_message_fields(
+    message: &Message,
+    notes: &mut Vec<Note>,
+) -> Result<(), Rejection> {
+    let assistant = message.role == MessageRole::Assistant;
     let present = [
         ("message name", &message.name),
-        ("message refusal", &message.refusal),
         ("message function_call", &message.function_call),
         ("message audio", &message.audio),
     ];
@@ -320,7 +338,23 @@ fn reject_unsupported_message_fields(message: &Message) -> Result<(), Rejection>
             return Err(Rejection::unsupported(name));
         }
     }
-    let assistant = message.role == MessageRole::Assistant;
+    if let Some(refusal) = &message.refusal
+        && !refusal.is_null()
+        && !(assistant && refusal.is_string())
+    {
+        return Err(Rejection::unsupported("message refusal"));
+    }
+    if assistant {
+        let has_metadata = message.extra.iter().any(|(key, value)| {
+            !(value.is_null()
+                || (key == "annotations" && value.as_array().is_some_and(Vec::is_empty)))
+        });
+        if has_metadata {
+            notes.push(Note::HistoryMetadataDropped);
+        }
+    } else if let Some(key) = message.extra.keys().next() {
+        return Err(Rejection::unsupported(format!("message field {key}")));
+    }
     if !assistant && (!message.tool_calls.is_empty() || message.reasoning_content.is_some()) {
         return Err(Rejection::unsupported(
             "tool_calls or reasoning_content outside an assistant message",

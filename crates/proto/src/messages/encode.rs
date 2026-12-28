@@ -264,6 +264,9 @@ fn encode_reasoning(reasoning: &Reasoning) -> Result<BlockOut<'_>, Rejection> {
 
 fn tool_input(call: &ToolCall) -> Result<RawJson, Rejection> {
     let invalid = || Rejection::unsupported(format!("arguments of tool call {}", call.id));
+    if call.arguments.trim().is_empty() {
+        return RawJson::parse("{}".to_owned()).map_err(|_| invalid());
+    }
     if !call.arguments.trim_start().starts_with('{') {
         return Err(invalid());
     }

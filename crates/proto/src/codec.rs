@@ -61,6 +61,11 @@ pub enum Note {
     MaxTokensDropped,
     SamplingDropped,
     UserDropped,
+    HistoryMetadataDropped,
+    ForeignHistoryDropped,
+    ToolCallIdsNormalized,
+    SchemaNameDefaulted,
+    DocumentTitleDefaulted,
 }
 
 impl Note {
@@ -94,6 +99,11 @@ impl Note {
             Self::MaxTokensDropped => "max_output_tokens dropped for upstream",
             Self::SamplingDropped => "sampling parameter dropped for upstream",
             Self::UserDropped => "user field dropped for upstream",
+            Self::HistoryMetadataDropped => "foreign history metadata dropped for upstream",
+            Self::ForeignHistoryDropped => "upstream-specific history items dropped",
+            Self::ToolCallIdsNormalized => "tool call ids normalized for upstream",
+            Self::SchemaNameDefaulted => "structured output name defaulted for upstream",
+            Self::DocumentTitleDefaulted => "document filename defaulted for upstream",
         }
     }
 }

@@ -96,6 +96,11 @@ pub(super) enum ContentPart {
         #[serde(flatten)]
         extra: Extra,
     },
+    Refusal {
+        refusal: String,
+        #[serde(flatten)]
+        extra: Extra,
+    },
     InputImage {
         image_url: Option<String>,
         detail: Option<String>,

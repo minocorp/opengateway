@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
 
 use super::types::{
@@ -229,6 +231,7 @@ fn wire_tool_call(call: &ir::ToolCall) -> ToolCall {
             arguments: call.arguments.clone(),
         }),
         custom: None,
+        extra: BTreeMap::new(),
     }
 }
 
@@ -273,6 +276,7 @@ impl AssistantDraft {
             refusal: None,
             function_call: None,
             audio: None,
+            extra: BTreeMap::new(),
         })
     }
 }
@@ -371,6 +375,7 @@ fn plain_message(role: MessageRole, content: StringOrList<ContentPart>) -> Messa
         refusal: None,
         function_call: None,
         audio: None,
+        extra: BTreeMap::new(),
     }
 }
 

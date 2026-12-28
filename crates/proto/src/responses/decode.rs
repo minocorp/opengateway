@@ -31,6 +31,7 @@ const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 enum Decoded {
     Developer(Vec<Part>),
     Item(Item),
+    Skipped,
 }
 
 pub fn decode_request(body: &[u8]) -> Result<IrRequest, Rejection> {
@@ -58,7 +59,7 @@ pub fn decode_request_with_notes(body: &[u8]) -> DecodeResult {
         .as_ref()
         .map(decode_tool_choice)
         .transpose()?;
-    let (system, items) = decode_input(&wire.input, wire.instructions)?;
+    let (system, items) = decode_input(&wire.input, wire.instructions, &mut notes)?;
     let structured_output = decode_text_config(wire.text, &mut notes)?;
     notes.sort_unstable();
     notes.dedup();
@@ -312,6 +313,15 @@ fn reject_extra(extra: &Extra, ignored: &[&str], context: &str) -> Result<(), Re
     }
 }
 
+fn note_history_extra(extra: &Extra, lossless: &[&str], notes: &mut Vec<Note>) {
+    if extra
+        .iter()
+        .any(|(key, value)| !value.is_null() && !lossless.contains(&key.as_str()))
+    {
+        notes.push(Note::HistoryMetadataDropped);
+    }
+}
+
 fn raw_json(raw: &RawValue) -> Result<RawJson, Rejection> {
     RawJson::parse(raw.get().to_owned()).map_err(|error| invalid(&error))
 }
@@ -444,6 +454,7 @@ fn decode_tool_choice(value: &Value) -> Result<ToolChoice, Rejection> {
 fn decode_input(
     input: &RawValue,
     instructions: Option<String>,
+    notes: &mut Vec<Note>,
 ) -> Result<(Vec<Part>, Vec<Item>), Rejection> {
     let mut system: Vec<Part> = instructions
         .filter(|text| !text.is_empty())
@@ -462,25 +473,30 @@ fn decode_input(
     let mut items = Vec::new();
     let mut leading = true;
     for raw in &raws {
-        match decode_item(raw)? {
+        match decode_item(raw, notes)? {
             Decoded::Developer(parts) if leading => system.extend(parts),
             Decoded::Developer(parts) => items.push(Item::System { parts }),
             Decoded::Item(item) => {
                 leading = false;
                 items.push(item);
             }
+            Decoded::Skipped => {}
         }
     }
     Ok((system, items))
 }
 
-fn decode_item(raw: &RawValue) -> Result<Decoded, Rejection> {
+fn decode_item(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Decoded, Rejection> {
     let head: TypeHead = parse(raw.get())?;
     match head.kind.as_deref().unwrap_or("message") {
         "message" => {
             let message: MessageItem = parse(raw.get())?;
-            reject_extra(&message.extra, &["type", "id", "status"], "input.message.")?;
-            let parts = decode_content(&message.content)?;
+            if message.role == "assistant" {
+                note_history_extra(&message.extra, &["type", "id", "status"], notes);
+            } else {
+                reject_extra(&message.extra, &["type", "id", "status"], "input.message.")?;
+            }
+            let parts = decode_content(&message.content, notes)?;
             match message.role.as_str() {
                 "user" => Ok(Decoded::Item(Item::Message {
                     role: Role::User,
@@ -496,16 +512,12 @@ fn decode_item(raw: &RawValue) -> Result<Decoded, Rejection> {
         }
         "reasoning" => {
             let item: ReasoningItem = parse(raw.get())?;
-            reject_extra(&item.extra, &["type", "status"], "input.reasoning.")?;
+            note_history_extra(&item.extra, &["type", "status"], notes);
             decode_reasoning_item(item).map(Decoded::Item)
         }
         "function_call" => {
             let call: FunctionCallItem = parse(raw.get())?;
-            reject_extra(
-                &call.extra,
-                &["type", "id", "status"],
-                "input.function_call.",
-            )?;
+            note_history_extra(&call.extra, &["type", "id", "status"], notes);
             Ok(Decoded::Item(Item::ToolCall(ToolCall {
                 id: call.call_id,
                 name: call.name,
@@ -515,11 +527,7 @@ fn decode_item(raw: &RawValue) -> Result<Decoded, Rejection> {
         }
         "custom_tool_call" => {
             let call: CustomCallItem = parse(raw.get())?;
-            reject_extra(
-                &call.extra,
-                &["type", "id", "status"],
-                "input.custom_tool_call.",
-            )?;
+            note_history_extra(&call.extra, &["type", "id", "status"], notes);
             Ok(Decoded::Item(Item::ToolCall(ToolCall {
                 id: call.call_id,
                 name: call.name,
@@ -527,13 +535,37 @@ fn decode_item(raw: &RawValue) -> Result<Decoded, Rejection> {
                 arguments: call.input,
             })))
         }
-        "function_call_output" => decode_call_output(raw, ToolKind::Function),
-        "custom_tool_call_output" => decode_call_output(raw, ToolKind::Custom),
+        "function_call_output" => decode_call_output(raw, ToolKind::Function, notes),
+        "custom_tool_call_output" => decode_call_output(raw, ToolKind::Custom, notes),
+        "web_search_call"
+        | "file_search_call"
+        | "code_interpreter_call"
+        | "image_generation_call"
+        | "computer_call"
+        | "computer_call_output"
+        | "local_shell_call"
+        | "local_shell_call_output"
+        | "shell_call"
+        | "shell_call_output"
+        | "apply_patch_call"
+        | "apply_patch_call_output"
+        | "mcp_call"
+        | "mcp_list_tools"
+        | "mcp_approval_request"
+        | "mcp_approval_response"
+        | "compaction" => {
+            notes.push(Note::ForeignHistoryDropped);
+            Ok(Decoded::Skipped)
+        }
         other => Err(Rejection::unsupported(format!("input item type {other}"))),
     }
 }
 
-fn decode_call_output(raw: &RawValue, kind: ToolKind) -> Result<Decoded, Rejection> {
+fn decode_call_output(
+    raw: &RawValue,
+    kind: ToolKind,
+    notes: &mut Vec<Note>,
+) -> Result<Decoded, Rejection> {
     let output: CallOutputItem = parse(raw.get())?;
     reject_extra(
         &output.extra,
@@ -543,7 +575,7 @@ fn decode_call_output(raw: &RawValue, kind: ToolKind) -> Result<Decoded, Rejecti
     Ok(Decoded::Item(Item::ToolResult(ToolResult {
         call_id: output.call_id,
         kind,
-        parts: decode_content(&output.output)?,
+        parts: decode_content(&output.output, notes)?,
         is_error: false,
     })))
 }
@@ -572,15 +604,18 @@ fn decode_reasoning_item(item: ReasoningItem) -> Result<Item, Rejection> {
     }))
 }
 
-fn decode_content(raw: &RawValue) -> Result<Vec<Part>, Rejection> {
+fn decode_content(raw: &RawValue, notes: &mut Vec<Note>) -> Result<Vec<Part>, Rejection> {
     if raw.get().trim_start().starts_with('"') {
         return Ok(vec![Part::Text(parse(raw.get())?)]);
     }
     let parts: Vec<ContentPart> = parse(raw.get())?;
-    parts.into_iter().map(decode_part).collect()
+    parts
+        .into_iter()
+        .map(|part| decode_part(part, notes))
+        .collect()
 }
 
-fn decode_part(part: ContentPart) -> Result<Part, Rejection> {
+fn decode_part(part: ContentPart, notes: &mut Vec<Note>) -> Result<Part, Rejection> {
     match part {
         ContentPart::InputText { text, extra } => {
             reject_extra(&extra, &[], "input_text.")?;
@@ -592,14 +627,16 @@ fn decode_part(part: ContentPart) -> Result<Part, Rejection> {
             logprobs,
             extra,
         } => {
-            reject_extra(&extra, &[], "output_text.")?;
-            if annotations.is_some_and(|a| !a.is_empty()) {
-                return Err(Rejection::unsupported("output_text.annotations"));
-            }
-            if logprobs.is_some_and(|l| !l.is_empty()) {
-                return Err(Rejection::unsupported("output_text.logprobs"));
+            note_history_extra(&extra, &[], notes);
+            if annotations.is_some_and(|a| !a.is_empty()) || logprobs.is_some_and(|l| !l.is_empty())
+            {
+                notes.push(Note::HistoryMetadataDropped);
             }
             Ok(Part::Text(text))
+        }
+        ContentPart::Refusal { refusal, extra } => {
+            note_history_extra(&extra, &[], notes);
+            Ok(Part::Text(refusal))
         }
         ContentPart::InputImage {
             image_url,
